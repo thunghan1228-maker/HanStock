@@ -560,7 +560,9 @@ def get_resilient_futures_bars(
     stock_futures_lookup: Optional[Callable[[str], Optional[tuple[Any, str]]]] = None,
     stock_futures_history_apis: Optional[Callable[[], Iterable[Any]]] = None,
     history_days: Optional[int] = None,
+    allow_stock_history: bool = False,
 ) -> dict[str, Any]:
+    """allow_stock_history：股票期貨行情功能關著時，照樣讓這幾檔查歷史 Kbars（不訂閱即時行情，2026-11-30 首頁台積電期／聯電期／台灣50期）。"""
     if interval not in {"1m", "5m", "1d"}:
         raise ValueError(f"不支援 interval: {interval}")
     requested_code = str(futures_code).strip().upper()
@@ -568,7 +570,7 @@ def get_resilient_futures_bars(
     # consume broker history calls after the optional product is disabled.
     from quote_features import STOCK_FUTURES_DISABLED_MESSAGE, stock_futures_enabled
 
-    if not _has_night_session(requested_code) and not stock_futures_enabled():
+    if not _has_night_session(requested_code) and not stock_futures_enabled() and not allow_stock_history:
         return {
             "status": "disabled", "enabled": False,
             "reason": STOCK_FUTURES_DISABLED_MESSAGE,

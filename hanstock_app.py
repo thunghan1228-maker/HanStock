@@ -216,7 +216,9 @@ def get_resilient_hub_bars_5m(stock_code: str) -> dict[str, Any]:
 # 2026-11-30 使用者：網站的台指期近月 5 分K 只有當盤十幾根（期交所／Yahoo 都只給當盤）。
 # 這裡用永豐期貨 kbars 給最近幾天的日盤＋夜盤 1 分K／5 分K（同一盤只抓一次歷史、有快取），網站再接上當盤即時。
 # 只開放有夜盤的指數期貨（台指、小台、微台），股票期貨照舊停用。
-FUTURES_BAR_CODES = {"TXFR1", "MXFR1", "TMFR1"}
+# 2026-11-30 使用者：首頁台積電期、聯電期、台灣50ETF期的 5 分K 也要前幾天 → 這三檔只查歷史 Kbars（不訂閱即時行情）。
+FUTURES_BAR_CODES = {"TXFR1", "MXFR1", "TMFR1", "CDFR1", "CCFR1", "NYFR1"}
+STOCK_HISTORY_CODES = {"CDFR1", "CCFR1", "NYFR1"}
 
 
 @app.get("/api/hub/futures-bars/{futures_code}")
@@ -232,4 +234,4 @@ def get_hub_futures_bars(
         raise HTTPException(status_code=422, detail=f"interval 只能是 1m 或 5m：{interval}")
     from futures_bar_bootstrap import get_resilient_futures_bars
 
-    return get_resilient_futures_bars(code, interval, history_days=days)
+    return get_resilient_futures_bars(code, interval, history_days=days, allow_stock_history=code in STOCK_HISTORY_CODES)
