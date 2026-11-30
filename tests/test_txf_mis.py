@@ -40,6 +40,30 @@ class TxfMisTests(unittest.TestCase):
             module.quote_list("abc")                                 # 亂給的當日盤，用到日盤那份快取
             self.assertEqual(len(calls), 2)
 
+    def test_stock_futures_cid_kind_and_chart(self) -> None:
+        calls: list[tuple[str, dict]] = []
+
+        def fake_urlopen(request, timeout=0):
+            calls.append((request.full_url, json.loads(request.data.decode("utf-8"))))
+            return FakeResponse(json.dumps({"RtCode": "0", "RtData": {"QuoteList": [], "Ticks": [["084600", "1", "1", "1", "1", "1"]]}}).encode("utf-8"))
+
+        with patch.object(module.urllib.request, "urlopen", fake_urlopen):
+            module.quote_list("1", "cdf")
+            module.quote_list("0", "NYF")
+            module.quote_list("0", "TXF")                              # 臺指期跟股期各自一份快取
+            self.assertEqual([(c[1]["CID"], c[1]["KindID"], c[1]["MarketType"]) for c in calls], [("CDF", "4", "1"), ("NYF", "5", "0"), ("TXF", "1", "0")])
+            with self.assertRaises(ValueError):
+                module.quote_list("0", "ZZF")                          # 不在名單內不代打
+            data = module.chart_1m("ccfl6-m")
+            self.assertEqual(data["RtData"]["Ticks"][0][0], "084600")
+            self.assertTrue(calls[-1][0].endswith("getChartData1M"))
+            self.assertEqual(calls[-1][1], {"SymbolID": "CCFL6-M"})
+            module.chart_1m("CCFL6-M")                                 # 10 秒內再問用快取
+            self.assertEqual(len(calls), 4)
+            for bad in ("CCF", "XXFL6-F", "CCFL6-Z", "../x"):
+                with self.assertRaises(ValueError):
+                    module.chart_1m(bad)
+
     def test_error_propagates(self) -> None:
         def boom(request, timeout=0):
             raise OSError("連不上")
