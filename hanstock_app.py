@@ -226,7 +226,9 @@ def get_hub_futures_bars(
     futures_code: str,
     interval: str = Query(default="5m"),
     days: int = Query(default=5, ge=1, le=7),
+    live: bool = Query(default=False),
 ) -> dict[str, Any]:
+    """live=1（只對台積電期、聯電期、台灣50期）：當盤用永豐 Kbars 每 60 秒重抓，含夜盤 17:25～05:00（期交所 MIS 擋後端時網站用）。"""
     code = str(futures_code).strip().upper()
     if code not in FUTURES_BAR_CODES:
         raise HTTPException(status_code=422, detail=f"只支援 {', '.join(sorted(FUTURES_BAR_CODES))}：{futures_code}")
@@ -234,4 +236,7 @@ def get_hub_futures_bars(
         raise HTTPException(status_code=422, detail=f"interval 只能是 1m 或 5m：{interval}")
     from futures_bar_bootstrap import get_resilient_futures_bars
 
-    return get_resilient_futures_bars(code, interval, history_days=days, allow_stock_history=code in STOCK_HISTORY_CODES)
+    return get_resilient_futures_bars(
+        code, interval, history_days=days, allow_stock_history=code in STOCK_HISTORY_CODES,
+        live_refresh=live and code in STOCK_HISTORY_CODES,
+    )

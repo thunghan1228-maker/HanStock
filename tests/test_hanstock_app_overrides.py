@@ -71,6 +71,21 @@ class HanstockAppOverrideTests(unittest.TestCase):
         self.assertEqual(calls, [("CDFR1", "5m", 7, True), ("TXFR1", "1m", 3, False)])
         self.assertEqual((bad_code.status_code, bad_interval.status_code, bad_days.status_code), (422, 422, 422))
 
+    def test_futures_bars_live_refresh_only_for_night_stock_futures(self):
+        from unittest.mock import patch
+
+        calls = []
+
+        def fake(code, interval, **kw):
+            calls.append((code, kw.get("live_refresh")))
+            return {"status": "ok", "code": code, "interval": interval, "bars": []}
+
+        with patch("futures_bar_bootstrap.get_resilient_futures_bars", fake):
+            self.client.get("/api/hub/futures-bars/CDFR1?interval=1m&days=4&live=1")
+            self.client.get("/api/hub/futures-bars/NYFR1?interval=5m")
+            self.client.get("/api/hub/futures-bars/TXFR1?interval=1m&live=1")
+        self.assertEqual(calls, [("CDFR1", True), ("NYFR1", False), ("TXFR1", False)])
+
 
 if __name__ == "__main__":
     unittest.main()

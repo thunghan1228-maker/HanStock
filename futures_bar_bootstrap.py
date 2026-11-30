@@ -21,6 +21,11 @@ logger = logging.getLogger("hanstock.futures_bar_bootstrap")
 RETRY_AFTER_SECONDS = 30.0
 NIGHT_SESSION_PREFIXES = ("TXF", "MXF", "TMF")
 MAX_KBARS_CALENDAR_DAYS = 30
+# 2026-11-30 使用者：台積電期、聯電期、台灣50ETF期有盤後交易（夜盤 17:25～隔天 05:00）。期交所 MIS 從當天 18:00
+# 起也擋後端，網站改用這裡的永豐 Kbars：時段要認得夜盤，live=1 時當盤每 60 秒重抓一次（只抓當盤那一兩天，不重抓前幾天）。
+STOCK_NIGHT_SESSION_PREFIXES = ("CDF", "CCF", "NYF")
+STOCK_NIGHT_START_MINUTE = 17 * 60 + 25
+LIVE_REFRESH_SECONDS = 60.0
 
 
 @dataclass
@@ -51,6 +56,8 @@ def clear_futures_bar_bootstrap_cache() -> None:
     with _cache_lock:
         _history_cache.clear()
         _code_locks.clear()
+        _session_cache.clear()
+        _session_locks.clear()
 
 
 def _default_service() -> Any:
@@ -68,6 +75,11 @@ def _default_hub() -> Any:
 def _has_night_session(code: str) -> bool:
     normalized = str(code).strip().upper()
     return normalized.startswith(NIGHT_SESSION_PREFIXES)
+
+
+def _has_stock_night_session(code: str) -> bool:
+    """有盤後（夜盤）的股票／ETF 期貨；合約解析、停用開關照舊當股票期貨處理，只有時段不同。"""
+    return str(code).strip().upper().startswith(STOCK_NIGHT_SESSION_PREFIXES)
 
 
 def _previous_weekday(value: datetime) -> datetime:
@@ -89,8 +101,30 @@ def _day_only_session_window(now_ms: int) -> _SessionWindow:
     return _SessionWindow("day", int(start.timestamp() * 1000), int(end.timestamp() * 1000))
 
 
+def _stock_night_session_window(now_ms: int) -> _SessionWindow:
+    """日盤 08:45～13:45、夜盤 17:25～隔天 05:00；休市時回最近一個時段（週末＝週五晚上開始的夜盤）。"""
+    now = datetime.fromtimestamp(now_ms / 1000, TW_TZ)
+    minute = now.hour * 60 + now.minute
+
+    def night_from(day: datetime) -> _SessionWindow:
+        start = _previous_weekday(day).replace(hour=17, minute=25, second=0, microsecond=0)
+        end = (start + timedelta(days=1)).replace(hour=5, minute=0)
+        return _SessionWindow("night", int(start.timestamp() * 1000), int(end.timestamp() * 1000))
+
+    if now.weekday() >= 5 and not (now.weekday() == 5 and minute < 5 * 60):
+        return night_from(now - timedelta(days=1))   # 週六 05:00 以後、週日：週五晚上那一盤
+    if 8 * 60 + 45 <= minute < STOCK_NIGHT_START_MINUTE:
+        start = now.replace(hour=8, minute=45, second=0, microsecond=0)
+        return _SessionWindow("day", int(start.timestamp() * 1000), int(start.replace(hour=13, minute=45).timestamp() * 1000))
+    if minute >= STOCK_NIGHT_START_MINUTE:
+        return night_from(now)
+    return night_from(now - timedelta(days=1))   # 00:00～08:45：前一個交易日晚上開始的夜盤
+
+
 def _session_window(now_ms: int, futures_code: str = "TXFR1") -> _SessionWindow:
     """回傳目前（休市時為最近一個）該期貨商品交易時段。"""
+    if _has_stock_night_session(futures_code):
+        return _stock_night_session_window(now_ms)
     if not _has_night_session(futures_code):
         return _day_only_session_window(now_ms)
     now = datetime.fromtimestamp(now_ms / 1000, TW_TZ)
@@ -393,7 +427,9 @@ def _bootstrap_history(
     monotonic_fn: Callable[[], float],
     stock_futures_lookup: Optional[Callable[[str], Optional[tuple[Any, str]]]] = None,
     stock_futures_history_apis: Optional[Callable[[], Iterable[Any]]] = None,
+    min_history_days: int = 2,
 ) -> _HistoryEntry:
+    """min_history_days：補不到這麼多天才換別條連線再試；當盤重抓傳 0（只有出錯才換，沒成交不白打好幾條）。"""
     contract, canonical, api = _resolve_contract(
         service,
         requested_code,
@@ -464,7 +500,7 @@ def _bootstrap_history(
         should_try_primary = (
             primary_logged_in
             and primary_api is not api
-            and (attempt_errors or history_day_count < 2)
+            and (attempt_errors or history_day_count < min_history_days)
         )
         if should_try_primary:
             # Shioaji Contract 是查詢參數資料模型，不綁定行情 Session；主 API
@@ -478,7 +514,9 @@ def _bootstrap_history(
             datetime.fromtimestamp(int(bar["ts"]) / 1000, TW_TZ).date()
             for bar in bars_1m
         })
-        if not _has_night_session(requested_code) and history_day_count < 2:
+        if not _has_night_session(requested_code) and (
+            history_day_count < min_history_days or (not bars_1m and attempt_errors)
+        ):
             history_api_factory = stock_futures_history_apis or _default_stock_futures_history_apis
             try:
                 other_apis = list(history_api_factory() or [])
@@ -491,7 +529,7 @@ def _bootstrap_history(
                     datetime.fromtimestamp(int(bar["ts"]) / 1000, TW_TZ).date()
                     for bar in bars_1m
                 })
-                if history_day_count >= 2:
+                if bars_1m and history_day_count >= min_history_days:
                     break
 
         if not bars_1m and attempt_errors:
@@ -549,6 +587,67 @@ def _merge(history: list[dict[str, Any]], live: list[dict[str, Any]], window: _S
     return [merged[ts] for ts in sorted(merged)]
 
 
+_session_cache: dict[tuple[str, int], tuple[_HistoryEntry, int]] = {}
+_session_locks: dict[tuple[str, int], threading.Lock] = {}
+
+
+def _live_session_bars(
+    requested_code: str,
+    window: _SessionWindow,
+    *,
+    service: Any,
+    now_ms: int,
+    monotonic_fn: Callable[[], float],
+    stock_futures_lookup: Optional[Callable[[str], Optional[tuple[Any, str]]]] = None,
+    stock_futures_history_apis: Optional[Callable[[], Iterable[Any]]] = None,
+) -> tuple[list[dict[str, Any]], Optional[_HistoryEntry]]:
+    """當盤的 1 分K：沒有即時 Tick 的股期用永豐 Kbars 重抓，同一盤 60 秒內共用一份（1m／5m、多少天都共用）。
+    盤已經收了、而且上一次是收盤後才抓的，就不再重抓。"""
+    if now_ms < window.start_ms:
+        return [], None
+    key = (requested_code, window.start_ms)
+    with _cache_lock:
+        for old_key in list(_session_cache):
+            if old_key[0] == requested_code and old_key[1] != window.start_ms:
+                _session_cache.pop(old_key, None)
+                _session_locks.pop(old_key, None)
+        cached = _session_cache.get(key)
+        lock = _session_locks.setdefault(key, threading.Lock())
+
+    def fresh(item: Optional[tuple[_HistoryEntry, int]]) -> bool:
+        if item is None:
+            return False
+        entry, fetched_wall_ms = item
+        if fetched_wall_ms >= window.end_ms + ONE_MIN_MS:
+            return True   # 收盤後抓的那份就是完整的一盤
+        return monotonic_fn() - entry.fetched_at_monotonic < LIVE_REFRESH_SECONDS
+
+    if fresh(cached):
+        return cached[0].bars_1m, cached[0]
+    with lock:
+        with _cache_lock:
+            cached = _session_cache.get(key)
+        if fresh(cached):
+            return cached[0].bars_1m, cached[0]
+        entry = _bootstrap_history(
+            requested_code,
+            window,
+            service=service,
+            now_ms=now_ms,
+            monotonic_fn=monotonic_fn,
+            stock_futures_lookup=stock_futures_lookup,
+            stock_futures_history_apis=stock_futures_history_apis,
+            min_history_days=0,
+        )
+        if not entry.ok and cached is not None and cached[0].bars_1m:
+            # 這次抓失敗（或還沒成交）：沿用上一份，60 秒後再試
+            entry = _HistoryEntry(entry.session_start_ms, cached[0].code, cached[0].bars_1m, cached[0].bars_5m,
+                                  monotonic_fn(), True, entry.error, cached[0].name)
+        with _cache_lock:
+            _session_cache[key] = (entry, now_ms)
+    return entry.bars_1m, entry
+
+
 def get_resilient_futures_bars(
     futures_code: str,
     interval: str = "5m",
@@ -561,8 +660,10 @@ def get_resilient_futures_bars(
     stock_futures_history_apis: Optional[Callable[[], Iterable[Any]]] = None,
     history_days: Optional[int] = None,
     allow_stock_history: bool = False,
+    live_refresh: bool = False,
 ) -> dict[str, Any]:
-    """allow_stock_history：股票期貨行情功能關著時，照樣讓這幾檔查歷史 Kbars（不訂閱即時行情，2026-11-30 首頁台積電期／聯電期／台灣50期）。"""
+    """allow_stock_history：股票期貨行情功能關著時，照樣讓這幾檔查歷史 Kbars（不訂閱即時行情，2026-11-30 首頁台積電期／聯電期／台灣50期）。
+    live_refresh：當盤用永豐 Kbars 每 60 秒重抓（沒有即時 Tick 的股期；期交所 MIS 讀不到時網站才會要）。5 分K 含正在走的那一根。"""
     if interval not in {"1m", "5m", "1d"}:
         raise ValueError(f"不支援 interval: {interval}")
     requested_code = str(futures_code).strip().upper()
@@ -616,11 +717,29 @@ def get_resilient_futures_bars(
                 with _cache_lock:
                     _history_cache[key] = entry
 
+    session_entry: Optional[_HistoryEntry] = None
+    session_1m: list[dict[str, Any]] = []
+    if live_refresh and interval in {"1m", "5m"}:
+        session_1m, session_entry = _live_session_bars(
+            requested_code,
+            current_window,
+            service=service,
+            now_ms=now_value,
+            monotonic_fn=monotonic_fn,
+            stock_futures_lookup=stock_futures_lookup,
+            stock_futures_history_apis=stock_futures_history_apis,
+        )
+
     if interval == "1d":
         live = list(hub.get_live_futures_bars_1m(entry.code) or [])
         if entry.code != requested_code and not live:
             live = list(hub.get_live_futures_bars_1m(requested_code) or [])
         bars = _aggregate_1d(_merge(entry.bars_1m, live, history_window))
+    elif session_entry is not None:
+        live = list(hub.get_live_futures_bars_1m(entry.code) or [])
+        merged_1m = _merge(_merge(entry.bars_1m, session_1m, history_window), live, history_window)
+        # 5 分K 含正在走的那一根（網站沒有別的即時來源，不放的話最多慢 5 分鐘）
+        bars = merged_1m if interval == "1m" else _aggregate_5m(merged_1m, now_ms=now_value + FIVE_MIN_MS)
     else:
         live_getter = hub.get_live_futures_bars_1m if interval == "1m" else hub.get_live_futures_bars
         live = list(live_getter(entry.code) or [])
@@ -648,5 +767,11 @@ def get_resilient_futures_bars(
             "history_ok": entry.ok,
             "error": entry.error,
             "source": "shioaji_futures_kbars+realtime_hub",
+            **({"live_refresh": {
+                "session_1m": len(session_1m),
+                "ok": session_entry.ok,
+                "error": session_entry.error,
+                "refresh_seconds": LIVE_REFRESH_SECONDS,
+            }} if session_entry is not None else {}),
         },
     }
