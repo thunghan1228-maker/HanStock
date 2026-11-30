@@ -45,6 +45,10 @@ logger = logging.getLogger("hanstock.stock_bar_bootstrap")
 RETRY_AFTER_SECONDS = 30.0
 INTERACTIVE_RESERVE_BYTES = max(0, int(float(os.getenv("HANSTOCK_HISTORY_INTERACTIVE_RESERVE_MB", "100")) * 1_000_000))
 SUCCESS_REFRESH_SECONDS = 180.0
+# 2026-11-30：掛在共享連線上的股票（台積電、鴻海…）有時一筆即時 Tick 都收不到，5 分K 只能等每 3 分鐘以上的歷史回補，
+# 圖會慢一到兩根。沒有即時 K 棒的股票，盤中被看的時候改成最多每 20 秒只抓今天的 kbars（不抓逐筆，省額度），連進行中的那一根一起給。
+FAST_KBARS_REFRESH_SECONDS = 20.0
+FAST_KBARS_MAX_CODES = 300
 REPAIR_TARGET_TTL_SECONDS = 30 * 60.0
 REPAIR_BATCH_SIZE = 6
 
@@ -72,6 +76,10 @@ class _HistoryEntry:
 _cache_lock = threading.RLock()
 # 避免全市場圖表同時回補逐筆資料，佔滿 HTTP 執行緒與主 Shioaji Session。
 _history_slots = threading.BoundedSemaphore(2)
+_fast_slots = threading.BoundedSemaphore(2)
+_fast_lock = threading.Lock()
+# code → (trade_date, fetched_at_monotonic, bars_1m, bars_5m)；含進行中的 K 棒
+_fast_cache: dict[str, tuple[str, float, list[dict[str, Any]], list[dict[str, Any]]]] = {}
 _session_retry_at = 0.0
 _history_cache: dict[str, _HistoryEntry] = HistoryCache(max_entries=512, max_bars=170_000)
 _code_locks: dict[str, threading.Lock] = {}
@@ -87,6 +95,8 @@ _repair_state: dict[str, Any] = {
 def clear_stock_bar_bootstrap_cache() -> None:
     """清空歷史 K 棒快取；主要供測試與日後維運使用。"""
     global _session_retry_at
+    with _fast_lock:
+        _fast_cache.clear()
     with _cache_lock:
         _session_retry_at = 0.0
         _history_cache.clear()
@@ -439,6 +449,60 @@ def _merge_bars(
     return [merged[ts] for ts in sorted(merged)]
 
 
+def _in_live_stock_session(now_ms: int) -> bool:
+    """台股盤中（09:00～13:35，多留 5 分鐘讓最後一根收完）。"""
+    moment = datetime.fromtimestamp(now_ms / 1000, TW_TZ)
+    if moment.weekday() >= 5:
+        return False
+    minute = moment.hour * 60 + moment.minute
+    return 9 * 60 <= minute <= 13 * 60 + 35
+
+
+def _fast_current_bars(
+    code: str,
+    trade_date: str,
+    *,
+    service: Any,
+    now_ms: int,
+    monotonic_fn: Callable[[], float],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
+    """沒有即時 Tick 的股票：只抓今天 kbars（含進行中那一根），20 秒內重複讀取用快取。
+
+    回傳 (1 分K, 5 分K, 這次有沒有真的抓)。抓不到或忙碌時回上一份，不讓圖表請求卡住。
+    """
+    now = monotonic_fn()
+    with _fast_lock:
+        cached = _fast_cache.get(code)
+    if cached is not None and cached[0] != trade_date:
+        cached = None
+    if cached is not None and now - cached[1] < FAST_KBARS_REFRESH_SECONDS:
+        return cached[2], cached[3], False
+    stale_1m, stale_5m = (cached[2], cached[3]) if cached is not None else ([], [])
+    api = getattr(service, "api", None)
+    if api is None or not bool(getattr(getattr(service, "state", None), "logged_in", False)):
+        return stale_1m, stale_5m, False
+    if not _fast_slots.acquire(blocking=False):
+        return stale_1m, stale_5m, False
+    try:
+        contract = _resolve_stock_contract(service, code)
+        if contract is None:
+            return stale_1m, stale_5m, False
+        try:
+            kbars = api.kbars(contract=contract, start=trade_date, end=trade_date)
+            bars_1m = normalize_kbars_1m(kbars, trade_date=trade_date, include_current=True, now_ms=now_ms)
+            bars_5m = aggregate_1m_to_5m(bars_1m, include_current=True, now_ms=now_ms)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[Stock KBar] %s 盤中快速 kbars 失敗: %s", code, exc)
+            bars_1m, bars_5m = stale_1m, stale_5m   # 失敗也記時間，20 秒內不再重打
+        with _fast_lock:
+            _fast_cache[code] = (trade_date, monotonic_fn(), bars_1m, bars_5m)
+            while len(_fast_cache) > FAST_KBARS_MAX_CODES:
+                _fast_cache.pop(min(_fast_cache, key=lambda key: _fast_cache[key][1]))
+        return bars_1m, bars_5m, True
+    finally:
+        _fast_slots.release()
+
+
 def _cached_entry(code: str, trade_date: str, now_monotonic: float) -> Optional[_HistoryEntry]:
     with _cache_lock:
         entry = _history_cache.get(code)
@@ -788,6 +852,17 @@ def get_resilient_stock_bars(
         history = entry.bars_5m
         live = list(hub.get_live_bars(code) or [])
 
+    fast_kbars = False
+    if not live and entry.ok and _in_live_stock_session(now_value):
+        fast_1m, fast_5m, _ = _fast_current_bars(
+            code, trade_date, service=service, now_ms=now_value, monotonic_fn=monotonic_fn,
+        )
+        fast = fast_1m if interval == "1m" else fast_5m
+        if fast:
+            # kbars 的開高低收量蓋過歷史那份（歷史的主力欄位留著）；進行中那一根也補上
+            history = _merge_bars(history, fast, interval=interval, trade_date=trade_date)
+            fast_kbars = True
+
     bars = _merge_bars(history, live, interval=interval, trade_date=trade_date)
     # API 被讀取時也立即落盤，避免尚未等到背景收集週期就重啟而遺失。
     try:
@@ -806,6 +881,7 @@ def get_resilient_stock_bars(
             "history_1m": len(entry.bars_1m),
             "history_5m": len(entry.bars_5m),
             "live_count": len(live),
+            "fast_kbars": fast_kbars,
             "history_ok": entry.ok,
             "error": entry.error,
             "main_force_history_ok": entry.main_force_ok,

@@ -388,6 +388,41 @@ class StockBarBootstrapTests(unittest.TestCase):
         self.assertTrue(after["bootstrap"]["history_ok"])
         self.assertEqual(after["bar_count"], 7)
 
+    def test_no_live_ticks_uses_fast_kbars_with_current_bar(self):
+        """共享連線收不到 Tick（hub 沒有即時 K 棒）：盤中改抓今天 kbars，進行中的 5 分K 也要出來，20 秒內不重打。"""
+        empty_hub = SimpleNamespace(get_live_bars=lambda code: [], get_live_bars_1m=lambda code: [])
+        clock = [100.0]
+        result = get_resilient_stock_bars("2344", "5m", service=self.service, hub=empty_hub,
+                                          now_ms=self.now_ms, monotonic_fn=lambda: clock[0])
+        self.assertTrue(result["bootstrap"]["fast_kbars"])
+        self.assertEqual(result["bootstrap"]["history_5m"], 1)   # 歷史那份只到收完的 09:00
+        self.assertEqual([bar["ts"] for bar in result["bars"]], [ts(2026, 8, 7, 9, 0), ts(2026, 8, 7, 9, 5)])
+        self.assertEqual(result["bars"][-1]["close"], 105.5)
+        self.assertTrue(result["bars"][0]["main_force_available"])   # 歷史的主力欄位保留
+        calls = self.service.api.kbars_calls
+        self.assertEqual(calls, 2)   # 歷史一次＋快速一次
+
+        clock[0] = 110.0
+        again = get_resilient_stock_bars("2344", "1m", service=self.service, hub=empty_hub,
+                                         now_ms=self.now_ms, monotonic_fn=lambda: clock[0])
+        self.assertTrue(again["bootstrap"]["fast_kbars"])
+        self.assertEqual(self.service.api.kbars_calls, calls)   # 20 秒內用快取
+        self.assertEqual(again["bars"][-1]["ts"], ts(2026, 8, 7, 9, 5))
+
+        clock[0] = 121.0
+        get_resilient_stock_bars("2344", "5m", service=self.service, hub=empty_hub,
+                                 now_ms=self.now_ms, monotonic_fn=lambda: clock[0])
+        self.assertEqual(self.service.api.kbars_calls, calls + 1)   # 過了 20 秒重抓
+
+    def test_fast_kbars_skipped_with_live_ticks_or_after_close(self):
+        get_resilient_stock_bars("2344", "5m", service=self.service, hub=self.hub, now_ms=self.now_ms)
+        self.assertEqual(self.service.api.kbars_calls, 1)   # 有即時 K 棒：不多抓
+        empty_hub = SimpleNamespace(get_live_bars=lambda code: [], get_live_bars_1m=lambda code: [])
+        after_close = get_resilient_stock_bars("2344", "5m", service=self.service, hub=empty_hub,
+                                               now_ms=ts(2026, 8, 7, 14, 0))
+        self.assertFalse(after_close["bootstrap"]["fast_kbars"])
+        self.assertEqual(self.service.api.kbars_calls, 1)
+
 
 TW = timezone(timedelta(hours=8))
 
