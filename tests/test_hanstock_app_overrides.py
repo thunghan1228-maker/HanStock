@@ -50,5 +50,25 @@ class HanstockAppOverrideTests(unittest.TestCase):
         self.assertIn("bootstrap", payload)
 
 
+    def test_futures_bars_route_only_allows_index_futures(self):
+        from unittest.mock import patch
+
+        calls = []
+
+        def fake(code, interval, **kw):
+            calls.append((code, interval, kw.get("history_days")))
+            return {"status": "ok", "code": code, "interval": interval, "bars": []}
+
+        with patch("futures_bar_bootstrap.get_resilient_futures_bars", fake):
+            ok = self.client.get("/api/hub/futures-bars/txfr1?interval=1m&days=3")
+            bad_code = self.client.get("/api/hub/futures-bars/NCFR1")
+            bad_interval = self.client.get("/api/hub/futures-bars/TXFR1?interval=1d")
+            bad_days = self.client.get("/api/hub/futures-bars/TXFR1?days=30")
+        self.assertEqual(ok.status_code, 200)
+        self.assertEqual(ok.json()["code"], "TXFR1")
+        self.assertEqual(calls, [("TXFR1", "1m", 3)])
+        self.assertEqual((bad_code.status_code, bad_interval.status_code, bad_days.status_code), (422, 422, 422))
+
+
 if __name__ == "__main__":
     unittest.main()

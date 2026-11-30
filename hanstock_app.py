@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import HTTPException
+from fastapi import HTTPException, Query
 from fastapi.responses import HTMLResponse
 
 import quote_service as quote_module
@@ -211,3 +211,25 @@ def get_resilient_hub_bars_5m(stock_code: str) -> dict[str, Any]:
     """今日股票 5 分 K：由 1 分 K 聚合並接續即時 Hub。"""
     code = _normalize_stock_code(stock_code)
     return get_resilient_stock_bars(code, "5m")
+
+
+# 2026-11-30 使用者：網站的台指期近月 5 分K 只有當盤十幾根（期交所／Yahoo 都只給當盤）。
+# 這裡用永豐期貨 kbars 給最近幾天的日盤＋夜盤 1 分K／5 分K（同一盤只抓一次歷史、有快取），網站再接上當盤即時。
+# 只開放有夜盤的指數期貨（台指、小台、微台），股票期貨照舊停用。
+FUTURES_BAR_CODES = {"TXFR1", "MXFR1", "TMFR1"}
+
+
+@app.get("/api/hub/futures-bars/{futures_code}")
+def get_hub_futures_bars(
+    futures_code: str,
+    interval: str = Query(default="5m"),
+    days: int = Query(default=5, ge=1, le=7),
+) -> dict[str, Any]:
+    code = str(futures_code).strip().upper()
+    if code not in FUTURES_BAR_CODES:
+        raise HTTPException(status_code=422, detail=f"只支援 {', '.join(sorted(FUTURES_BAR_CODES))}：{futures_code}")
+    if interval not in {"1m", "5m"}:
+        raise HTTPException(status_code=422, detail=f"interval 只能是 1m 或 5m：{interval}")
+    from futures_bar_bootstrap import get_resilient_futures_bars
+
+    return get_resilient_futures_bars(code, interval, history_days=days)
