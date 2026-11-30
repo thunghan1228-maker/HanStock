@@ -77,5 +77,30 @@ class EquitiesOnlyQuotesTests(unittest.TestCase):
         clear_futures_bar_bootstrap_cache()
 
 
+    @patch.dict(os.environ, {"SHIOAJI_STOCK_FUTURES_ENABLED": "false"})
+    def test_index_page_stock_futures_history_only_when_allowed(self):
+        """首頁的台積電期等三檔：功能關著時只查歷史 Kbars（allow_stock_history），不訂閱即時、也不碰股期服務。"""
+        from types import SimpleNamespace
+
+        clear_futures_bar_bootstrap_cache()
+        contract = SimpleNamespace(code="CDFR1", target_code="CDFL6", security_type="FUT")
+        broker = FakeService()
+        broker.api = TrackingApi()
+        broker.api.Contracts = SimpleNamespace(Futures={"CDF": {"CDFR1": contract}})
+        broker.ensure_extra_futures_subscription = Mock(side_effect=AssertionError("股期不可訂閱即時"))
+        blocked = get_resilient_futures_bars("CDFR1", "5m", service=broker, hub=EmptyHub(), now_ms=ts(9, 10))
+        self.assertEqual(blocked["status"], "disabled")
+        self.assertEqual(broker.api.kbar_calls, 0)
+        lookup = Mock(return_value=None)
+        result = get_resilient_futures_bars("CDFR1", "5m", service=broker, hub=EmptyHub(), now_ms=ts(9, 10),
+                                            allow_stock_history=True, stock_futures_lookup=lookup)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["code"], "CDFL6")
+        self.assertGreater(broker.api.kbar_calls, 0)
+        self.assertGreater(result["bar_count"], 0)
+        broker.ensure_extra_futures_subscription.assert_not_called()
+        clear_futures_bar_bootstrap_cache()
+
+
 if __name__ == "__main__":
     unittest.main()

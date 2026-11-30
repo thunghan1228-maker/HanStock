@@ -56,17 +56,19 @@ class HanstockAppOverrideTests(unittest.TestCase):
         calls = []
 
         def fake(code, interval, **kw):
-            calls.append((code, interval, kw.get("history_days")))
+            calls.append((code, interval, kw.get("history_days"), kw.get("allow_stock_history")))
             return {"status": "ok", "code": code, "interval": interval, "bars": []}
 
         with patch("futures_bar_bootstrap.get_resilient_futures_bars", fake):
+            stock = self.client.get("/api/hub/futures-bars/CDFR1?interval=5m&days=7")
             ok = self.client.get("/api/hub/futures-bars/txfr1?interval=1m&days=3")
             bad_code = self.client.get("/api/hub/futures-bars/NCFR1")
             bad_interval = self.client.get("/api/hub/futures-bars/TXFR1?interval=1d")
             bad_days = self.client.get("/api/hub/futures-bars/TXFR1?days=30")
         self.assertEqual(ok.status_code, 200)
         self.assertEqual(ok.json()["code"], "TXFR1")
-        self.assertEqual(calls, [("TXFR1", "1m", 3)])
+        self.assertEqual(stock.status_code, 200)
+        self.assertEqual(calls, [("CDFR1", "5m", 7, True), ("TXFR1", "1m", 3, False)])
         self.assertEqual((bad_code.status_code, bad_interval.status_code, bad_days.status_code), (422, 422, 422))
 
 
