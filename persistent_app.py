@@ -147,6 +147,9 @@ async def _persistent_lifespan(fastapi_app):
 
             start_stock_models_collector()  # 選股模型十個＋一年回測（FinMind 回補法人、融資、當沖、營收；2026-11-26 使用者）
             start_daytrade_collector()  # 現股當沖排行：上市證交所直抓、上櫃鏡像（首頁「週轉率高／現股當沖」，2026-11-19 使用者）
+            from warrant_main_force import start_warrant_main_force_collector
+
+            start_warrant_main_force_collector()  # 權證主力：K 線圖打開的股票，成交前 15 大權證的 FinMind 分點（溫老師版第 4 格箭頭，2026-12-02 使用者）
             start_fundamentals_collector()  # 本益比、月營收、股本、集保週籌碼（波段日報第二階段）
             start_etf_collector()  # 主動式 ETF 五檔每日持股（下午報第三階段）
             start_swing_report_collector()  # 波段日報：收盤後整理、每日保存（2026-09-26 使用者）
@@ -2227,6 +2230,15 @@ def get_checkup_status() -> dict[str, Any]:
 def post_checkup_rebuild() -> dict[str, Any]:
     """立刻重算最新一天的健診表。"""
     return {"status": "ok", "result": rebuild_checkup()}
+
+
+@app.get("/api/hub/warrant-main-force/{stock_code}")
+def get_warrant_main_force(stock_code: str, days: int = Query(120, ge=1, le=400)) -> dict[str, Any]:
+    """權證主力（K 線圖溫老師版第 4 格箭頭）：這檔成交金額前 15 大權證的 FinMind 分點，認購買進算多、認售買進算空，
+    買超前 15 家＋賣超前 15 家＝淨額（元）；> 0 權證主力買進、< 0 賣出。第一次查會在背景補最近約 3 個月（pending=true）。"""
+    from warrant_main_force import warrant_main_force_payload
+
+    return warrant_main_force_payload(_normalize_stock_code(stock_code), days)
 
 
 @app.get("/api/hub/bars1d/{stock_code}")
