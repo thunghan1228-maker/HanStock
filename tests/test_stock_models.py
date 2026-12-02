@@ -249,8 +249,8 @@ class DailyExtrasTests(unittest.TestCase):
             connection.execute("INSERT INTO margin_daily (trade_date, stock_code, market, margin_buy, margin_sell, margin_repay, margin_prev, margin_balance, margin_limit, short_balance, source, updated_at) "
                                "VALUES ('2026-11-26', '2344', 'TSE', 0, 0, 0, 0, 31000, 0, 0, 'test', 'x')")
         got = module.daily_extras("2344")
-        self.assertEqual(got["2026-11-25"], {"instNet": 1500, "marginBal": 30000})
-        self.assertEqual(got["2026-11-26"], {"instNet": 1600, "marginBal": 31000})
+        self.assertEqual(got["2026-11-25"], {"instNet": 1500, "foreignNet": 1000, "trustNet": 500, "marginBal": 30000})
+        self.assertEqual(got["2026-11-26"], {"instNet": 1600, "foreignNet": 2000, "trustNet": -400, "marginBal": 31000})
 
 
 class RunOnceTests(unittest.TestCase):
