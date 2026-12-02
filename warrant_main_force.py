@@ -200,9 +200,18 @@ def top_warrants(stock_code: str, trade_date: str, limit: int = TOP_WARRANTS) ->
 
 
 def _finmind_warrant_rows(warrant_code: str, trade_date: str) -> list[dict[str, Any]]:
+    import urllib.error
+
     from finmind_broker_branch_collector import _request_json
 
-    payload = _request_json(FINMIND_WARRANT_URL, {"data_id": warrant_code, "date": trade_date})
+    try:
+        payload = _request_json(FINMIND_WARRANT_URL, {"data_id": warrant_code, "date": trade_date})
+    except urllib.error.HTTPError as error:   # 2026-12-03 上線後回 400：把 FinMind 回的訊息（例如方案等級不夠、參數錯）記下來，才知道問題在哪
+        try:
+            body = error.read().decode("utf-8", "replace")[:300]
+        except Exception:  # noqa: BLE001
+            body = ""
+        raise RuntimeError(f"FinMind 權證分點 HTTP {error.code}（{warrant_code} {trade_date}）：{body}") from error
     with _lock:
         _runtime["apiCalls"] = int(_runtime.get("apiCalls") or 0) + 1
     data = payload.get("data")
