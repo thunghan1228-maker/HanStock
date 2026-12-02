@@ -109,6 +109,21 @@ class WarrantMainForceTests(unittest.TestCase):
         with database.get_connection() as connection:
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM warrant_main_force_watch WHERE stock_code='2454'").fetchone()[0], 1)
 
+    def test_finmind_http_error_keeps_message(self) -> None:
+        import io
+        import urllib.error
+
+        import finmind_broker_branch_collector as fbc
+
+        def boom(url, params):
+            raise urllib.error.HTTPError(url, 400, "Bad Request", {}, io.BytesIO('{"msg":"Your level is register","status":400}'.encode()))
+
+        with patch.object(fbc, "_request_json", boom):
+            with self.assertRaises(RuntimeError) as ctx:
+                wmf._finmind_warrant_rows("030001", "2026-12-02")
+        self.assertIn("Your level is register", str(ctx.exception))
+        self.assertIn("HTTP 400", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
