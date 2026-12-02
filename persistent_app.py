@@ -2233,8 +2233,10 @@ def post_checkup_rebuild() -> dict[str, Any]:
 def get_daily_bars(
     stock_code: str,
     limit: int = Query(260, ge=1, le=2000),
+    adjusted: bool = Query(False),
 ) -> dict[str, Any]:
     """個股日K；來源是官方 TWSE/TPEx 盤後資料（跟 Shioaji 訂閱無關），
+    adjusted=1：還原日線（分割減資＋除息），K 線圖溫老師版用（照 XQ 還原日線圖）。
     背景收集器每天定期回補最新交易日，並只保留最近365個交易日。
 
     每根日K會補上 mainNet（當天主力淨量），來源是主力副圖 5 分K依交易日
@@ -2254,10 +2256,17 @@ def get_daily_bars(
         day = str(bar["ts"])[:10]
         ex = extras.get(day) or {}
         bar["instNet"] = ex.get("instNet")
+        bar["foreignNet"] = ex.get("foreignNet")
+        bar["trustNet"] = ex.get("trustNet")
         bar["marginBal"] = ex.get("marginBal")
         bar["mainNet"] = daily_net.get(day)
         amounts, close = big.get(day), bar.get("close")
         bar["bigNet"] = round((amounts[0] - amounts[1]) / (float(close) * 1000), 1) if amounts and close else None   # 張：金額 ÷（收盤價 × 1000），跟前端分K 的換算一樣
+    adjust_events: list[dict[str, Any]] = []
+    if adjusted:
+        from daily_bars_store import adjust_daily_bar_dicts
+
+        bars, adjust_events = adjust_daily_bar_dicts(code, bars)
     return {
         "status": "ok",
         "code": code,
@@ -2265,6 +2274,7 @@ def get_daily_bars(
         "bar_count": len(bars),
         "bars": bars,
         "source": "twse_tpex_official_after_hours",
+        **({"adjusted": True, "adjust_events": adjust_events} if adjusted else {}),
     }
 
 
