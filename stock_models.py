@@ -1511,7 +1511,7 @@ def summarize(trades: list[dict[str, Any]], series: dict[str, StockSeries], days
 # ------------------------------------------------------------------ 個股日K附加（個股頁主力成本線、散戶副圖用）
 
 def daily_extras(code: str) -> dict[str, dict[str, int]]:
-    """{日期: {"instNet": 外資＋投信淨買（張）, "foreignNet": 外資, "trustNet": 投信, "marginBal": 融資餘額（張）}}。2026-11-26 使用者：個股頁加主力成本線（估）、散戶副圖（近似）。
+    """{日期: {"instNet": 外資＋投信淨買（張）, "foreignNet": 外資, "trustNet": 投信, "dealerNet": 自營商, "marginBal": 融資餘額（張）}}。2026-11-26 使用者：個股頁加主力成本線（估）、散戶副圖（近似）。
     法人／融資先用官方表，沒有的日子用 FinMind 回補的（一年）。"""
     from chips_daily import _schema as chips_schema
     from margin_balance import _schema as margin_schema
@@ -1524,12 +1524,13 @@ def daily_extras(code: str) -> dict[str, dict[str, int]]:
         chips_schema(connection)
         margin_schema(connection)
         for table in ("model_inst_daily", "institutional_daily"):   # 官方表（institutional_daily）後讀，蓋掉 FinMind 回補的
-            for row in connection.execute(f"SELECT trade_date, foreign_net, trust_net FROM {table} WHERE stock_code = ?", (code,)):
+            for row in connection.execute(f"SELECT trade_date, foreign_net, trust_net, dealer_net FROM {table} WHERE stock_code = ?", (code,)):
                 day = out.setdefault(str(row["trade_date"]), {})
                 fn, tn = int(row["foreign_net"]), int(row["trust_net"])
                 day["instNet"] = round((fn + tn) / 1000)
                 day["foreignNet"] = round(fn / 1000)   # 2026-12-02 溫老師版「主力籌碼連買」：外、投分開標
                 day["trustNet"] = round(tn / 1000)
+                day["dealerNet"] = round(int(row["dealer_net"]) / 1000)   # 2026-12-03 使用者：蔡老師版最下面一格加自營商（權證避險）
         for row in connection.execute("SELECT trade_date, balance FROM model_margin_daily WHERE stock_code = ?", (code,)):
             out.setdefault(str(row["trade_date"]), {})["marginBal"] = int(row["balance"])
         for row in connection.execute("SELECT trade_date, margin_balance FROM margin_daily WHERE stock_code = ?", (code,)):

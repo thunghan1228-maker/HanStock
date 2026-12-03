@@ -2295,6 +2295,7 @@ def get_daily_bars(
         bar["instNet"] = ex.get("instNet")
         bar["foreignNet"] = ex.get("foreignNet")
         bar["trustNet"] = ex.get("trustNet")
+        bar["dealerNet"] = ex.get("dealerNet")   # 自營商買賣超（張，含避險）
         bar["marginBal"] = ex.get("marginBal")
         bar["mainNet"] = daily_net.get(day)
         amounts, close = big.get(day), bar.get("close")
