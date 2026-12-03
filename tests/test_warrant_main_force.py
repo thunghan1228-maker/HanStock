@@ -124,6 +124,24 @@ class WarrantMainForceTests(unittest.TestCase):
         self.assertIn("Your level is register", str(ctx.exception))
         self.assertIn("HTTP 400", str(ctx.exception))
 
+    def test_plan_error_pauses_and_skips_enqueue(self) -> None:
+        with patch.object(wmf, "_paused_until", 0.0):
+            wmf.enqueue("2330")
+            self.assertIn("2330", wmf._queued)
+            wmf._note_error(RuntimeError('FinMind 權證分點 HTTP 400：{"msg":"Your level is register."}'))
+            self.assertTrue(wmf.plan_paused())
+            self.assertEqual(len(wmf._queued), 0)
+            wmf.enqueue("2454")
+            self.assertNotIn("2454", wmf._queued)
+            out = wmf.warrant_main_force_payload("2454", 30, start=False)
+            self.assertTrue(out["runtime"]["paused"])
+        wmf._runtime.pop("pausedReason", None)
+
+    def test_other_errors_do_not_pause(self) -> None:
+        with patch.object(wmf, "_paused_until", 0.0):
+            wmf._note_error(RuntimeError("timeout"))
+            self.assertFalse(wmf.plan_paused())
+
 
 if __name__ == "__main__":
     unittest.main()
