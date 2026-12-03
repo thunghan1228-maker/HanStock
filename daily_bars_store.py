@@ -116,12 +116,12 @@ def daily_bars_storage_status() -> dict[str, Any]:
 def adjust_daily_bar_dicts(stock_code: str, bars: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """還原日線（2026-12-02 使用者：K 線圖溫老師版照 XQ 的「還原日線圖」）：套分割／減資（price_adjust）＋除息（dividend_adjust，上市、上櫃都套）。
     事件日以前的開高低收乘上因子（之後所有事件連乘）、量除以因子；回 (還原後的日K, [{date, factor}] 套到的事件)。
-    除息事件只有現金股利（dividend_adjust 只存純除息），所以配股的除權不還原。"""
+    2026-12-03 使用者給富喬 XQ 截圖：10/15 配股除權（因子約 0.949）XQ 有還原、我們沒有，10 月以前的天燈線整段差 5% → 除權、除權息也還原。"""
     import dividend_adjust
     import price_adjust
 
     code = str(stock_code).strip().upper()
-    events = list(price_adjust.load_events([code]).get(code, [])) + list(dividend_adjust.load_events([code]).get(code, []))
+    events = list(price_adjust.load_events([code]).get(code, [])) + list(dividend_adjust.load_events([code], include_rights=True).get(code, []))
     events.sort()
     if not events or not bars:
         return bars, []

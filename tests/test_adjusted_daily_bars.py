@@ -44,6 +44,15 @@ class AdjustedDailyBarsTests(unittest.TestCase):
         self.assertEqual(out[0]["instNet"], 5)                        # 其他欄位保留
         self.assertEqual([e["date"] for e in used], ["2026-07-03", "2026-07-06"])
 
+    def test_rights_event_also_adjusts(self) -> None:
+        """2026-12-03 富喬：配股除權 XQ 還原日線有還原 → 我們也還原（均線分數那邊照舊不用）。"""
+        dividend_adjust.save_events([{"code": "1815", "date": "2026-07-03", "prevClose": 134.0, "refPrice": 127.2, "source": "twse", "note": "權"}])
+        out, used = adjust_daily_bar_dicts("1815", _bars())
+        self.assertAlmostEqual(out[0]["close"], 100.0 * 127.2 / 134.0, places=3)
+        self.assertAlmostEqual(out[2]["close"], 100.0)
+        self.assertEqual([e["date"] for e in used], ["2026-07-03"])
+        self.assertEqual(dividend_adjust.load_events(["1815"]), {})
+
     def test_other_stock_events_ignored(self) -> None:
         dividend_adjust.save_events([{"code": "2317", "date": "2026-07-03", "prevClose": 100.0, "refPrice": 95.0, "factor": 0.95, "source": "twse", "note": "息"}])
         out, used = adjust_daily_bar_dicts("2330", _bars())

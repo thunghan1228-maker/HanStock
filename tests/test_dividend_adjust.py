@@ -36,10 +36,11 @@ MIRROR_PAYLOAD = {"year": 2026, "fields": TPEX_PAYLOAD["tables"][0]["fields"], "
 class ParseTests(unittest.TestCase):
     def test_twse(self) -> None:
         rows = module.parse_table(TWSE_PAYLOAD, source="twse")
-        self.assertEqual([(r["code"], r["date"], r["prevClose"], r["refPrice"]) for r in rows], [("2330", "2025-10-21", 1500.0, 1495.0)])
+        self.assertEqual([(r["code"], r["date"], r["prevClose"], r["refPrice"]) for r in rows][0], ("2330", "2025-10-21", 1500.0, 1495.0))
         self.assertAlmostEqual(rows[0]["factor"], 1495 / 1500)
         self.assertEqual(rows[0]["note"], "息")
-        self.assertEqual({r["code"] for r in rows}, {"2330"})                  # 除權、除權息的不還原（老師只還原現金股利）
+        self.assertEqual([r["code"] for r in rows], ["2330", "1711", "6874"])   # 除權、除權息也存（K 線圖還原日線用）；因子怪、沒變動、沒前收的不收
+        self.assertEqual([r["note"] for r in rows], ["息", "權", "權息"])
 
     def test_tpex_raw_and_mirror(self) -> None:
         for payload in (TPEX_PAYLOAD, MIRROR_PAYLOAD):
@@ -70,7 +71,7 @@ class StoreTests(unittest.TestCase):
 
     def test_save_and_load(self) -> None:
         events = module.parse_table(TWSE_PAYLOAD, source="twse") + module.parse_table(TPEX_PAYLOAD, source="tpex")
-        self.assertEqual(module.save_events(events), 2)
+        self.assertEqual(module.save_events(events), 4)                       # 2330 除息、1711 除權、6874 除權息、6173 除息
         self.assertEqual(module.save_events(events), 0)                       # 一樣的資料再寫：沒有「變」
         changed = [{**events[0], "refPrice": 1494.0}]
         self.assertEqual(module.save_events(changed), 1)                      # 參考價變了：算一筆
@@ -78,8 +79,17 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(set(loaded), {"2330", "6173"})
         self.assertAlmostEqual(loaded["2330"][0][1], 1494 / 1500, places=6)
         self.assertEqual(list(module.load_events(["6173"])), ["6173"])
-        self.assertEqual(module.last_event_date(), "2025-10-21")
-        self.assertEqual(module.event_counts()["twse"]["n"], 1)
+        self.assertEqual(module.last_event_date(), "2025-10-24")                # 最後一筆是除權（永光、倍力 10/24）
+        self.assertEqual(module.event_counts()["twse"]["n"], 3)
+
+    def test_rights_events_only_when_asked(self) -> None:
+        """除權、除權息存起來，但預設（均線分數、細產業指數）不用；K 線圖還原日線用 include_rights=True。"""
+        self.assertFalse(module.has_rights_events())
+        module.save_events(module.parse_table(TWSE_PAYLOAD, source="twse"))
+        self.assertTrue(module.has_rights_events())
+        self.assertEqual(set(module.load_events()), {"2330"})
+        self.assertEqual(set(module.load_events(include_rights=True)), {"2330", "1711", "6874"})
+        self.assertEqual(set(module.score_events()), {"2330"})
 
     def test_adjust_closes(self) -> None:
         module.save_events([{"code": "2330", "date": "2025-10-21", "prevClose": 100.0, "refPrice": 90.0, "source": "twse"}])
@@ -131,7 +141,7 @@ class StoreTests(unittest.TestCase):
 
         out = module.refresh(date(2025, 10, 5), date(2025, 12, 10), fetcher=fetcher, mirror=lambda y: MIRROR_PAYLOAD, sleep=lambda s: None)
         self.assertEqual(calls, [("20251001", "20251031"), ("20251101", "20251130"), ("20251201", "20251210")])
-        self.assertEqual((out["twse"], out["tpex"], out["changed"]), (2, 1, 2))   # 同一檔同一天只存一筆，所以 twse 兩個月只算新增 1 筆＋tpex 1 筆
+        self.assertEqual((out["twse"], out["tpex"], out["changed"]), (6, 1, 4))   # 同一檔同一天只存一筆：twse 兩個月各 3 筆（息、權、權息）只算新增 3 筆＋tpex 1 筆
         self.assertEqual(len(out["errors"]), 1)
         self.assertIn("2025-11", out["errors"][0])
 

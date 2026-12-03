@@ -5,7 +5,7 @@
 這裡另外記「除權息日、除權息前收盤價、除權息參考價」，因子＝參考價 ÷ 前收盤價；除權息日以前的價格都乘上因子
 （之後所有事件的因子連乘，跟 price_adjust 同一套算法，直接用 price_adjust.adjust_bars）。
 
-**只還原現金股利（純除息）**：含股票股利的事件（除權、除權息）不還原。2026-10-24 拿老師 10/22 前 60 名 60 檔逐檔試過三種規則——
+**均線分數只還原現金股利（純除息）**：含股票股利的事件（除權、除權息）不還原（2026-12-03 起除權事件也存，但 load_events 預設濾掉，只有 K 線圖蔡老師版的還原日線用）。2026-10-24 拿老師 10/22 前 60 名 60 檔逐檔試過三種規則——
 不還原（5 檔不對）、全部還原（倍力 6874 的 9/3 除權息、永光 1711 的 10/20 除權會多算 3 檔不對）、只還原純除息（伊雲谷、日友都對上，沒有多錯的）——
 老師的還原價看起來只還原現金股利，所以照這個做。
 
@@ -127,7 +127,7 @@ def parse_table(payload: Any, *, source: str) -> list[dict[str, Any]]:
         if factor == 1.0 or not (MIN_FACTOR <= factor <= MAX_FACTOR):
             continue
         note = str(row[i_kind]).strip() if i_kind is not None and i_kind < len(row) else None
-        if not note or "息" not in note or "權" in note:      # 只收純除息（證交所寫「息」、櫃買寫「除息」）；除權、除權息不還原
+        if not note or ("息" not in note and "權" not in note):   # 2026-12-03：除權、除權息也存（K 線圖蔡老師版照 XQ 還原日線要用）；均線分數照舊只用純除息（load_events 預設濾掉）
             continue
         out.append({"code": code, "date": day, "prevClose": prev, "refPrice": ref, "factor": factor, "source": source, "note": note})
     return out
@@ -161,14 +161,20 @@ def save_events(events: Iterable[dict[str, Any]]) -> int:
     return changed
 
 
-def load_events(codes: Iterable[str] | None = None, *, skip_sources: Iterable[str] = ()) -> dict[str, list[tuple[str, float]]]:
-    """{代號: [(除權息日, 因子), ...舊到新]}。skip_sources＝不要的事件來源（twse／tpex）。"""
+def is_rights(note: Any) -> bool:
+    """除權、除權息（含股票股利、現增）；純除息回 False。"""
+    return bool(note) and "權" in str(note)
+
+
+def load_events(codes: Iterable[str] | None = None, *, skip_sources: Iterable[str] = (), include_rights: bool = False) -> dict[str, list[tuple[str, float]]]:
+    """{代號: [(除權息日, 因子), ...舊到新]}。skip_sources＝不要的事件來源（twse／tpex）。
+    include_rights＝連除權、除權息一起（K 線圖蔡老師版的還原日線，照 XQ）；預設只有純除息（均線分數、細產業指數等原本的用法，老師的分數只還原現金股利）。"""
     initialize_database()
     skip = {str(x) for x in skip_sources}
     with get_connection() as connection:
         _schema(connection)
-        rows = connection.execute("SELECT stock_code, ex_date, factor, source FROM dividend_events ORDER BY ex_date").fetchall()
-    rows = [r for r in rows if str(r["source"]) not in skip]
+        rows = connection.execute("SELECT stock_code, ex_date, factor, source, note FROM dividend_events ORDER BY ex_date").fetchall()
+    rows = [r for r in rows if str(r["source"]) not in skip and (include_rights or not is_rights(r["note"]))]
     wanted = {str(c).strip().upper() for c in codes} if codes is not None else None
     out: dict[str, list[tuple[str, float]]] = {}
     for r in rows:
@@ -207,6 +213,15 @@ def score_events(codes: Iterable[str] | None = None) -> dict[str, list[tuple[str
     for code, events in cash_reduction_undo(codes).items():
         out.setdefault(code, []).extend(events)
     return {c: sorted(v) for c, v in out.items()}
+
+
+def has_rights_events() -> bool:
+    """資料庫裡有沒有除權事件（2026-12-03 以前只存純除息；沒有就要整段重抓一次）。"""
+    initialize_database()
+    with get_connection() as connection:
+        _schema(connection)
+        row = connection.execute("SELECT 1 FROM dividend_events WHERE note LIKE '%權%' LIMIT 1").fetchone()
+    return row is not None
 
 
 def last_event_date() -> str | None:
