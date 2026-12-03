@@ -429,7 +429,7 @@ def refresh_dividends(start: date, today: date, *, fetcher: Callable[..., Any] =
     資料庫已經有事件就只重抓最近 60 天（到下個月底，證交所會先公布要除權息的），沒有（第一次）就從日K補到的起點抓。"""
     last = dividend_adjust.last_event_date()
     begin = start
-    if last:
+    if last and dividend_adjust.has_rights_events():   # 2026-12-03 起也存除權：還沒有除權事件＝舊資料，整段重抓一次
         begin = max(start, date.fromisoformat(last) - timedelta(days=DIVIDEND_REFETCH_DAYS))
         begin = min(begin, today - timedelta(days=DIVIDEND_REFETCH_DAYS))
     end = today + timedelta(days=31)
