@@ -1252,6 +1252,31 @@ def get_turnover_watch(codes: str | None = Query(None, max_length=4000), scope: 
     return turnover_watch_payload(codes.split(","))
 
 
+@app.get("/api/hub/industry-index")
+def get_industry_index() -> dict[str, Any]:
+    """細產業指數（2026-12-03 使用者：細產業要有指數點數＋K 線）：每個細產業（ind:／node:／sub: 開頭，跟 tw-groups 細產業面板同一份分類）
+    最近兩天的收盤點數與成交值；市值加權、還原價算漲跌、第一次算的那天＝1000 點。官方日K進來後背景重算（約幾秒）。"""
+    from industry_index import summary_payload
+
+    return summary_payload()
+
+
+@app.get("/api/hub/industry-index/bars")
+def get_industry_index_bars(key: str = Query(..., min_length=6, max_length=40, pattern="^(ind|node|sub):[0-9A-Z:]+$"),
+                            limit: int = Query(260, ge=1, le=2000)) -> dict[str, Any]:
+    """一個細產業指數的日K（格式跟個股日K一樣，舊到新）＋成分股股本（張；前端盤中用即時報價接今天那根）。"""
+    from industry_index import bars_payload
+
+    return bars_payload(key, limit)
+
+
+@app.get("/api/hub/industry-index/status")
+def get_industry_index_status() -> dict[str, Any]:
+    from industry_index import status as industry_index_status
+
+    return {"status": "ok", **industry_index_status()}
+
+
 @app.get("/api/hub/margin-maintenance")
 def get_margin_maintenance(days: int = Query(20, ge=2, le=120)) -> dict[str, Any]:
     """大盤融資維持率（2026-11-21 使用者：首頁融資那塊最上面，每天更新）：上市所有融資股票市值 ÷ 融資借款；
