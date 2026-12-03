@@ -1721,14 +1721,15 @@ def get_eps_board(season: str | None = Query(None, pattern=r"^20[0-9]{2}Q[1-4]$"
 
 
 @app.get("/api/hub/txf-mis")
-def get_txf_mis(market: str = Query("0"), cid: str = Query("TXF")) -> dict[str, Any]:
+def get_txf_mis(market: str = Query("0"), cid: str = Query("TXF"), kind: str = Query("")) -> dict[str, Any]:
     """期交所 MIS 報價代打（tw-groups 的 Worker 直接打期交所被回 HTTP 520 時改走這裡）；原樣回期交所的 JSON。
-    cid＝TXF（臺指期）／CDF（台積電期）／CCF（聯電期）／NYF（台灣50ETF期），2026-11-30 首頁加後三個。"""
+    cid＝TXF（臺指期）／CDF（台積電期）／CCF（聯電期）／NYF（台灣50ETF期），2026-11-30 首頁加後三個；
+    2026-12-03 起其他股期（兩個英文字母＋F）也代打，kind＝4 股票期貨、5 ETF 期貨、8 小型股票期貨、9 小型 ETF 期貨。"""
     from fastapi import HTTPException
     from txf_mis import quote_list
 
     try:
-        return quote_list(market, cid)
+        return quote_list(market, cid, kind or None)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:  # noqa: BLE001
