@@ -83,6 +83,26 @@ class TxfMisTests(unittest.TestCase):
             module.chart_1m("qffl6-f")
             self.assertEqual(calls[-1], {"SymbolID": "QFFL6-F"})
 
+    def test_all_returns_near_month_per_product(self) -> None:
+        """cid＝ALL：整類一次問（CID 空白），每個商品只留近月那一列（日盤 -F、夜盤 -M 分開），現貨列（-S）不要。"""
+        calls: list[dict] = []
+        rows = [{"SymbolID": s} for s in ("DFF-S", "DFFL6-F", "DFFA7-F", "QFF-S", "QFFL6-M", "QFFL6-F", "QFFA7-F", "BAD", "DFFC7-F")]
+
+        def fake_urlopen(request, timeout=0):
+            calls.append(json.loads(request.data.decode("utf-8")))
+            return FakeResponse(json.dumps({"RtCode": "0", "RtData": {"QuoteList": rows}}).encode("utf-8"))
+
+        with patch.object(module.urllib.request, "urlopen", fake_urlopen):
+            day = module.quote_list("0", "all", "4")
+            self.assertEqual([r["SymbolID"] for r in day["RtData"]["QuoteList"]], ["DFFL6-F", "QFFL6-F"])
+            self.assertEqual((calls[-1]["CID"], calls[-1]["KindID"]), ("", "4"))
+            night = module.quote_list("1", "ALL", "4")
+            self.assertEqual([r["SymbolID"] for r in night["RtData"]["QuoteList"]], ["QFFL6-M"])
+            module.quote_list("0", "ALL", "4")                           # 快取：不再打
+            self.assertEqual(len(calls), 2)
+            with self.assertRaises(ValueError):
+                module.quote_list("0", "ALL", "1")                       # 台指期那類不整包代打
+
     def test_error_propagates(self) -> None:
         def boom(request, timeout=0):
             raise OSError("連不上")
