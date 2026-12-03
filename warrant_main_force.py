@@ -36,6 +36,8 @@ FIRST_DATE = "2023-06-21"   # FinMind 權證分點從這天開始有資料
 DAILY_READY = (18, 20)      # FinMind 權證分點每天 18:00 更新
 
 _lock = threading.RLock()
+PLAN_PAUSE_SECONDS = max(600, int(os.getenv("HANSTOCK_WARRANT_PLAN_PAUSE_SECONDS", str(6 * 3600))))
+_paused_until = 0.0   # FinMind 回「方案等級不夠」：先停 PLAN_PAUSE_SECONDS，不再一直打（2026-12-03：免費帳號查權證分點回 400 Your level is register）
 _queue: deque[str] = deque()
 _queued: set[str] = set()
 _started = False
@@ -282,7 +284,24 @@ def missing_dates(stock_code: str, days: int = BACKFILL_DAYS, now: datetime | No
     return [d for d in dates if d not in have]
 
 
+def plan_paused(now: float | None = None) -> bool:
+    return (now if now is not None else time.time()) < _paused_until
+
+
+def _note_error(error: Exception) -> None:
+    """FinMind 說方案等級不夠（Your level is ...）：暫停一段時間、清掉排隊，升級後會自己恢復。"""
+    global _paused_until
+    if "Your level is" in str(error):
+        _paused_until = time.time() + PLAN_PAUSE_SECONDS
+        with _lock:
+            _queue.clear()
+            _queued.clear()
+            _runtime["pausedReason"] = "FinMind 方案不夠（權證分點要 Sponsor），暫停到 " + datetime.fromtimestamp(_paused_until, TAIPEI).isoformat(timespec="minutes")
+
+
 def enqueue(stock_code: str) -> None:
+    if plan_paused():
+        return
     with _lock:
         if stock_code not in _queued:
             _queued.add(stock_code)
@@ -329,6 +348,7 @@ def _loop() -> None:
                 if code:
                     _queued.discard(code)
                 _runtime.update(running=False, current=None, lastError=str(error))
+            _note_error(error)
             time.sleep(60)
         time.sleep(5)
 
@@ -362,6 +382,7 @@ def warrant_main_force_payload(stock_code: str, days: int = 120, *, start: bool 
     with _lock:
         runtime = dict(_runtime)
         queued = stock_code in _queued
+    runtime["paused"] = plan_paused()
     return {
         "status": "ok", "code": stock_code,
         "rows": [{"date": r["trade_date"], "net": r["net"], "topBuy": r["top_buy"], "topSell": r["top_sell"],
