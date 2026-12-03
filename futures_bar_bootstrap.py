@@ -23,7 +23,7 @@ NIGHT_SESSION_PREFIXES = ("TXF", "MXF", "TMF")
 MAX_KBARS_CALENDAR_DAYS = 30
 # 2026-11-30 使用者：台積電期、聯電期、台灣50ETF期有盤後交易（夜盤 17:25～隔天 05:00）。期交所 MIS 從當天 18:00
 # 起也擋後端，網站改用這裡的永豐 Kbars：時段要認得夜盤，live=1 時當盤每 60 秒重抓一次（只抓當盤那一兩天，不重抓前幾天）。
-STOCK_NIGHT_SESSION_PREFIXES = ("CDF", "CCF", "NYF")
+STOCK_NIGHT_SESSION_PREFIXES = ("CDF", "CCF", "NYF", "QFF", "SRF")   # 2026-12-03：XQ 上小型台積電期（QFF）、小型台灣50期（SRF）也有夜盤
 STOCK_NIGHT_START_MINUTE = 17 * 60 + 25
 LIVE_REFRESH_SECONDS = 60.0
 

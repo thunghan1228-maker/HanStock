@@ -62,13 +62,15 @@ class HanstockAppOverrideTests(unittest.TestCase):
         with patch("futures_bar_bootstrap.get_resilient_futures_bars", fake):
             stock = self.client.get("/api/hub/futures-bars/CDFR1?interval=5m&days=7")
             ok = self.client.get("/api/hub/futures-bars/txfr1?interval=1m&days=3")
-            bad_code = self.client.get("/api/hub/futures-bars/NCFR1")
+            bad_code = self.client.get("/api/hub/futures-bars/NCXR1")
+            other_stock = self.client.get("/api/hub/futures-bars/pjfr1?interval=5m&days=7&live=1")   # 2026-12-03 其他股期近月也給
             bad_interval = self.client.get("/api/hub/futures-bars/TXFR1?interval=1d")
             bad_days = self.client.get("/api/hub/futures-bars/TXFR1?days=30")
         self.assertEqual(ok.status_code, 200)
         self.assertEqual(ok.json()["code"], "TXFR1")
         self.assertEqual(stock.status_code, 200)
-        self.assertEqual(calls, [("CDFR1", "5m", 7, True), ("TXFR1", "1m", 3, False)])
+        self.assertEqual(other_stock.status_code, 200)
+        self.assertEqual(calls, [("CDFR1", "5m", 7, True), ("TXFR1", "1m", 3, False), ("PJFR1", "5m", 7, True)])
         self.assertEqual((bad_code.status_code, bad_interval.status_code, bad_days.status_code), (422, 422, 422))
 
     def test_futures_bars_live_refresh_only_for_night_stock_futures(self):
@@ -84,7 +86,8 @@ class HanstockAppOverrideTests(unittest.TestCase):
             self.client.get("/api/hub/futures-bars/CDFR1?interval=1m&days=4&live=1")
             self.client.get("/api/hub/futures-bars/NYFR1?interval=5m")
             self.client.get("/api/hub/futures-bars/TXFR1?interval=1m&live=1")
-        self.assertEqual(calls, [("CDFR1", True), ("NYFR1", False), ("TXFR1", False)])
+            self.client.get("/api/hub/futures-bars/QFFR1?interval=1m&live=1")
+        self.assertEqual(calls, [("CDFR1", True), ("NYFR1", False), ("TXFR1", False), ("QFFR1", True)])
 
 
 if __name__ == "__main__":

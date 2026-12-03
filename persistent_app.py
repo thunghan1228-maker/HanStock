@@ -1720,6 +1720,19 @@ def get_eps_board(season: str | None = Query(None, pattern=r"^20[0-9]{2}Q[1-4]$"
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
+@app.get("/api/hub/sf-snapshots")
+def get_sf_snapshots_endpoint(cids: str = Query("")) -> Any:
+    """股期近月報價（永豐 Snapshot，2026-12-03 自選股放股期近月）：cids＝PJF,QFF,…（兩個英文字母＋F），各取近月連續合約 R1，一次一批，15 秒快取。"""
+    from stock_futures_snapshots import get_sf_snapshots
+
+    try:
+        return get_sf_snapshots(cids.split(","))
+    except ValueError as exc:
+        return JSONResponse({"status": "error", "error": str(exc), "quotes": {}}, status_code=422)
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"status": "error", "error": str(exc)[:300], "quotes": {}}, status_code=503)
+
+
 @app.get("/api/hub/txf-mis")
 def get_txf_mis(market: str = Query("0"), cid: str = Query("TXF"), kind: str = Query("")) -> dict[str, Any]:
     """期交所 MIS 報價代打（tw-groups 的 Worker 直接打期交所被回 HTTP 520 時改走這裡）；原樣回期交所的 JSON。

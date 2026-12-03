@@ -219,6 +219,13 @@ def get_resilient_hub_bars_5m(stock_code: str) -> dict[str, Any]:
 # 2026-11-30 使用者：首頁台積電期、聯電期、台灣50ETF期的 5 分K 也要前幾天 → 這三檔只查歷史 Kbars（不訂閱即時行情）。
 FUTURES_BAR_CODES = {"TXFR1", "MXFR1", "TMFR1", "CDFR1", "CCFR1", "NYFR1"}
 STOCK_HISTORY_CODES = {"CDFR1", "CCFR1", "NYFR1"}
+# 2026-12-03 使用者：自選股「熱門股票期貨」「小型股票期貨」放股期近月（照 XQ：FIPJF*1 台光電期近月、FISFF*1 小型台光電期近月），
+# 期交所 MIS 擋後端，K 線圖要靠這裡：其他股票期貨／小型股期的近月（兩個英文字母＋F 再接 R1）也查歷史 Kbars、當盤每 60 秒重抓（不訂閱即時行情）
+INDEX_FUTURES_BAR_CODES = {"TXFR1", "MXFR1", "TMFR1"}
+
+
+def _is_stock_futures_r1(code: str) -> bool:
+    return len(code) == 5 and code[:2].isascii() and code[:2].isalpha() and code[:2].isupper() and code[2:] == "FR1" and code not in INDEX_FUTURES_BAR_CODES
 
 
 @app.get("/api/hub/futures-bars/{futures_code}")
@@ -230,13 +237,11 @@ def get_hub_futures_bars(
 ) -> dict[str, Any]:
     """live=1（只對台積電期、聯電期、台灣50期）：當盤用永豐 Kbars 每 60 秒重抓，含夜盤 17:25～05:00（期交所 MIS 擋後端時網站用）。"""
     code = str(futures_code).strip().upper()
-    if code not in FUTURES_BAR_CODES:
-        raise HTTPException(status_code=422, detail=f"只支援 {', '.join(sorted(FUTURES_BAR_CODES))}：{futures_code}")
+    if code not in FUTURES_BAR_CODES and not _is_stock_futures_r1(code):
+        raise HTTPException(status_code=422, detail=f"只支援 {', '.join(sorted(FUTURES_BAR_CODES))} 和其他股票期貨近月（兩個英文字母＋FR1）：{futures_code}")
     if interval not in {"1m", "5m"}:
         raise HTTPException(status_code=422, detail=f"interval 只能是 1m 或 5m：{interval}")
     from futures_bar_bootstrap import get_resilient_futures_bars
 
-    return get_resilient_futures_bars(
-        code, interval, history_days=days, allow_stock_history=code in STOCK_HISTORY_CODES,
-        live_refresh=live and code in STOCK_HISTORY_CODES,
-    )
+    stock = code in STOCK_HISTORY_CODES or (code not in FUTURES_BAR_CODES and _is_stock_futures_r1(code))
+    return get_resilient_futures_bars(code, interval, history_days=days, allow_stock_history=stock, live_refresh=live and stock)
