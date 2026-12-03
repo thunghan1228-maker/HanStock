@@ -23,6 +23,7 @@ class TurnoverRankTests(unittest.TestCase):
         self.db_patch.start()
         database.initialize_database()
         module._cache.update({"at": None, "payload": None})
+        module._live_memo.update({"date": None, "quotes": {}})
         with database.get_connection() as connection:
             connection.executemany("INSERT INTO stocks (stock_code, stock_name, market, updated_at) VALUES (?, ?, ?, ?)",
                                    [("2368", "金像電", "TSE", "x"), ("6182", "合晶", "OTC", "x"), ("3037", "欣興", "TSE", "x"),
@@ -133,6 +134,47 @@ class TurnoverRankTests(unittest.TestCase):
         self.assertEqual(payload["scope"], "mine")
         self.assertEqual([r["code"] for r in payload["hot"]], ["3037", "2368"])
         self.assertEqual(payload["dtTop"], [])
+
+    def test_same_day_live_quotes_accumulate_across_rounds(self) -> None:
+        # 2026-12-03：證交所不穩時一輪只抓到一部分，這輪沒抓到的先用上一輪的
+        with patch.object(module, "MIN_LIVE_QUOTES", 2):
+            module.turnover_rank(20, now=NOW, fetcher=self.mis({"2368": (121.0, 110.0, 8000), "6182": (40.5, 45.0, 60000)}))
+            module._cache.update({"at": None, "payload": None})
+            payload = module.turnover_rank(20, now=NOW, fetcher=self.mis({"3037": (200.0, 200.0, 30000), "2368": (122.0, 110.0, 9000)}))
+        self.assertEqual(payload["source"], "mis")
+        self.assertEqual([r["code"] for r in payload["rows"]], ["6182", "2368", "3037"])
+        self.assertEqual(payload["rows"][1]["turnover"], 9.0)                 # 金像電用這一輪的新量
+        self.assertEqual(payload["quoted"], 3)
+
+    def test_worker_fills_codes_mis_missed(self) -> None:
+        import grail_radar
+        import worker_quotes
+
+        universe = {"2368": {"name": "金像電", "market": "TSE"}, "6182": {"name": "合晶", "market": "OTC"}, "3037": {"name": "欣興", "market": "TSE"}}
+        asked: list[str] = []
+
+        def worker(url: str):
+            asked.append(url)
+            return {"status": "ok", "quoteDate": "2026-11-19", "quoteTime": "10:30:01", "quotes": {
+                "6182": {"price": 40.5, "changePercent": -10, "volume": 60000, "open": 44, "high": 44.5, "low": 40.5, "prevClose": 45},
+                "3037": {"price": 200, "changePercent": 0, "volume": 0, "open": None, "high": None, "low": None, "prevClose": 200}}}
+
+        with patch.object(worker_quotes, "WORKER_BASE", "https://w.example"):
+            out = grail_radar.fetch_live_bars(universe, fetcher=self.mis({"2368": (121.0, 110.0, 8000)}), worker_fetcher=worker)
+        self.assertEqual(sorted(out), ["2368", "6182"])                       # 欣興今天還沒成交（沒開盤價）不回
+        self.assertNotIn("via", out["2368"])
+        self.assertEqual(out["6182"]["via"], "worker")
+        self.assertEqual((out["6182"]["close"], out["6182"]["volume"], out["6182"]["prevClose"], out["6182"]["date"]), (40.5, 60000.0, 45.0, "2026-11-19"))
+        self.assertEqual(asked, ["https://w.example/api/ic-quotes?codes=3037,6182"])   # 只問 MIS 沒抓到的
+
+    def test_worker_not_asked_when_mis_covers_enough(self) -> None:
+        import grail_radar
+
+        universe = {"2368": {"name": "金像電", "market": "TSE"}}
+        asked: list[str] = []
+        out = grail_radar.fetch_live_bars(universe, fetcher=self.mis({"2368": (121.0, 110.0, 8000)}), worker_fetcher=lambda url: asked.append(url) or {})
+        self.assertEqual(list(out), ["2368"])
+        self.assertEqual(asked, [])
 
     def test_no_shares_yet(self) -> None:
         with database.get_connection() as connection:
