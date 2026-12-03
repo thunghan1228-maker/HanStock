@@ -650,12 +650,24 @@ def _default_fetcher(url: str) -> Any:
         return json.load(response)
 
 
-def fetch_live_bars(universe: dict[str, dict[str, str]], *, fetcher: Callable[[str], Any] | None = None) -> dict[str, dict[str, Any]]:
+# 2026-12-03 使用者（首頁「週轉率觀察」盤中拿到昨天的資料）：Railway 這台問證交所 MIS 常整批問不到，
+# 抓到的不到 WORKER_FALLBACK_RATIO 就用 tw-groups Worker（Cloudflare 問證交所）補沒抓到的；MIS 前幾段全失敗就先停 MIS_DOWN_SECONDS 秒，直接走 Worker。
+WORKER_FALLBACK_RATIO = 0.8
+MIS_DOWN_SECONDS = 600
+_mis_down_until = 0.0
+
+
+def fetch_live_bars(universe: dict[str, dict[str, str]], *, fetcher: Callable[[str], Any] | None = None,
+                    worker_fetcher: Callable[[str], Any] | None = None) -> dict[str, dict[str, Any]]:
     """{代號: {date, time, open, high, low, close, volume(張), prevClose}}：今天到現在的K棒。
-    沒成交過（沒有開盤價）的不回；現價沒有（z 是 "-"，例如漲停鎖死）用委買／委賣補，再不行用最高或最低。"""
+    沒成交過（沒有開盤價）的不回；現價沒有（z 是 "-"，例如漲停鎖死）用委買／委賣補，再不行用最高或最低。
+    正式環境（沒給 fetcher）或給了 worker_fetcher 時，MIS 抓不到八成就用 Worker 補（那幾檔多一個 via='worker'）。"""
+    global _mis_down_until
     call = fetcher or _default_fetcher
     codes = sorted(universe)
-    chunks = [codes[k:k + MIS_CHUNK] for k in range(0, len(codes), MIS_CHUNK)]
+    use_worker = fetcher is None or worker_fetcher is not None
+    skip_mis = fetcher is None and time.monotonic() < _mis_down_until
+    chunks = [] if skip_mis else [codes[k:k + MIS_CHUNK] for k in range(0, len(codes), MIS_CHUNK)]
 
     def one(chunk: list[str]) -> list[dict[str, Any]]:
         channels = [f"{'tse' if universe[code]['market'] == 'TSE' else 'otc'}_{code}.tw" for code in chunk]
@@ -671,14 +683,23 @@ def fetch_live_bars(universe: dict[str, dict[str, str]], *, fetcher: Callable[[s
         return []
 
     out: dict[str, dict[str, Any]] = {}
-    errors = 0
+    errors = ok = 0
     with ThreadPoolExecutor(max_workers=MIS_WORKERS) as pool:
-        for future in [pool.submit(one, chunk) for chunk in chunks]:
+        futures = [pool.submit(one, chunk) for chunk in chunks]
+        for future in futures:
+            if future.cancelled():
+                errors += 1
+                continue
             try:
                 items = future.result()
             except Exception:  # noqa: BLE001
                 errors += 1
+                if not ok and errors >= MIS_WORKERS and use_worker:   # 前面幾段全失敗：MIS 這時候問不到，剩下的不等了
+                    for rest in futures:
+                        rest.cancel()
+                    _mis_down_until = time.monotonic() + MIS_DOWN_SECONDS
                 continue
+            ok += 1
             for item in items:
                 code = str(item.get("c") or "").strip().upper()
                 opening = _num(item.get("o"))
@@ -701,6 +722,18 @@ def fetch_live_bars(universe: dict[str, dict[str, str]], *, fetcher: Callable[[s
                 }
     if errors:
         logger.warning("飆股雷達 MIS 報價 %d/%d 段抓不到", errors, len(chunks))
+    if use_worker and codes and len(out) < len(codes) * WORKER_FALLBACK_RATIO:
+        import worker_quotes
+
+        try:
+            extra = worker_quotes.fetch_live_bars([c for c in codes if c not in out], fetcher=worker_fetcher)
+        except Exception:  # noqa: BLE001
+            logger.exception("Worker 即時報價也抓不到")
+            extra = {}
+        for code, bar in extra.items():
+            out.setdefault(code, bar)
+        if extra:
+            logger.info("即時報價：MIS %d 檔、Worker 補 %d 檔%s", len(out) - len(extra), len(extra), "（MIS 暫停中）" if skip_mis else "")
     return out
 
 

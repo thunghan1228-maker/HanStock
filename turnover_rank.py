@@ -5,6 +5,8 @@
   盤中每 3 分鐘重抓一次（全市場約 25 次請求，抓太勤會被證交所擋），盤外 15 分鐘。收盤後 MIS 回的就是今天全天。
 - 股數：fundamentals_daily 的 stock_shares（上市證交所 t187ap03、上櫃鏡像，每天更新）。
 - MIS 抓不到、或回的檔數太少（例如開盤前試撮還沒成交）就用最近一個交易日的官方日K（bars_1d）。
+- 2026-12-03：Railway 問 MIS 常整批問不到（週轉率觀察盤中變成昨天的），fetch_live_bars 抓不到八成就找 tw-groups Worker 補；
+  同一天每輪抓到的累積起來，這輪沒抓到的先用上一輪的。
 """
 
 from __future__ import annotations
@@ -30,6 +32,8 @@ MIN_LIVE_QUOTES = 300       # MIS 回的檔數少於這個就當今天還沒開�
 
 _lock = threading.Lock()
 _cache: dict[str, Any] = {"at": None, "payload": None}
+# 同一天盤中抓到的即時量累積起來（2026-12-03：證交所不穩時一輪常常只抓到一部分；這輪沒抓到的先用上一輪的）
+_live_memo: dict[str, Any] = {"date": None, "quotes": {}}
 
 
 def _now() -> datetime:
@@ -95,13 +99,17 @@ def build(now: datetime | None = None, fetcher: Callable[[str], Any] | None = No
     if not shares:
         return {"status": "empty", "message": "還沒有已發行股數資料", "rows": [], "updatedAt": now.isoformat(timespec="seconds")}
     wanted = {code: universe[code] for code in universe if code in shares}
-    source, day, as_of, quotes = "mis", None, None, {}
+    source, day, as_of, quotes, via_worker = "mis", None, None, {}, 0
     try:
         live = fetch_live_bars(wanted, fetcher=fetcher)
         days = Counter(bar.get("date") for bar in live.values() if bar.get("date"))
         if days:
             day = days.most_common(1)[0][0]
             quotes = {code: bar for code, bar in live.items() if bar.get("date") == day}
+            via_worker = sum(1 for bar in quotes.values() if bar.get("via") == "worker")
+            if _live_memo["date"] == day:
+                quotes = {**_live_memo["quotes"], **quotes}
+            _live_memo.update({"date": day, "quotes": quotes})
             as_of = max((str(bar.get("time") or "") for bar in quotes.values()), default="") or None
     except Exception:  # noqa: BLE001
         logger.exception("週轉率排行：MIS 即時報價抓不到，改用官方日K")
@@ -112,7 +120,7 @@ def build(now: datetime | None = None, fetcher: Callable[[str], Any] | None = No
     rows = _rank(universe, quotes, shares)
     return {
         "status": "ok" if rows else "empty", "date": day, "source": source, "asOf": as_of,
-        "session": _session_open(now), "universe": len(wanted), "quoted": len(quotes),
+        "session": _session_open(now), "universe": len(wanted), "quoted": len(quotes), "viaWorker": via_worker if source == "mis" else 0,
         "updatedAt": now.isoformat(timespec="seconds"), "rows": rows,   # 全部留著（首頁「週轉率觀察」要查指定的股票）；turnover_rank 再截前幾名
     }
 
