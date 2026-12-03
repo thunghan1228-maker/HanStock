@@ -24,7 +24,7 @@ from database import get_connection, initialize_database
 
 TW_TZ = timezone(timedelta(hours=8))
 KEY_RE = re.compile(r"^[\w-]{6,40}$")          # 英數字、中文、底線、減號，6～40 個字
-CODE_RE = re.compile(r"^[0-9A-Z]{4,6}$")
+CODE_RE = re.compile(r"^(?:[0-9A-Z]{4,6}|IDX_[0-9A-Z]{2,12})$")   # 2026-12-03 使用者：台指期近月（IDX_TXF）等指數／期貨也要能加自選股
 GROUP_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,24}$")
 SETTING_KEY_RE = re.compile(r"^[A-Za-z0-9_]{1,30}$")
 MAX_GROUPS = 20
@@ -73,7 +73,7 @@ def _positive(value: Any) -> float | None:
 def _item(raw: Any) -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         return None
-    code = _text(raw.get("code"), 6).upper()
+    code = _text(raw.get("code"), 16).upper()
     if not CODE_RE.match(code):
         return None
     item: dict[str, Any] = {"code": code}
