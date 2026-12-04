@@ -1355,6 +1355,15 @@ def get_stock_models_tuning() -> dict[str, Any]:
     return payload or {"status": "pending", "reason": "還沒算好（收盤後跟選股模型一起算），晚點再看"}
 
 
+@app.get("/api/hub/pick-lists")
+def get_pick_lists() -> dict[str, Any]:
+    """每日名單：做多／做空各最多 5 檔＋大盤燈號＋近一年回測＋實盤成績（2026-12-04 使用者）。收盤後跟選股模型一起算好存起來，這裡只讀快取。"""
+    from stock_models import cached as stock_models_cached
+
+    payload = stock_models_cached("pickLists")
+    return payload or {"status": "pending", "reason": "還沒算好（收盤後跟選股模型一起算），晚點再看"}
+
+
 @app.get("/api/hub/stock-models/status")
 def get_stock_models_status() -> dict[str, Any]:
     from stock_models import status as stock_models_status

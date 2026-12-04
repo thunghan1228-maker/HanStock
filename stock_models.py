@@ -1699,7 +1699,14 @@ def _input_key() -> str:
         rev = connection.execute("SELECT COUNT(*) AS n FROM model_revenue").fetchone()
         tdcc = connection.execute("SELECT MAX(data_date) AS d FROM tdcc_weekly").fetchone()
         idx = connection.execute("SELECT MAX(trade_date) AS d FROM model_index_daily").fetchone()
-    return "|".join(str(x) for x in (days[0] if days else "", inst["d"], inst["n"], rev["n"], tdcc["d"], idx["d"]))
+    # 每日名單（pick_lists）的大盤燈號要今天的加權收盤，資金水位（fund_umbrella）那份通常比 FinMind 這份早有：它一進來就要重算（2026-12-04）
+    try:
+        from fund_umbrella import latest_index_date
+
+        fresh_index = latest_index_date()
+    except Exception:  # noqa: BLE001
+        fresh_index = ""
+    return "|".join(str(x) for x in (days[0] if days else "", inst["d"], inst["n"], rev["n"], tdcc["d"], idx["d"], fresh_index))
 
 
 def cached(key: str = "latest") -> dict[str, Any] | None:
@@ -1732,6 +1739,22 @@ def _run_tuning(ctx: dict[str, Any], input_key: str) -> None:
         _state["tuningError"] = f"{type(exc).__name__}: {exc}"[:300]
 
 
+def _run_pick_lists(ctx: dict[str, Any], input_key: str) -> None:
+    """每日名單（pick_lists：做多／做空各最多 5 檔；2026-12-04 使用者）。用同一份日K 接著算；出錯不影響主要的模型結果。
+    「等加權指數」的結果也照存：收盤後、指數還沒進來那段時間，網站要顯示「還在等」，不能繼續掛著昨天的名單。"""
+    try:
+        import pick_lists
+
+        payload = pick_lists.build(ctx)
+        if payload.get("status") in ("ok", "pending"):
+            _save_cache("pickLists", input_key, payload)
+        _state["pickListsError"] = None
+        _state["pickListsSeconds"] = payload.get("computeSeconds")
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("每日名單計算失敗")
+        _state["pickListsError"] = f"{type(exc).__name__}: {exc}"[:300]
+
+
 def run_once(*, force: bool = False) -> dict[str, Any]:
     with _lock:
         if _state["running"]:
@@ -1750,6 +1773,7 @@ def run_once(*, force: bool = False) -> dict[str, Any]:
             _state["computedKey"] = key
             _state["computeSeconds"] = payload.get("computeSeconds")
             _run_tuning(ctx, key)
+            _run_pick_lists(ctx, key)
         _state["lastError"] = None
         return {"status": payload.get("status"), "key": key}
     except Exception as exc:  # noqa: BLE001

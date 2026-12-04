@@ -15,12 +15,16 @@
 from __future__ import annotations
 
 import json
+import logging
 from bisect import bisect_left
 from datetime import date, datetime, time, timedelta
+from time import monotonic
 from typing import Any
 
 from database import get_connection
 from stock_models import COST_PCT, DAYTRADE_COST_PCT, LIMIT_UP_GAP_PCT, TW_TZ, StockSeries
+
+logger = logging.getLogger(__name__)
 
 # ── 做多 ──
 LONG_TARGET_PCT = 10.0     # 停利
@@ -325,6 +329,11 @@ def _log_schema(connection: Any) -> None:
         )
         """
     )
+    # 哪一天、哪一邊的名單公布過（空名單也算）：定案後重算時要分得出「那天公布的是空名單」和「那天根本沒算到」
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS pick_list_days (list_date TEXT NOT NULL, side TEXT NOT NULL, picks INTEGER NOT NULL, logged_at TEXT NOT NULL, "
+        "PRIMARY KEY (list_date, side))"
+    )
 
 
 def _taipei(now: datetime) -> datetime:
@@ -332,13 +341,18 @@ def _taipei(now: datetime) -> datetime:
     return now.astimezone(TW_TZ).replace(tzinfo=None) if now.tzinfo is not None else now
 
 
-def frozen(list_date: str, now: datetime) -> bool:
-    """list_date 那天的名單定案了沒：下一個平日的 08:30（開盤前）以後就不能再改。
-    收盤當晚到隔天早上之間還會重算（融券資料晚上才進來、族群表可能調整），那段時間以最後一次算的為準。"""
+def freeze_time(list_date: str) -> datetime:
+    """list_date 那天的名單什麼時候定案：下一個平日的 08:30（台北時間）。"""
     day = date.fromisoformat(list_date) + timedelta(days=1)
     while day.weekday() >= 5:
         day += timedelta(days=1)
-    return _taipei(now) >= datetime.combine(day, FREEZE_AT)
+    return datetime.combine(day, FREEZE_AT)
+
+
+def frozen(list_date: str, now: datetime) -> bool:
+    """list_date 那天的名單定案了沒：下一個平日的 08:30（開盤前）以後就不能再改。
+    收盤當晚到隔天早上之間還會重算（融券資料晚上才進來、族群表可能調整），那段時間以最後一次算的為準。"""
+    return _taipei(now) >= freeze_time(list_date)
 
 
 def _trade_columns(trade: dict[str, Any]) -> tuple:
@@ -358,7 +372,16 @@ def record(list_date: str, side: str, picks: list[dict[str, Any]], names: dict[s
             " held_days, logged_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [(list_date, side, p["code"], names.get(p["code"]) or p["code"], p["rank"], json.dumps(p["why"], ensure_ascii=False),
               *_trade_columns(p["trade"]), stamp) for p in picks])
+        connection.execute("INSERT OR REPLACE INTO pick_list_days (list_date, side, picks, logged_at) VALUES (?, ?, ?, ?)",
+                           (list_date, side, len(picks), stamp))
     return True
+
+
+def was_recorded(list_date: str, side: str) -> bool:
+    """list_date 那天、那一邊的名單有沒有進過實盤紀錄（空名單也算）。"""
+    with get_connection() as connection:
+        _log_schema(connection)
+        return connection.execute("SELECT 1 FROM pick_list_days WHERE list_date = ? AND side = ?", (list_date, side)).fetchone() is not None
 
 
 def settle(series: dict[str, StockSeries], days: list[str] | None = None) -> int:
@@ -410,3 +433,181 @@ def logged_picks(list_date: str, side: str) -> list[dict[str, Any]]:
         _log_schema(connection)
         rows = connection.execute("SELECT * FROM pick_list_log WHERE list_date = ? AND side = ? ORDER BY rank", (list_date, side)).fetchall()
     return [_log_row(r) for r in rows]
+
+
+# ------------------------------------------------------------------ 給網站的整包資料
+
+LONG_RULES = [
+    "大盤：加權指數收盤在月線（20 日均線）之上才出名單",
+    "族群：屬於當天最強的 5 個族群（各族群近 5 日、近 20 日平均漲幅的排名）",
+    "強勢股：近 20 個交易日漲 15% 以上",
+    "量縮：今天和昨天的成交量，都不到自己 20 日均量的七成",
+    "線型：收盤站在樞紐線之上、MACD 的 DIF 在零軸之上",
+    "門檻：股價 10 元以上、20 日均成交值 5,000 萬以上；實盤紀錄裡還抱著的不重複選",
+    "排序：今天量縮得最多的排前面，每天最多 5 檔",
+]
+LONG_BACKTEST_RULES = [
+    "選到的隔天開盤價買進（開盤就漲停買不到，不算）",
+    "漲 10% 停利、跌 10% 停損；同一天兩個價位都碰到算停損",
+    "都沒碰到：第 5 個交易日收盤賣出",
+    "買進隔天起，開盤直接跳過停利或停損價的，照開盤價算",
+    "已扣手續費（2.8 折）和證交稅，一來一回約 0.38%；沒有算滑價",
+]
+LONG_ENTRY_TIP = [
+    "名單是收盤後選的；進場點照你自己的 5 分 K 規則：站上 5 分 K 的 5MA 再買",
+    "近三個月的 5 分 K 測試：等站上再買，平均會買貴 0.2～0.3%，但可以避開開盤後直接往下掉的日子（只有 59 天的樣本，僅供參考）",
+]
+SHORT_RULES = [
+    "大盤：加權指數收盤在月線之下才出名單",
+    "剛跌破：今天收盤同時跌破轉換線和樞紐線（昨天還沒有）",
+    "DIF：MACD 的 DIF 在零軸之下，而且是最近 5 天內才翻負的",
+    "券資比 30% 以下（太高容易被軋空）",
+    "門檻：股價 10 元以上、20 日均成交值 5,000 萬以上",
+    "排序：成交值最大的排前面（好券、好回補），每天最多 5 檔",
+]
+SHORT_BACKTEST_RULES = [
+    "選到的隔天開盤價放空（開盤就跌停空不到，不算）",
+    "當天最高價碰到 +5% 停損，不然收盤回補（現股當沖，不留倉）",
+    "已扣手續費（2.8 折）和當沖證交稅，一來一回約 0.23%；沒有算滑價",
+]
+SHORT_ENTRY_TIP = [
+    "進場點照你自己的 5 分 K 規則：跌破 5 分 K 的 20MA、而且 20MA 往下彎再空",
+    "近三個月的 5 分 K 測試：照這個規則進場，被停損的比例從 14% 降到 6%，平均賺的差不多；"
+    "09:30 以前出現的訊號最好，11:00 以後才出現的不要做（只有 59 天的樣本，僅供參考）",
+    "名單上的股票，下單前要自己確認當天可以現股當沖先賣",
+]
+CAVEATS = [
+    "這是照固定規則算出來的統計，不是保證。勝率大約五成五，靠的是賺的時候比賠的時候多一點，一定會遇到連續賠。",
+    "回測是拿現在的族群表去看過去，會比當時實際能知道的樂觀一些；真正算數的是「實盤成績」：名單隔天 08:30 定案後就不能改。",
+    "回測照開盤價成交、沒有算滑價，實際買賣的價格可能比較差。",
+    "每個月的成績差很多（看「按月份」那張表），有連續幾個月都賠的時候。",
+]
+# 三年日K 考試（2023-11～2026-12）的成績，給網站當對照：近一年回測只有一年、容易剛好碰到好或壞的一段
+EXAM = {
+    "period": "2023-11～2026-12",
+    "long": {"trades": 730, "winRate": 54.7, "targetRate": 39.9, "stopRate": 24.5, "avgRet": 1.21},
+    "short": {"trades": 546, "winRate": 58.1, "stopRate": 6.4, "avgRet": 0.5},
+}
+LAST_TRADES = 20           # 回測最近幾筆交易給網站看
+LIVE_ROWS = 60             # 實盤紀錄最近幾筆給網站看
+
+
+def taiex_rows(ctx: dict[str, Any]) -> list[tuple[str, float]]:
+    """加權指數每天的收盤（舊到新）：選股模型那份（FinMind，一天補兩次）再疊上資金水位那份（fund_umbrella：收盤後每 20 分鐘抓到有為止，
+    通常比較早有今天的）。兩份是同一個數字（2026-12-04 核對過 250 天完全一樣）；同一天兩邊都有用後者。"""
+    rows = {str(d): float(v) for d, v in (ctx.get("index", {}).get("TAIEX") or [])}
+    try:
+        from fund_umbrella import _schema as fund_umbrella_schema
+
+        with get_connection() as connection:
+            fund_umbrella_schema(connection)
+            for row in connection.execute("SELECT trade_date, value FROM fund_umbrella_series WHERE series = 'taiex' AND trade_date >= ?", (ctx["since"],)):
+                rows[str(row["trade_date"])] = float(row["value"])
+    except Exception:  # noqa: BLE001  那張表讀不到就只用選股模型那份
+        logger.exception("每日名單：讀資金水位的加權指數失敗")
+    return sorted(rows.items())
+
+
+def _pick_view(code: str, name: str, rank: int, why: dict[str, Any], series: dict[str, StockSeries]) -> dict[str, Any]:
+    """名單上的一檔（給網站）：最新收盤和當天漲跌幅從日K 拿；這檔已經不在資料裡（停牌）就留空。"""
+    s = series.get(code)
+    close = pct = None
+    if s:
+        close = round(s.close[-1], 2)
+        if len(s.close) > 1 and s.close[-2] > 0:
+            pct = round((s.close[-1] / s.close[-2] - 1) * 100, 2)
+    return {"code": code, "name": name, "close": close, "pct": pct, "rank": rank, "why": why}
+
+
+def _publish(until: str, side: str, picks: list[dict[str, Any]], series: dict[str, StockSeries], names: dict[str, str],
+             now: datetime) -> tuple[list[dict[str, Any]], bool]:
+    """把今天算出來的名單寫進實盤紀錄，回（網站要顯示的名單, 這份名單有沒有列入實盤成績）。
+    已經定案的日子不改紀錄，而且顯示的是紀錄裡那一份——不能讓人早上看到一份、之後重算又變成另一份。
+    第一次算就已經過了定案時間（那天沒算到）：照樣顯示，但不列入實盤成績。"""
+    if record(until, side, picks, names, now):
+        return [_pick_view(p["code"], names.get(p["code"]) or p["code"], p["rank"], p["why"], series) for p in picks], True
+    if was_recorded(until, side):
+        return [_pick_view(r["code"], r["name"], r["rank"], r["why"], series) for r in logged_picks(until, side)], True
+    return [_pick_view(p["code"], names.get(p["code"]) or p["code"], p["rank"], p["why"], series) for p in picks], False
+
+
+def _trade_view(t: dict[str, Any], names: dict[str, str]) -> dict[str, Any]:
+    return {"code": t["code"], "name": names.get(t["code"]) or t["code"], "signal": t["signal"], "status": t["status"], "reason": t["reason"],
+            "entryDate": t["entryDate"], "entry": t["entry"], "exitDate": t["exitDate"], "exit": t["exit"], "ret": t["ret"], "days": t["days"]}
+
+
+def _side_section(bt: dict[str, Any], names: dict[str, str], **extra: Any) -> dict[str, Any]:
+    trades = bt["trades"]
+    return {**extra, "stats": summarize(trades), "months": months(trades),
+            "lastTrades": [_trade_view(t, names) for t in reversed(trades[-LAST_TRADES:])],
+            "skipped": sum(1 for day in bt["picks"].values() for p in day if p["trade"]["status"] == "skipped")}
+
+
+def _holding(rows: list[dict[str, Any]], series: dict[str, StockSeries]) -> list[dict[str, Any]]:
+    """實盤紀錄裡還抱著的做多：買進價、目前損益、停利停損價、還能抱幾天、今天還符不符合選股條件（不看大盤）。"""
+    out = []
+    for r in rows:
+        if r["side"] != "long" or r["status"] != "open" or not r["entry"]:
+            continue
+        s = series.get(r["code"])
+        out.append({"code": r["code"], "name": r["name"], "signal": r["signal"], "entryDate": r["entryDate"], "entry": r["entry"],
+                    "last": round(s.close[-1], 2) if s else r["exit"], "ret": r["ret"], "days": r["days"],
+                    "daysLeft": max(0, LONG_HOLD_DAYS - (r["days"] or 0)),
+                    "target": round(r["entry"] * (1 + LONG_TARGET_PCT / 100), 2), "stop": round(r["entry"] * (1 - LONG_STOP_PCT / 100), 2),
+                    "stillOk": bool(s and long_signal(s, len(s.dates) - 1, None, need_market=False))})
+    return out
+
+
+def _live_section(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """實盤成績：名單定案後就不能改的那份紀錄。rows＝全部紀錄（新到舊）。"""
+    with get_connection() as connection:
+        _log_schema(connection)
+        meta = connection.execute("SELECT MIN(list_date) AS since, COUNT(DISTINCT list_date) AS days FROM pick_list_days").fetchone()
+    keep = ("signal", "side", "code", "name", "rank", "status", "reason", "entryDate", "entry", "exitDate", "exit", "ret", "days")
+    return {"since": meta["since"], "days": meta["days"],
+            "long": summarize([r for r in rows if r["side"] == "long"]), "short": summarize([r for r in rows if r["side"] == "short"]),
+            "waiting": sum(1 for r in rows if r["status"] in ("pending", "open")),
+            "rows": [{k: r[k] for k in keep} for r in rows[:LIVE_ROWS]]}
+
+
+def build(ctx: dict[str, Any], now: datetime | None = None) -> dict[str, Any]:
+    """整包給網站的資料。ctx＝stock_models.prepare_inputs() 讀好的那份（日K、指數、族群名次、融資券都在裡面）。
+    順序：先用最新日K 結算舊紀錄 → 逐日回測（順便得到今天的名單）→ 今天的名單寫進實盤紀錄 → 組資料。
+    今天的加權指數收盤還沒進來：不能判斷大盤燈號，先回 pending（舊紀錄照樣結算、照樣給）。"""
+    if ctx.get("status") != "ok":
+        return ctx
+    started = monotonic()
+    now = _taipei(now or datetime.now(TW_TZ))
+    until, days, series, names = ctx["until"], ctx["bt_days"], ctx["series"], ctx["names"]
+    settle(series, days)
+    base = {"asOf": until, "generatedAt": now.isoformat(timespec="seconds")}
+    index_rows = taiex_rows(ctx)
+    light = market_light(index_rows, until)
+    if light["status"] != "ok":
+        rows = log_rows(limit=None)
+        return {"status": "pending", "reason": "今天的名單還在等加權指數的收盤資料（通常 16:00 前後會有），到了才能判斷大盤燈號",
+                "indexDate": light["date"], **base, "long": {"holding": _holding(rows, series)}, "live": _live_section(rows)}
+    market = market_map(index_rows)
+    held = {r["code"] for r in log_rows(limit=None) if r["side"] == "long" and r["status"] == "open"}
+    long_bt = run_backtest(series, days, market, side="long", hold_out=held)
+    short_bt = run_backtest(series, days, market, side="short")
+    long_picks, long_logged = _publish(until, "long", long_bt["picks"].get(until, []), series, names, now)
+    short_picks, short_logged = _publish(until, "short", short_bt["picks"].get(until, []), series, names, now)
+    watch: list[dict[str, Any]] = []
+    if not light["above"]:                             # 大盤在月線下不出做多名單，但把「條件都符合、只差大盤」的列出來給人觀察
+        candidates = run_backtest(series, [until], market, side="long", hold_out=held, need_market=False)["picks"].get(until, [])
+        watch = [_pick_view(p["code"], names.get(p["code"]) or p["code"], p["rank"], p["why"], series) for p in candidates]
+    rows = log_rows(limit=None)
+    return {
+        "status": "ok", **base, "final": frozen(until, now), "freezeAt": freeze_time(until).isoformat(timespec="minutes"),
+        "market": light,
+        "backtest": {"from": days[0], "to": days[-1], "days": len(days),
+                     "aboveDays": sum(1 for d in days if market.get(d) is True), "belowDays": sum(1 for d in days if market.get(d) is False)},
+        "long": _side_section(long_bt, names, enabled=light["above"], picks=long_picks, logged=long_logged, watch=watch,
+                              holding=_holding(rows, series), exam=EXAM["long"], rules=LONG_RULES, backtestRules=LONG_BACKTEST_RULES,
+                              entryTip=LONG_ENTRY_TIP),
+        "short": _side_section(short_bt, names, enabled=not light["above"], picks=short_picks, logged=short_logged, exam=EXAM["short"],
+                               rules=SHORT_RULES, backtestRules=SHORT_BACKTEST_RULES, entryTip=SHORT_ENTRY_TIP),
+        "live": _live_section(rows), "examPeriod": EXAM["period"], "caveats": CAVEATS,
+        "computeSeconds": round(monotonic() - started, 1),
+    }
