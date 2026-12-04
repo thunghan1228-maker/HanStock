@@ -21,7 +21,8 @@ import stock_models as sm
 D = "2026-12-04"       # 週五：名單那一天（asOf）
 E = "2026-12-07"       # 週一：名單要用的那一天
 PREV = "2026-12-03"
-A_TEXT = "已經連續 2 個交易日被列注意（第一款），下一個交易日再被列一次就會被處置"
+NEXT = "2026-12-08"    # 週二：名單要用的那一天的下一個交易日
+A_TEXT = "到 12/04 已經連續 2 個交易日被列注意（第一款）；12/07 再被列一次第一款注意，12/08 起就會被處置"
 
 
 def notice(code: str, day: str, clauses=(1,), market: str = "TSE", info: str = "累積漲幅過大") -> dict:
@@ -113,6 +114,21 @@ class DispositionTests(unittest.TestCase):
         table = [{"start": D, "end": "2026-12-10", "announce": PREV, "minutes": 5}]
         self.assertEqual(pf.disposition_of(table, E, {"start": D, "end": "2026-12-31"})["end"], "2026-12-10")     # 表裡有就以表為準
 
+    def test_fallback_with_one_ending_and_one_starting_keeps_the_one_that_starts(self) -> None:
+        # 2026-12-05 複查：處置到 12/04 結束、12/07 又開始新的一次（再次處置）——不能因為「目前處置中」那一筆已經到期就當作沒事
+        ending, starting = {"start": "2026-11-23", "end": D}, {"start": E, "end": "2026-12-18"}
+        want = {"start": E, "end": "2026-12-18", "release": "2026-12-21", "minutes": None, "active": True}
+        self.assertEqual(pf.disposition_of([], E, [ending, starting]), want)
+        self.assertEqual(pf.disposition_of([], E, [starting, ending]), want)
+        self.assertEqual(pf.disposition_of([], E, [None, starting]), want)
+        self.assertIsNone(pf.disposition_of([], E, [ending, None]))
+        self.assertIsNone(pf.disposition_of([], E, []))
+
+    def test_fallback_periods_that_follow_each_other_are_joined(self) -> None:
+        rows = [{"start": D, "end": E}, {"start": NEXT, "end": "2026-12-18"}]
+        self.assertEqual(pf.disposition_of([], E, rows), {"start": D, "end": "2026-12-18", "release": "2026-12-21", "minutes": None, "active": True})
+        self.assertEqual(pf.disposition_of([], PREV, rows), {"start": D, "end": E, "release": NEXT, "minutes": None, "active": False})     # 兩筆都還沒開始：先講最早的
+
 
 class AttentionTests(unittest.TestCase):
     @staticmethod
@@ -137,17 +153,17 @@ class AttentionTests(unittest.TestCase):
 
     def test_four_days_in_a_row_of_any_counted_clause_warn(self) -> None:
         got = pf.attention_of(self.days(_2026_12_01=[2], _2026_12_02=[3], _2026_12_03=[4], _2026_12_04=[2]), [], D)[1]
-        self.assertEqual(got, {"text": "已經連續 4 個交易日被列注意，下一個交易日再被列一次就會被處置"})
+        self.assertEqual(got, {"text": "到 12/04 已經連續 4 個交易日被列注意；12/07 再被列一次注意（第一～八款），12/08 起就會被處置"})
 
     def test_five_notices_in_the_last_nine_days_warn(self) -> None:
         days = self.days(_2026_12_04=[2], _2026_12_02=[2], _2026_11_30=[2], _2026_11_26=[2], _2026_11_24=[2])
-        self.assertEqual(pf.attention_of(days, [], D)[1], {"text": "最近 9 個交易日被列注意 5 次，下一個交易日再被列一次就會被處置"})
+        self.assertEqual(pf.attention_of(days, [], D)[1], {"text": "到 12/04 最近 9 個交易日被列注意 5 次；12/07 再被列一次注意（第一～八款），12/08 起就會被處置"})
 
     def test_eleven_notices_in_the_last_twenty_nine_days_warn(self) -> None:
         back = jail.trading_days_back(D, 29)                              # 新到舊；每隔一天一次、共 11 次，最近 9 天裡只有 4 次（另外兩條路都不成立）
         picked = {d: {"clauses": [3], "info": "x"} for d in (back[1:9:2] + back[10:24:2])}
         self.assertEqual(len(picked), 11)
-        self.assertEqual(pf.attention_of(picked, [], D), (None, {"text": "最近 29 個交易日被列注意 11 次，下一個交易日再被列一次就會被處置"}))
+        self.assertEqual(pf.attention_of(picked, [], D), (None, {"text": "到 12/04 最近 29 個交易日被列注意 11 次；12/07 再被列一次注意（第一～八款），12/08 起就會被處置"}))
 
     def test_one_notice_is_not_a_warning(self) -> None:
         self.assertIsNone(pf.attention_of(self.days(_2026_12_04=[1]), [], D)[1])
@@ -165,7 +181,68 @@ class AttentionTests(unittest.TestCase):
     def test_warning_while_disposed_says_it_will_be_extended(self) -> None:
         rows = [{"start": "2026-11-27", "end": "2026-12-10", "announce": "2026-11-26", "minutes": 5}]
         got = pf.attention_of(self.days(_2026_12_03=[1], _2026_12_04=[1]), rows, D)[1]
-        self.assertEqual(got, {"text": "已經連續 2 個交易日被列注意（第一款），下一個交易日再被列一次處置就會延長"})
+        self.assertEqual(got, {"text": "到 12/04 已經連續 2 個交易日被列注意（第一款）；12/07 再被列一次第一款注意，處置就會延長"})
+
+    # ---- 2026-12-05 複查：說明要寫出是哪一天（收盤後、公告進來之前看，「下一個交易日」會被讀成隔天）----
+    def test_before_the_evening_announcement_the_deciding_day_is_named_as_still_pending(self) -> None:
+        # 注意公告只到 12/03（12/04 的還沒進來）：決定會不會被處置的就是 12/04 那一份，處置的話 12/07 就開始
+        got = pf.attention_of(self.days(_2026_12_02=[1], _2026_12_03=[1]), [], PREV, as_of=D)[1]
+        self.assertEqual(got, {"text": "到 12/03 已經連續 2 個交易日被列注意（第一款）；12/04 的公告還沒進來，如果那天又被列第一款注意，12/07 起就會被處置"})
+        four = pf.attention_of(self.days(_2026_11_30=[2], _2026_12_01=[2], _2026_12_02=[2], _2026_12_03=[2]), [], PREV, as_of=D)[1]
+        self.assertEqual(four, {"text": "到 12/03 已經連續 4 個交易日被列注意；12/04 的公告還沒進來，如果那天又被列注意（第一～八款），12/07 起就會被處置"})
+        rows = [{"start": "2026-11-27", "end": "2026-12-10", "announce": "2026-11-26", "minutes": 5}]
+        jailed = pf.attention_of(self.days(_2026_12_02=[1], _2026_12_03=[1]), rows, PREV, as_of=D)[1]
+        self.assertEqual(jailed, {"text": "到 12/03 已經連續 2 個交易日被列注意（第一款）；12/04 的公告還沒進來，如果那天又被列第一款注意，處置就會延長"})
+
+    def test_once_that_day_is_announced_the_wording_is_the_plain_one(self) -> None:
+        self.assertEqual(pf.attention_of(self.days(_2026_12_03=[1], _2026_12_04=[1]), [], D, as_of=D)[1], {"text": A_TEXT})
+
+    # ---- 2026-12-05 複查（最要緊的一條）：今天這一次已經湊滿了，可是處置公告還沒存進來 ----
+    def test_third_first_clause_day_without_a_disposition_row_has_met_the_rule(self) -> None:
+        attention, warn = pf.attention_of(self.days(_2026_12_02=[1], _2026_12_03=[1], _2026_12_04=[1]), [], D)
+        self.assertEqual(attention["date"], D)
+        self.assertEqual(warn, {"text": "到 12/04 已經連續 3 個交易日被列注意（第一款），達到處置標準；處置公告還沒進來，12/07 起很可能開始處置", "met": True, "from": E})
+
+    def test_meeting_the_rule_today_wins_over_another_count_that_is_one_short(self) -> None:
+        # 連 3 天第一款（今天湊滿）同時也是連 4 天任款：不能寫成「再被列一次才會被處置」
+        warn = pf.attention_of(self.days(_2026_12_01=[2], _2026_12_02=[1], _2026_12_03=[1], _2026_12_04=[1]), [], D)[1]
+        self.assertEqual((warn["met"], warn["from"]), (True, E))
+        self.assertIn("已經連續 3 個交易日被列注意（第一款），達到處置標準", warn["text"])
+
+    def test_fifth_day_in_a_row_has_met_the_rule(self) -> None:
+        warn = pf.attention_of(self.days(_2026_11_30=[2], _2026_12_01=[3], _2026_12_02=[2], _2026_12_03=[4], _2026_12_04=[2]), [], D)[1]
+        self.assertEqual(warn, {"text": "到 12/04 已經連續 5 個交易日被列注意，達到處置標準；處置公告還沒進來，12/07 起很可能開始處置", "met": True, "from": E})
+
+    def test_sixth_notice_in_ten_days_has_met_the_rule(self) -> None:
+        days = self.days(_2026_12_04=[2], _2026_12_02=[2], _2026_11_30=[2], _2026_11_26=[2], _2026_11_24=[2], _2026_11_23=[2])
+        self.assertEqual(pf.attention_of(days, [], D)[1],
+                         {"text": "到 12/04 最近 10 個交易日被列注意 6 次，達到處置標準；處置公告還沒進來，12/07 起很可能開始處置", "met": True, "from": E})
+
+    def test_twelfth_notice_in_thirty_days_has_met_the_rule(self) -> None:
+        back = jail.trading_days_back(D, 30)                              # 新到舊；今天＋前面 29 天裡每隔一天一次共 11 次（最近 10 天只有 5 次）
+        picked = {d: {"clauses": [3], "info": "x"} for d in ([back[0]] + back[2:10:2] + back[11:25:2])}
+        self.assertEqual(len(picked), 12)
+        warn = pf.attention_of(picked, [], D)[1]
+        self.assertEqual(warn, {"text": "到 12/04 最近 30 個交易日被列注意 12 次，達到處置標準；處置公告還沒進來，12/07 起很可能開始處置", "met": True, "from": E})
+
+    def test_third_day_under_a_clause_that_does_not_count_has_not_met_the_rule(self) -> None:
+        self.assertIsNone(pf.attention_of(self.days(_2026_12_02=[1], _2026_12_03=[1], _2026_12_04=[2]), [], D)[1])     # 第一款斷了
+        self.assertIsNone(pf.attention_of(self.days(_2026_12_02=[1], _2026_12_03=[1], _2026_12_04=[13]), [], D)[1])    # 不算累積的款
+
+    def test_rule_met_is_not_repeated_once_the_disposition_is_on_file(self) -> None:
+        days = self.days(_2026_12_02=[1], _2026_12_03=[1], _2026_12_04=[1])
+        self.assertIsNone(pf.attention_of(days, [{"start": E, "end": "2026-12-18", "announce": D, "minutes": 5}], D)[1])       # 今天公告的已經進表
+        self.assertIsNone(pf.attention_of(days, [{"start": E, "end": "2026-12-18", "announce": None, "minutes": 5}], D)[1])    # 沒有公告日，但明天才開始＝就是這一次
+
+    def test_rule_met_on_an_earlier_day_is_not_claimed_again(self) -> None:
+        # 12/03 就湊滿了卻一直沒有處置紀錄（免予處置，或資料斷了）：12/04 不再說「達到處置標準」
+        warn = pf.attention_of(self.days(_2026_12_01=[1], _2026_12_02=[1], _2026_12_03=[1], _2026_12_04=[1]), [], D)[1]
+        self.assertNotIn("met", warn or {})
+
+    def test_meeting_the_rule_while_disposed_says_it_will_likely_be_extended(self) -> None:
+        rows = [{"start": "2026-11-27", "end": "2026-12-10", "announce": "2026-11-26", "minutes": 5}]
+        warn = pf.attention_of(self.days(_2026_12_02=[1], _2026_12_03=[1], _2026_12_04=[1]), rows, D)[1]
+        self.assertEqual(warn, {"text": "到 12/04 已經連續 3 個交易日被列注意（第一款），又達到處置標準；處置公告還沒進來，處置很可能延長", "met": True, "from": E})
 
 
 class DayTradeTests(unittest.TestCase):
@@ -192,8 +269,50 @@ class DayTradeTests(unittest.TestCase):
         over = [{"start": "2026-11-23", "end": D, "announce": "2026-11-20", "minutes": 5}]              # 12/4 還在處置、12/7 出關；券商那份是 12/4 的
         self.assertEqual(pf.day_trade_of({"dayTrade": "no", "infoDate": D}, None, over), {"value": None, "why": "released", "infoDate": D})
         self.assertEqual(pf.day_trade_of({"dayTrade": "no", "infoDate": E}, None, over)["value"], "no")                 # 券商資料已經是出關那天的
-        self.assertEqual(pf.day_trade_of({"dayTrade": "no", "infoDate": None}, None, over)["value"], "no")              # 不知道是哪天的資料：照券商說的
+        self.assertEqual(pf.day_trade_of({"dayTrade": "no", "infoDate": None}, None, over)["value"], None)              # 不知道是哪天的資料：不能當成確定的答案
         self.assertEqual(pf.day_trade_of({"dayTrade": "yes", "infoDate": D}, None, over)["value"], "yes")
+
+    # ---- 2026-12-05 複查：「可當沖」要有把握才能寫 ----
+    def test_broker_answer_without_a_data_date_is_not_trusted(self) -> None:
+        for value in ("yes", "onlybuy", "no"):
+            self.assertEqual(pf.day_trade_of({"dayTrade": value, "infoDate": None}, None, []), {"value": None, "why": "undated", "infoDate": None}, value)
+            self.assertEqual(pf.day_trade_of({"dayTrade": value, "infoDate": "昨天"}, None, [], as_of=D)["why"], "undated", value)
+
+    def test_broker_answer_older_than_the_list_is_not_trusted(self) -> None:
+        for value in ("yes", "onlybuy", "no"):
+            self.assertEqual(pf.day_trade_of({"dayTrade": value, "infoDate": PREV}, None, [], as_of=D),
+                             {"value": None, "why": "stale", "infoDate": PREV, "broker": value}, value)
+        self.assertEqual(pf.day_trade_of({"dayTrade": "yes", "infoDate": D}, None, [], as_of=D), {"value": "yes", "why": None, "infoDate": D})      # 名單那天的
+        self.assertEqual(pf.day_trade_of({"dayTrade": "yes", "infoDate": E}, None, [], as_of=D)["value"], "yes")                                   # 隔天開盤前更新過的
+        self.assertEqual(pf.day_trade_of({"dayTrade": "yes", "infoDate": PREV}, None, [], as_of=None)["value"], "yes")                             # 不知道名單是哪天的：沒得比
+
+    def test_suspended_trading_means_no(self) -> None:
+        self.assertEqual(pf.day_trade_of({"dayTrade": "yes", "infoDate": D, "tradingSuspended": True}, None, [], as_of=D), {"value": "no", "why": "suspended", "infoDate": D})
+        self.assertEqual(pf.day_trade_of({"dayTrade": "yes", "infoDate": D, "tradingSuspended": False}, None, [], as_of=D)["value"], "yes")
+
+    def test_suspended_short_selling_means_it_cannot_be_sold_first(self) -> None:
+        info = {"dayTrade": "yes", "infoDate": D, "shortSellingSuspended": True}
+        self.assertEqual(pf.day_trade_of(info, None, [], as_of=D), {"value": "onlybuy", "why": "shortSuspended", "infoDate": D})
+        self.assertEqual(pf.day_trade_of({**info, "dayTrade": "onlybuy"}, None, [], as_of=D), {"value": "onlybuy", "why": None, "infoDate": D})
+        self.assertEqual(pf.day_trade_of({**info, "dayTrade": "no"}, None, [], as_of=D), {"value": "no", "why": None, "infoDate": D})
+        self.assertEqual(pf.day_trade_of({**info, "shortSellingSuspended": False}, None, [], as_of=D)["value"], "yes")
+        self.assertEqual(pf.day_trade_of({**info, "shortSellingSuspended": None}, None, [], as_of=D)["value"], "yes")
+
+    def test_broker_says_disposed_but_the_announcements_do_not(self) -> None:
+        for value in ("yes", "onlybuy", "no"):
+            self.assertEqual(pf.day_trade_of({"dayTrade": value, "infoDate": D, "dispositionLevel": 1}, None, [], as_of=D),
+                             {"value": None, "why": "brokerDisposition", "infoDate": D}, value)
+        for level in (0, None, "", "x"):
+            self.assertEqual(pf.day_trade_of({"dayTrade": "yes", "infoDate": D, "dispositionLevel": level}, None, [], as_of=D)["value"], "yes", level)
+
+    def test_broker_still_showing_a_disposition_that_is_over_by_the_trade_day_is_released(self) -> None:
+        over = [{"start": "2026-11-23", "end": D, "announce": "2026-11-20", "minutes": 5}]              # 券商的處置等級會慢一天
+        self.assertEqual(pf.day_trade_of({"dayTrade": "yes", "infoDate": D, "dispositionLevel": 1}, None, over, as_of=D), {"value": None, "why": "released", "infoDate": D})
+
+    def test_rule_met_but_not_yet_announced_is_pending(self) -> None:
+        self.assertEqual(pf.day_trade_of({"dayTrade": "yes", "infoDate": D}, None, [], as_of=D, pending=True), {"value": None, "why": "pending", "infoDate": D})
+        self.assertEqual(pf.day_trade_of(None, None, [], as_of=D, pending=True), {"value": None, "why": "pending", "infoDate": None})
+        self.assertEqual(pf.day_trade_of({"dayTrade": "yes", "infoDate": D}, self.ACTIVE, [], as_of=D, pending=True)["why"], "disposition")       # 已經確定在處置：照處置的講
 
 
 class DbTestCase(unittest.TestCase):
@@ -254,6 +373,38 @@ class BuildTests(DbTestCase):
         self.assertEqual(flags["stocks"]["5555"]["disposition"], {"start": D, "end": "2026-12-10", "release": "2026-12-11", "minutes": None, "active": True})
         self.assertEqual(flags["stocks"]["6666"]["disposition"]["active"], False)
         self.assertEqual(flags["stocks"]["7777"]["dayTrade"]["value"], "no")
+
+    # ---- 2026-12-05 複查 ----
+    def test_rule_met_without_a_disposition_row_is_flagged_and_day_trade_is_held_back(self) -> None:
+        # 12/04 第三天第一款＝湊滿了；處置公告還沒存進來：不能只標「注意」又寫「可當沖」
+        jail.save_notices([notice("2317", "2026-12-02"), notice("2317", PREV), notice("2317", D), notice("1101", D)])
+        flags = self.build(lists(long=["1101"], short=["2317"]), peek=lambda _c: {"dayTrade": "yes", "infoDate": D})
+        self.assertEqual((flags["stocks"]["2317"]["warn"]["met"], flags["stocks"]["2317"]["warn"]["from"]), (True, E))
+        self.assertEqual(flags["stocks"]["2317"]["dayTrade"], {"value": None, "why": "pending", "infoDate": D})
+        self.assertNotIn("disposition", flags["stocks"]["2317"])
+        jail.save_punishes([punish("2317", E, "2026-12-18", D)])                               # 處置公告進來了：照處置的標
+        flags = self.build(lists(short=["2317"]), peek=lambda _c: {"dayTrade": "yes", "infoDate": D})
+        self.assertNotIn("warn", flags["stocks"]["2317"])
+        self.assertEqual(flags["stocks"]["2317"]["dayTrade"]["why"], "disposition")
+
+    def test_warning_names_the_pending_day_when_that_market_is_not_announced_yet(self) -> None:
+        # 上櫃的公告只到 12/03：6148 到 12/03 連 2 天第一款，12/04 那一份還沒進來
+        jail.save_notices([notice("6148", "2026-12-02", market="OTC"), notice("6148", PREV, market="OTC"), notice("1101", D),
+                           notice("2317", PREV), notice("2317", D)])
+        flags = self.build(lists(long=["6148", "2317"]))
+        self.assertEqual(flags["stocks"]["6148"]["warn"],
+                         {"text": "到 12/03 已經連續 2 個交易日被列注意（第一款）；12/04 的公告還沒進來，如果那天又被列第一款注意，12/07 起就會被處置"})
+        self.assertEqual(flags["stocks"]["2317"]["warn"], {"text": A_TEXT})
+
+    def test_the_other_source_with_one_ending_and_one_starting(self) -> None:
+        flags = self.build(lists(short=["7777"]), peek=lambda _c: {"dayTrade": "yes", "infoDate": D},
+                           active={"7777": {"start": "2026-11-23", "end": D}}, upcoming={"7777": {"start": E, "end": "2026-12-18"}})
+        self.assertEqual(flags["stocks"]["7777"]["disposition"], {"start": E, "end": "2026-12-18", "release": "2026-12-21", "minutes": None, "active": True})
+        self.assertEqual(flags["stocks"]["7777"]["dayTrade"]["value"], "no")
+
+    def test_broker_data_older_than_the_list_is_not_shown_as_an_answer(self) -> None:
+        flags = self.build(lists(short=["2317"]), peek=lambda _c: {"dayTrade": "yes", "infoDate": PREV})
+        self.assertEqual(flags["stocks"]["2317"]["dayTrade"], {"value": None, "why": "stale", "infoDate": PREV, "broker": "yes"})
 
     def test_nothing_listed_or_unreadable_date_reads_no_tables(self) -> None:
         jail.save_notices([notice("1101", D)])

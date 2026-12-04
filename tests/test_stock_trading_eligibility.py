@@ -106,6 +106,27 @@ class TradingEligibilityTests(unittest.TestCase):
     def test_blank_day_trade_leaves_no_raw_value(self):
         self.assertNotIn("dayTrade", module._fields_from_info({"day_trade": "", "margin_loan_ratio": 0.6}))
 
+    # ---- 2026-12-05 複查：能不能先賣不能只看 day_trade，暫停融券（停券）也要留下來給名單看 ----
+    def test_info_row_keeps_whether_short_selling_is_suspended(self):
+        self.assertIs(module._fields_from_info({"day_trade": "Yes", "short_selling_suspended": True})["shortSellingSuspended"], True)
+        self.assertIs(module._fields_from_info({"day_trade": "Yes", "short_selling_suspended": False})["shortSellingSuspended"], False)
+        self.assertNotIn("shortSellingSuspended", module._fields_from_info({"day_trade": "Yes", "short_selling_suspended": None}))   # 券商沒給＝不知道
+
+    def test_cached_entry_carries_short_selling_suspended(self):
+        from types import SimpleNamespace
+
+        class Contracts:
+            def get(self, code):
+                return SimpleNamespace(code=code)
+
+            def info(self, base):
+                return SimpleNamespace(day_trade="Yes", margin_loan_ratio=0.6, short_margin_ratio=0.9, short_selling_suspended=True, disposition_level=0,
+                                       attention_flag=False, trading_suspended=False, update_date="2026-12-04")
+
+        module.warm_trading_eligibility(["2454"], service=SimpleNamespace(api=SimpleNamespace(contracts=Contracts())))
+        cached = module.peek_trading_eligibility("2454")
+        self.assertEqual((cached["dayTrade"], cached["shortSellingSuspended"], cached["tradingSuspended"]), ("yes", True, False))
+
     def test_full_contract_keeps_the_raw_day_trade_value_and_its_data_date(self):
         contract = FakeContract(day_trade="No")
         contract.update_date = "2026/12/04"

@@ -92,13 +92,17 @@ def load_rows(codes: set[str], as_of: str) -> tuple[dict[str, dict[str, Any]], d
     return rows, {r["market"]: r["day"] for r in latest if r["market"] and r["day"]}
 
 
-def disposition_of(punishes: list[dict[str, Any]], day: str, fallback: dict[str, Any] | None = None) -> dict[str, Any] | None:
-    """day 那天在不在處置期間。回 {"start","end","release"（恢復正常交易那天）,"minutes"（幾分鐘撮合一次）,"active"}。
-    active=True＝那天在處置期間；False＝已經公告、那天之後才開始。都沒有回 None。
-    同一檔接著又被處置（再次處置、期間重疊或緊接著）：迄日和恢復日算到最後一次；minutes 是 day 那天生效的那一次的。
-    fallback＝處置股清單那邊的 {"start","end"}，只有 punishes 沒有任何還沒結束的紀錄時才用。"""
-    rows = [p for p in punishes if p.get("start") and p.get("end")]
-    covering = [p for p in rows if p["start"] <= day <= p["end"]]
+def _md(day: str) -> str:
+    """'2026-12-04' → '12/04'（跟網站上其他日期同一個寫法）。"""
+    return day[5:7] + "/" + day[8:10]
+
+
+def _span(rows: list[dict[str, Any]], day: str) -> dict[str, Any] | None:
+    """rows（每筆都有 end；start 可以沒有＝已經開始了）裡 day 那天的處置：在期間內的優先，接著的幾次接起來算；都還沒開始就講最早開始的那一次。"""
+    def began(p: dict[str, Any]) -> bool:
+        return not p.get("start") or p["start"] <= day
+
+    covering = [p for p in rows if began(p) and day <= p["end"]]
     if covering:
         current = max(covering, key=lambda p: p["end"])
         end = current["end"]
@@ -106,31 +110,81 @@ def disposition_of(punishes: list[dict[str, Any]], day: str, fallback: dict[str,
         while grew:
             grew = False
             for p in rows:
-                if p["end"] > end and p["start"] <= jail.release_day(end):
+                if p["end"] > end and (not p.get("start") or p["start"] <= jail.release_day(end)):
                     end, grew = p["end"], True
-        return {"start": min(p["start"] for p in covering), "end": end, "release": jail.release_day(end), "minutes": current.get("minutes"), "active": True}
-    later = [p for p in rows if p["start"] > day]
+        starts = [p["start"] for p in covering if p.get("start")]
+        return {"start": min(starts) if len(starts) == len(covering) else None, "end": end, "release": jail.release_day(end),
+                "minutes": current.get("minutes"), "active": True}
+    later = [p for p in rows if not began(p)]
     if later:
         first = min(later, key=lambda p: p["start"])
         return {"start": first["start"], "end": first["end"], "release": jail.release_day(first["end"]), "minutes": first.get("minutes"), "active": False}
-    if fallback and fallback.get("end") and fallback["end"] >= day:
-        start = fallback.get("start")
-        return {"start": start, "end": fallback["end"], "release": jail.release_day(fallback["end"]), "minutes": None, "active": not start or start <= day}
     return None
 
 
-def attention_of(notices: dict[str, dict[str, Any]], punishes: list[dict[str, Any]], latest: str | None) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    """(注意股, 快被處置)。latest＝這檔所屬市場的注意公告更新到哪一天。
-    注意股：那一天有被列注意 → {"date","clauses","info"}。
-    快被處置：照處置監獄同一個累積算法（只算最近一次處置公告之後的、只算第一～八款），下一個交易日再被列一次就會被處置（處置中＝會延長）→ {"text"}。"""
+def disposition_of(punishes: list[dict[str, Any]], day: str, fallback: Any = None) -> dict[str, Any] | None:
+    """day 那天在不在處置期間。回 {"start","end","release"（恢復正常交易那天）,"minutes"（幾分鐘撮合一次）,"active"}。
+    active=True＝那天在處置期間；False＝已經公告、那天之後才開始。都沒有回 None。
+    同一檔接著又被處置（再次處置、期間重疊或緊接著）：迄日和恢復日算到最後一次；minutes 是 day 那天生效的那一次的。
+    fallback＝處置股清單那邊的 {"start","end"}（一筆，或「目前處置中」「已公告還沒開始」兩筆一起給），只有 punishes 沒有任何還沒結束的紀錄時才用。
+    2026-12-05 複查：兩筆要一起看——處置到名單那天結束、隔天又開始新的一次時，只看「目前處置中」那一筆會以為已經沒事。"""
+    found = _span([p for p in punishes if p.get("start") and p.get("end")], day)
+    if found:
+        return found
+    backups = fallback if isinstance(fallback, (list, tuple)) else [fallback]
+    found = _span([{"start": f.get("start"), "end": f["end"], "minutes": None} for f in backups if isinstance(f, dict) and f.get("end") and f["end"] >= day], day)
+    return found
+
+
+def _after(punishes: list[dict[str, Any]], day: str) -> str | None:
+    """day 那天（含）以前最近一次處置公告日：累積只算那之後的注意。"""
+    return max((p["announce"] for p in punishes if p.get("announce") and p["announce"] <= day), default=None)
+
+
+def _met_head(counted: dict[str, list[int]], punishes: list[dict[str, Any]], latest: str) -> str | None:
+    """latest 那天被列的這一次是不是已經把處置標準湊滿了、而處置公告還沒存進來。是的話回湊滿的是哪一條（白話），不是回 None。
+    算法：到前一個交易日為止「再一次就會被處置」，而 latest 又被列了（連續第一款那一條要列的是第一款，其他只要第一～八款）。
+    處置公告已經進表（公告日是 latest 或更晚、或起日在 latest 之後）就不算——那由處置的標示去講。"""
+    today = set(counted.get(latest) or [])
+    if not today & jail.ACCUM_CLAUSES:
+        return None
+    if any((p.get("announce") or "") >= latest or (p.get("start") or "") > latest for p in punishes):
+        return None
+    before = jail.trading_days_back(latest, 2)[1]
+    acc = jail.accumulation(counted, before, _after(punishes, before))
+    if acc["pathA"] and 1 in today:
+        return "已經連續 3 個交易日被列注意（第一款）"
+    if acc["pathB"]:
+        return "已經連續 5 個交易日被列注意"
+    if acc["pathC"]:
+        return "最近 10 個交易日被列注意 6 次"
+    if acc["pathD"]:
+        return "最近 30 個交易日被列注意 12 次"
+    return None
+
+
+def attention_of(notices: dict[str, dict[str, Any]], punishes: list[dict[str, Any]], latest: str | None,
+                 as_of: str | None = None) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """(注意股, 快被處置)。latest＝這檔所屬市場的注意公告更新到哪一天；as_of＝名單那一天（用來分辨「下一份公告」是還沒開盤、還是已經收盤只是還沒公布）。
+    注意股：latest 那一天有被列注意 → {"date","clauses","info"}。
+    快被處置：照處置監獄同一個累積算法（只算最近一次處置公告之後的、只算第一～八款），再被列一次就會被處置（處置中＝會延長）→ {"text"}。
+    已經達到處置標準：latest 那一次就湊滿了、可是處置公告還沒存進來 → {"text","met": True,"from": 最快哪一天開始處置}。
+    說明裡都寫出日期（2026-12-05 複查：只寫「下一個交易日」，收盤後、公告進來之前看會被讀成隔天）。"""
     if not latest or not notices:
         return None, None
     today = notices.get(latest)
     attention = {"date": latest, "clauses": today["clauses"], "info": today["info"]} if today else None
-    after = max((p["announce"] for p in punishes if p.get("announce") and p["announce"] <= latest), default=None)
-    acc = jail.accumulation({d: n["clauses"] for d, n in notices.items()}, latest, after)
+    counted = {d: n["clauses"] for d, n in notices.items()}
+    deciding = jail.release_day(latest)                    # latest 的下一個交易日：再被列一次的那一天；已經湊滿的話就是處置開始那一天
+    jailed = any(p["start"] <= deciding <= p["end"] for p in punishes if p.get("start") and p.get("end"))
+    met = _met_head(counted, punishes, latest)
+    if met:
+        tail = "，又達到處置標準；處置公告還沒進來，處置很可能延長" if jailed else f"，達到處置標準；處置公告還沒進來，{_md(deciding)} 起很可能開始處置"
+        return attention, {"text": f"到 {_md(latest)} {met}{tail}", "met": True, "from": deciding}
+    acc = jail.accumulation(counted, latest, _after(punishes, latest))
+    which = "注意（第一～八款）"
     if acc["pathA"]:
-        head = "已經連續 2 個交易日被列注意（第一款）"
+        head, which = "已經連續 2 個交易日被列注意（第一款）", "第一款注意"
     elif acc["pathB"]:
         head = "已經連續 4 個交易日被列注意"
     elif acc["pathC"]:
@@ -139,29 +193,74 @@ def attention_of(notices: dict[str, dict[str, Any]], punishes: list[dict[str, An
         head = "最近 29 個交易日被列注意 11 次"
     else:
         return attention, None
-    next_day = jail.release_day(latest)                    # latest 的下一個交易日
-    jailed = any(p["start"] <= next_day <= p["end"] for p in punishes if p.get("start") and p.get("end"))
-    return attention, {"text": head + ("，下一個交易日再被列一次處置就會延長" if jailed else "，下一個交易日再被列一次就會被處置")}
+    result = "處置就會延長" if jailed else f"{_md(jail.release_day(deciding))} 起就會被處置"
+    if isinstance(as_of, str) and deciding <= as_of[:10]:      # 那一天已經收盤了，只是公告還沒進來
+        return attention, {"text": f"到 {_md(latest)} {head}；{_md(deciding)} 的公告還沒進來，如果那天又被列{which}，{result}"}
+    return attention, {"text": f"到 {_md(latest)} {head}；{_md(deciding)} 再被列一次{which}，{result}"}
 
 
-def day_trade_of(info: dict[str, Any] | None, disposition: dict[str, Any] | None, punishes: list[dict[str, Any]]) -> dict[str, Any]:
-    """做空名單上的一檔能不能現股當沖先賣。info＝可交易條件快取裡那一筆（沒有＝None）。
+def _iso_day(value: Any) -> str | None:
+    """'YYYY-MM-DD' 開頭的字串才算日期，其他回 None。"""
+    if not isinstance(value, str):
+        return None
+    try:
+        return date.fromisoformat(value[:10]).isoformat()
+    except ValueError:
+        return None
+
+
+def _level(value: Any) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def day_trade_of(info: dict[str, Any] | None, disposition: dict[str, Any] | None, punishes: list[dict[str, Any]], *,
+                 as_of: str | None = None, pending: bool = False) -> dict[str, Any]:
+    """做空名單上的一檔能不能現股當沖先賣。info＝可交易條件快取裡那一筆（沒有＝None）；as_of＝名單那一天；
+    pending＝已經達到處置標準、處置公告還沒進來。
     回 {"value": "yes"（可先賣）／"onlybuy"（只能先買後賣）／"no"（不能當沖）／None（還不知道）, "why", "infoDate"（券商那份資料的日期）}。
-    名單要用的那天在處置期間 → 一律 no（處置股不得為當沖標的），why="disposition"。
-    券商說 no、可是它的資料日期那天正好在處置期間、而名單要用的那天已經出關 → 還不知道，why="released"（要等券商更新）。"""
+    「可以」要有把握才寫（2026-12-05 複查），所以依序：
+    - 名單要用的那天在處置期間 → no，why="disposition"（處置股不得為當沖標的）
+    - 已經達到處置標準、公告還沒進來 → 還不知道，why="pending"
+    - 券商還沒查到 → 還不知道
+    - 券商那份資料沒有日期 → 還不知道，why="undated"（合約還沒下載完的空白資料分不出來）
+    - 券商那份資料比名單那天還舊 → 還不知道，why="stale"，另外用 "broker" 帶出它當時怎麼說
+    - 暫停交易 → no，why="suspended"
+    - 券商說不行／標成處置中，可是它的資料日期正好在一段「名單要用的那天已經結束」的處置期間 → 還不知道，why="released"（要等券商更新）
+    - 券商標成處置中、處置公告裡卻沒有 → 還不知道，why="brokerDisposition"
+    - 券商說可以，但暫停融券（停券期間不能先賣）→ onlybuy，why="shortSuspended"
+    - 其他照券商說的。"""
     info = info if isinstance(info, dict) else {}
-    info_date = info.get("infoDate") if isinstance(info.get("infoDate"), str) else None
+    info_date = _iso_day(info.get("infoDate"))
     if disposition and disposition.get("active"):
         return {"value": "no", "why": "disposition", "infoDate": info_date}
+    if pending:
+        return {"value": None, "why": "pending", "infoDate": info_date}
     value = info.get("dayTrade") if info.get("dayTrade") in DAY_TRADE_VALUES else None
-    if value == "no" and info_date and any(p["start"] <= info_date <= p["end"] for p in punishes if p.get("start") and p.get("end")):
+    if value is None:
+        return {"value": None, "why": None, "infoDate": info_date}
+    if not info_date:
+        return {"value": None, "why": "undated", "infoDate": None}
+    listed = _iso_day(as_of)
+    if listed and info_date < listed:
+        return {"value": None, "why": "stale", "infoDate": info_date, "broker": value}
+    if info.get("tradingSuspended") is True:
+        return {"value": "no", "why": "suspended", "infoDate": info_date}
+    level = _level(info.get("dispositionLevel"))
+    if (value == "no" or level > 0) and any(p["start"] <= info_date <= p["end"] for p in punishes if p.get("start") and p.get("end")):
         return {"value": None, "why": "released", "infoDate": info_date}
+    if level > 0:
+        return {"value": None, "why": "brokerDisposition", "infoDate": info_date}
+    if value == "yes" and info.get("shortSellingSuspended") is True:
+        return {"value": "onlybuy", "why": "shortSuspended", "infoDate": info_date}
     return {"value": value, "why": None, "infoDate": info_date}
 
 
 def build(payload: Any, *, peek: Callable[[str], dict[str, Any] | None] | None = None, active: dict[str, dict[str, Any]] | None = None,
           upcoming: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
-    """名單那包資料 → 標示：{"status": "ok", "tradeDay", "notice": {市場: 公告更新到哪一天}, "stocks": {代號: {attention?, warn?, disposition?, dayTrade?}}}。
+    """名單那包資料 → 標示：{"status": "ok", "tradeDay", "notice": {市場: 注意公告更新到哪一天}, "stocks": {代號: {attention?, warn?, disposition?, dayTrade?}}}。
     stocks 只放有東西要標的；dayTrade 只有做空名單上的才有。名單上沒有股票、或名單日期讀不懂：不查表，回空的。
     peek／active／upcoming 是給測試換掉資料來源用的，平常不用給。"""
     day = trade_day(payload.get("asOf") if isinstance(payload, dict) else None)
@@ -176,8 +275,8 @@ def build(payload: Any, *, peek: Callable[[str], dict[str, Any] | None] | None =
     for code in sorted(codes):
         row = rows.get(code) or {"market": None, "notices": {}, "punishes": []}
         flags: dict[str, Any] = {}
-        disposition = disposition_of(row["punishes"], day, active.get(code) or upcoming.get(code))
-        attention, warn = attention_of(row["notices"], row["punishes"], out["notice"].get(row["market"]))
+        disposition = disposition_of(row["punishes"], day, [active.get(code), upcoming.get(code)])
+        attention, warn = attention_of(row["notices"], row["punishes"], out["notice"].get(row["market"]), payload["asOf"])
         if attention:
             flags["attention"] = attention
         if warn:
@@ -185,7 +284,8 @@ def build(payload: Any, *, peek: Callable[[str], dict[str, Any] | None] | None =
         if disposition:
             flags["disposition"] = disposition
         if code in short:
-            flags["dayTrade"] = day_trade_of(peek(code), disposition, row["punishes"])
+            pending = bool(warn and warn.get("met") and warn["from"] <= day)        # 最快名單要用的那天就開始處置
+            flags["dayTrade"] = day_trade_of(peek(code), disposition, row["punishes"], as_of=payload["asOf"], pending=pending)
         if flags:
             out["stocks"][code] = flags
     return out

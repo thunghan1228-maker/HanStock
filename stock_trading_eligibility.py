@@ -373,6 +373,10 @@ def _fields_from_info(info: Any) -> dict[str, Any]:
     suspended = _bool_or_none(_read(info, "trading_suspended", mapping))
     if suspended is not None:
         fields["tradingSuspended"] = suspended
+    # 2026-12-05 每日名單複查：暫停融券（停券）的時候現股當沖不能先賣，做空名單的「可當沖」不能只看 day_trade，這個也留著
+    short_suspended = _bool_or_none(_read(info, "short_selling_suspended", mapping))
+    if short_suspended is not None:
+        fields["shortSellingSuspended"] = short_suspended
     return fields
 
 
