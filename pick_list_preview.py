@@ -1,0 +1,543 @@
+"""每日名單的 13:10 尾盤預告。2026-12-04 使用者：「要加 13:10 的尾盤預告名單」。
+
+每日名單（pick_lists）是收盤後選的；使用者想在收盤前先看到「照現在的價量，今天收盤後大概會選到誰」。
+做法：交易日 13:10 抓全市場即時報價，把今天到現在的 K 棒接在官方日K（到前一個交易日）後面，
+跑收盤名單同一套函式（pick_lists.run_backtest／market_light），結果存成當天的一份預告。
+
+跟收盤後那份差在哪（都寫在網頁上）：
+- 成交量只到 13:10：乘 VOLUME_SCALE 估成全天量（量縮條件看的是全天量）。
+- 大盤燈號用 13:10 的加權指數；離月線很近（NEAR_LINE_PCT 以內）收盤可能翻邊，預告會標出來，另一邊的候選也先列。
+- 券資比用前一天的（今天的融資融券晚上才公布）。
+- 今天減資／分割恢復買賣的（參考價跟昨天收盤差很多）不算：還原後的日K 收盤後才有。
+拿 59 個交易日的 5 分 K 重播過（2026-09-08～12-04，用這裡同一套規則函式）：大盤燈號 59 天都跟收盤一樣；
+做多預告 23 檔、22 檔最後在正式名單上（正式 24 檔），做空預告 77 檔、70 檔在（正式 79 檔）——大約九成，不是全部。
+
+絕對不能做的事：這裡不呼叫 pick_lists.build()／record()，不碰實盤紀錄、不碰名單快取——預告只是預告，不列入實盤成績。
+盤中跑的東西要輕：先只讀有族群的股票（做多只會從這裡選）；大盤在月線下（或離月線很近）才分批讀其他股票挑做空的，每批之間讓出 CPU。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import threading
+import time
+import urllib.parse
+from datetime import datetime, timedelta
+from typing import Any, Callable, Iterable
+
+import pick_list_flags
+import pick_lists as PL
+import stock_models as SM
+from database import get_connection, initialize_database
+from trading_days import is_trading_day, previous_trading_day
+
+logger = logging.getLogger(__name__)
+TW_TZ = SM.TW_TZ
+
+PREVIEW_AT = (13, 10)          # 幾點算
+PREVIEW_UNTIL = (13, 25)       # 這之後不補算：13:25 起是收盤前的集合競價，報價不再是「盤中現在的價」
+AT_TEXT = f"{PREVIEW_AT[0]:02d}:{PREVIEW_AT[1]:02d}"
+POLL_SECONDS = 20
+RETRY_SECONDS = 20             # 沒算成（報價太少、指數讀不到）隔多久再試：20、40、60…秒，最多 RETRY_MAX_SECONDS
+RETRY_MAX_SECONDS = 120
+MAX_TRIES = 8                  # 一天最多試幾次（全部試完大約到 13:20）
+VOLUME_SCALE = 1.2             # 13:10 的累計量 × 這個 ≈ 全天量（59 天的 5 分 K：全天量 ÷ 13:10 累計量的中位數 1.20；1.1 會多報、1.3 會漏報）
+NEAR_LINE_PCT = 0.7            # 13:10 的加權指數離月線這麼近（%）以內＝收盤可能翻邊（59 天裡 13:10 到收盤最多差 0.62 個百分點）
+REF_JUMP = 0.11                # 今天的參考價跟日K 最後一根收盤差超過這個比例＝今天有減資／分割，日K 還沒還原，不算
+MIN_QUOTES = 300               # 今天的即時報價至少要這麼多檔
+MIN_QUOTE_SHARE = 0.85         # 而且要到該有的這個比例（平常 95% 以上；不到＝有一整段沒抓到，晚點再試）
+MIN_DAYS = SM.WARMUP_DAYS + 20 # 日K 至少要有這麼多個交易日（跟 stock_models.prepare_inputs 一樣）
+BATCH = 200                    # 做空要看全市場：其他股票一批讀這麼多檔，看完就丟
+BATCH_PAUSE_SECONDS = 0.05     # 每批之間停一下，讓盤中報價的執行緒先跑
+INDEX_MAX_AGE_SECONDS = 300    # 加權指數的報價超過這麼久就不用（國際版 Yahoo 會慢 20 分鐘）
+
+_state: dict[str, Any] = {"running": False, "lastRun": None, "lastError": None}
+_lock = threading.Lock()
+_run_lock = threading.Lock()
+
+
+def enabled() -> bool:
+    """總開關：正式站設 HANSTOCK_PICK_PREVIEW=0 就不算、也不顯示。"""
+    return os.getenv("HANSTOCK_PICK_PREVIEW", "1").strip().lower() not in ("0", "false", "off", "no")
+
+
+def _now() -> datetime:
+    return datetime.now(TW_TZ)
+
+
+def _positive(value: Any) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if 0 < number < float("inf") else None
+
+
+# ------------------------------------------------------------------ 算法（純函式）
+
+def with_today(series: dict[str, SM.StockSeries], live: dict[str, Any], day: str, until: str, *,
+               scale: float = VOLUME_SCALE) -> tuple[dict[str, SM.StockSeries], dict[str, int]]:
+    """日K（最後一根是 until＝前一個交易日）＋今天 day 到現在的即時 K 棒 → 新的一份日K（不動傳進來的），和沒算進去的檔數。
+    不算的：最後一根日K 不是 until 的（halted，停牌）、今天沒有報價或報價不完整（noQuote）、參考價跳很大的（refJump，今天減資／分割）。
+    量乘 scale 估成全天量；前一天的融資、融券餘額沿用到今天（今天的晚上才公布），所以做空的券資比看的是前一天的。"""
+    if until >= day:
+        raise ValueError(f"日K 已經到 {until}，不能再接 {day} 的盤中 K 棒")
+    out: dict[str, SM.StockSeries] = {}
+    skipped = {"noQuote": 0, "halted": 0, "refJump": 0}
+    for code, s in series.items():
+        if not s.dates or s.dates[-1] != until:
+            skipped["halted"] += 1
+            continue
+        quote = live.get(code)
+        numbers = [_positive(quote.get(k)) for k in ("open", "high", "low", "close", "volume")] if isinstance(quote, dict) and quote.get("date") == day else [None]
+        if None in numbers:
+            skipped["noQuote"] += 1
+            continue
+        opening, high, low, close, volume = numbers
+        reference = _positive(quote.get("prevClose"))
+        if reference is not None and s.close[-1] > 0 and abs(reference / s.close[-1] - 1) > REF_JUMP:
+            skipped["refJump"] += 1
+            continue
+        bars = list(zip(s.dates, s.open, s.high, s.low, s.close, s.vol))
+        bars.append((day, opening, max(high, opening, close), min(low, opening, close), close, volume * scale))
+        margin, margin_days, short, short_days = dict(s.margin), set(s.margin_days), dict(s.short), set(s.short_days)
+        if until in margin_days and until in short_days:      # 前一天的融資融券表有進來：沿用到今天（這檔自己沒有的照舊當 0）
+            margin_days.add(day)
+            short_days.add(day)
+            if until in margin:
+                margin[day] = margin[until]
+            if until in short:
+                short[day] = short[until]
+        today = SM.StockSeries(code, bars, s.inst, s.inst_days, s.tdcc, s.revenue, margin, margin_days, s.daytrade, s.daytrade_days)
+        today.short, today.short_days, today.shares = short, short_days, s.shares
+        out[code] = today
+    return out, skipped
+
+
+def preview_lists(series: dict[str, SM.StockSeries], live: dict[str, Any], day: str, until: str, index_rows: list[tuple[str, float]],
+                  taiex_now: float, *, names: dict[str, str], groups: dict[str, list[str]], held: set[str] | None = None,
+                  days: list[str] | None = None, scale: float = VOLUME_SCALE, at: str = AT_TEXT,
+                  more: Iterable[dict[str, SM.StockSeries]] | None = None) -> dict[str, Any]:
+    """預告名單。series＝日K 到 until 的股票（做多只會從有族群的選，所以有族群的一定要在這裡）；
+    more＝其他股票，一批一批給（要看做空的時候才會去拿，每批挑完就丟，只留進得了前幾名的）。
+    index_rows＝加權指數每天收盤（day 那天如果已經有，換成 taiex_now）；held＝實盤紀錄裡還抱著的做多（不重複選）；
+    days＝回測的交易日（day 以前，舊到新）——做多跟收盤名單一樣整段重播，回測裡還抱著的不重複選。
+    回 {"status": "ok", date, at, quotes, skipped, volumeScale, market{…, near}, long{enabled, picks, watch}, short{enabled, picks, alt}}；
+    加權指數不夠算月線回 {"status": "pending", …}。"""
+    today, skipped = with_today(series, live, day, until, scale=scale)
+    SM.attach_hot_groups(today, groups)
+    rows = [(str(d), v) for d, v in index_rows if str(d) < day] + [(day, float(taiex_now))]
+    light = PL.market_light(rows, day)
+    if light["status"] != "ok":
+        return {"status": "pending", "date": day, "reason": "加權指數的資料不夠算月線"}
+    market = PL.market_map(rows)
+    above = light["above"]
+    near = abs(light["gapPct"]) <= NEAR_LINE_PCT
+
+    def views(picks: list[dict[str, Any]], pool: dict[str, SM.StockSeries]) -> list[dict[str, Any]]:
+        return [PL._pick_view(p["code"], names.get(p["code"]) or p["code"], p["rank"], p["why"], pool) for p in picks]
+
+    long_picks: list[dict[str, Any]] = []
+    watch: list[dict[str, Any]] = []
+    if above:
+        before = list(days) if days is not None else sorted({d for s in today.values() for d in s.dates if d < day})[-(SM.BACKTEST_DAYS - 1):]
+        long_picks = views(PL.run_backtest(today, [d for d in before if d < day] + [day], market, side="long", hold_out=held)["picks"].get(day, []), today)
+    else:                                                  # 月線下不出做多名單；條件都符合、只差大盤的照收盤名單的做法放觀察名單
+        watch = views(PL.run_backtest(today, [day], market, side="long", hold_out=held, need_market=False)["picks"].get(day, []), today)
+
+    short_picks: list[dict[str, Any]] = []
+    alt: list[dict[str, Any]] = []
+    if not above or near:                                  # 月線上、但離月線很近：收盤可能翻到線下，做空的候選先列出來（alt，不看大盤）
+        short_market = market if not above else None
+        pool = dict(today)
+        for batch in more or ():
+            got, extra = with_today(batch, live, day, until, scale=scale)
+            for key, count in extra.items():
+                skipped[key] += count
+            for p in PL.run_backtest(got, [day], short_market, side="short")["picks"].get(day, []):
+                pool[p["code"]] = got[p["code"]]            # 這一批的前幾名才留下來，最後跟其他批一起再排一次
+        rows_out = views(PL.run_backtest(pool, [day], short_market, side="short")["picks"].get(day, []), pool)
+        if above:
+            alt = rows_out
+        else:
+            short_picks = rows_out
+    quotes = sum(1 for q in live.values() if isinstance(q, dict) and q.get("date") == day)     # 今天收到幾檔報價（skipped 只數真的看過的那幾檔）
+    return {"status": "ok", "date": day, "at": at, "quotes": quotes, "skipped": skipped, "volumeScale": scale,
+            "market": {**light, "near": near},
+            "long": {"enabled": above, "picks": long_picks, "watch": watch},
+            "short": {"enabled": not above, "picks": short_picks, "alt": alt}}
+
+
+# ------------------------------------------------------------------ 加權指數現在的點數
+
+def _age_ok(at: datetime | None, now: datetime | None) -> bool:
+    """now 有給才檢查：報價時間要在 INDEX_MAX_AGE_SECONDS 以內（讀不出時間也不用）。"""
+    if now is None:
+        return True
+    return at is not None and abs((now - at).total_seconds()) <= INDEX_MAX_AGE_SECONDS
+
+
+def _taiex_from_worker(call: Callable[[str], Any], day: str, now: datetime | None) -> float | None:
+    import worker_quotes
+
+    payload = call(f"{worker_quotes.WORKER_BASE}/api/taiex-live")
+    if not isinstance(payload, dict) or payload.get("status") != "ok" or payload.get("date") != day:
+        return None
+    price = _positive(payload.get("price"))
+    try:
+        at = datetime.fromisoformat(str(payload.get("time")).replace("Z", "+00:00"))
+        at = at if at.tzinfo is not None else at.replace(tzinfo=TW_TZ)
+    except ValueError:
+        at = None
+    return price if price is not None and _age_ok(at, now) else None
+
+
+def _taiex_from_mis(call: Callable[[str], Any], day: str, now: datetime | None) -> float | None:
+    import grail_radar
+
+    params = urllib.parse.urlencode({"ex_ch": "tse_t00.tw", "json": "1", "delay": "0", "_": str(int(time.time() * 1000))})
+    payload = call(f"{grail_radar.MIS_URL}?{params}")
+    for item in (payload.get("msgArray") or []) if isinstance(payload, dict) else []:
+        if not isinstance(item, dict) or str(item.get("d") or "") != day.replace("-", ""):
+            continue
+        price = _positive(item.get("z"))
+        try:
+            at = datetime.fromisoformat(f"{day}T{item.get('t')}").replace(tzinfo=TW_TZ)
+        except ValueError:
+            at = None
+        if price is not None and _age_ok(at, now):
+            return price
+    return None
+
+
+def fetch_taiex_now(day: str, *, now: datetime | None = None, fetcher: Callable[[str], Any] | None = None) -> float | None:
+    """加權指數現在的點數。先問 tw-groups Worker（台灣版 Yahoo 的 1 分 K，跟著盤走），不行再直接問證交所 MIS。
+    不是 day 那天的、讀不到的回 None；now 有給還會檢查報價夠不夠新。fetcher 是給測試換掉連線用的。"""
+    import grail_radar
+    import worker_quotes
+
+    for source, default in ((_taiex_from_worker, worker_quotes._default_fetcher), (_taiex_from_mis, grail_radar._default_fetcher)):
+        try:
+            price = source(fetcher or default, day, now)
+        except Exception:  # noqa: BLE001  一個來源壞了就問下一個
+            logger.warning("尾盤預告：加權指數報價 %s 讀不到", source.__name__, exc_info=True)
+            price = None
+        if price is not None:
+            return price
+    return None
+
+
+# ------------------------------------------------------------------ 讀資料、算、存
+
+def _schema(connection: Any) -> None:
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS pick_list_preview (trade_date TEXT PRIMARY KEY, computed_at TEXT NOT NULL, payload TEXT NOT NULL)"
+    )
+
+
+def _load_series(codes: list[str], since: str, until: str, margin: tuple[dict, set], short: tuple[dict, set]) -> dict[str, SM.StockSeries]:
+    """codes 這幾檔 since～until 的日K（還原過），配上前一天的融資、融券餘額。跟 prepare_inputs 一樣：不到 30 根、最後一根不是 until 的不要。"""
+    from heilong_backtest import _load_bars
+
+    out: dict[str, SM.StockSeries] = {}
+    for code, bars in _load_bars(codes, since=since, until=until, adjusted=True).items():
+        if len(bars) < 30 or bars[-1][0] != until:
+            continue
+        s = SM.StockSeries(code, bars, {}, set(), [], {}, margin[0].get(code, {}), margin[1])
+        s.short, s.short_days = short[0].get(code, {}), short[1]
+        out[code] = s
+    return out
+
+
+def _held() -> set[str]:
+    """實盤紀錄裡還抱著的做多（收盤名單不重複選，預告也一樣）。"""
+    return {r["code"] for r in PL.log_rows(limit=None) if r["side"] == "long" and r["status"] == "open"}
+
+
+def _skip(day: str, reason: str) -> dict[str, Any]:
+    return {"date": day, "skipped": reason}
+
+
+def run_preview(*, now: datetime | None = None, day: str | None = None, scale: float = VOLUME_SCALE, store: bool = True,
+                live: Callable[[dict[str, dict[str, str]]], dict[str, Any]] | None = None,
+                taiex: Callable[[str], float | None] | None = None, min_quotes: int = MIN_QUOTES) -> dict[str, Any]:
+    """抓報價、算預告、存起來。沒算成回 {"date", "skipped": 原因}（什麼都不存）。
+    store=False＝只算不存（回的東西多一個 preview）：收盤後可以拿收盤報價試跑（day＝那一天、scale=1，量已經是全天量），看跟正式名單一不一樣。
+    live(universe)／taiex(day) 是給測試換掉連線用的。"""
+    from daily_bars_store import recent_bar_dates
+    from heilong_backtest import _market_codes
+    from stock_groups import STOCK_GROUPS, UNRANKED_GROUP_NAMES
+
+    started = time.monotonic()
+    now = now or _now()
+    today_text = now.astimezone(TW_TZ).date().isoformat() if now.tzinfo is not None else now.date().isoformat()
+    day = day or today_text
+    if not _run_lock.acquire(blocking=False):
+        return _skip(day, "上一次還在算")
+    try:
+        initialize_database()
+        if store:
+            if day != today_text:
+                return _skip(day, "只能存今天的預告")
+            latest = recent_bar_dates(1)
+            if latest and latest[0] >= day:
+                return _skip(day, "今天的正式日K 已經進來了，以收盤後的正式名單為準")
+        history = list(reversed(recent_bar_dates(SM.BACKTEST_DAYS + SM.WARMUP_DAYS + 4, before=day)))    # 加上今天剛好跟收盤名單讀的一樣多天
+        if len(history) < MIN_DAYS:
+            return _skip(day, "日K 不夠")
+        since, until = history[0], history[-1]
+        expected = previous_trading_day(day).isoformat()
+        if until != expected:
+            return _skip(day, f"前一個交易日（{expected}）的日K 還沒進來，最新只到 {until}")
+        import grail_radar
+
+        codes = _market_codes(until)                       # 前一個交易日有日K 的才會用到
+        listed = grail_radar._universe()
+        universe = {code: listed[code] for code in codes if code in listed}
+        quotes = (live or grail_radar.fetch_live_bars)(universe)
+        quotes = {code: q for code, q in (quotes or {}).items() if isinstance(q, dict) and q.get("date") == day}
+        if len(quotes) < min(min_quotes, max(1, len(universe) // 2)) or len(quotes) < len(universe) * MIN_QUOTE_SHARE:
+            return _skip(day, f"今天的即時報價只有 {len(quotes)} 檔（應該要有 {len(universe)} 檔上下），不夠算")
+        index_now = (taiex or (lambda d: fetch_taiex_now(d, now=_now() if store else None)))(day)
+        if not index_now or index_now <= 0:
+            return _skip(day, "加權指數現在的點數讀不到")
+        groups = {name: [str(c).strip().upper() for c, _ in members] for name, members in STOCK_GROUPS.items() if name not in UNRANKED_GROUP_NAMES}
+        grouped = {code for members in groups.values() for code in members}
+        margin = SM._load_daily_map("model_margin_daily", "balance", until, until, ("margin_daily", "margin_balance", 1.0))
+        short = SM._load_daily_map("model_short_daily", "balance", until, until, ("margin_daily", "short_balance", 1.0))
+        first = _load_series([c for c in codes if c in grouped], since, until, margin, short)
+        rest = [c for c in codes if c not in grouped]
+
+        def more() -> Iterable[dict[str, SM.StockSeries]]:
+            for k in range(0, len(rest), BATCH):
+                time.sleep(BATCH_PAUSE_SECONDS)
+                yield _load_series(rest[k:k + BATCH], since, until, margin, short)
+
+        index_rows = PL.taiex_rows({"index": SM._load_index(since), "since": since})
+        clock = now.astimezone(TW_TZ) if now.tzinfo is not None else now
+        preview = preview_lists(first, quotes, day, until, index_rows, float(index_now), names=SM._names(), groups=groups, held=_held(),
+                                days=history[-(SM.BACKTEST_DAYS - 1):], scale=scale, at=clock.strftime("%H:%M"), more=more())
+        if preview["status"] != "ok":
+            return _skip(day, preview.get("reason") or "算不出來")
+        preview["computedAt"] = now.isoformat(timespec="seconds")
+        if store:
+            with get_connection() as connection:
+                _schema(connection)
+                connection.execute(
+                    "INSERT INTO pick_list_preview (trade_date, computed_at, payload) VALUES (?, ?, ?) "
+                    "ON CONFLICT(trade_date) DO UPDATE SET computed_at = excluded.computed_at, payload = excluded.payload",
+                    (day, preview["computedAt"], json.dumps(preview, ensure_ascii=False, separators=(",", ":"))),
+                )
+        result = {"date": day, "at": preview["at"], **_counts(preview), "seconds": round(time.monotonic() - started, 1), "stored": store}
+        if not store:
+            result["preview"] = preview
+        return result
+    finally:
+        _run_lock.release()
+
+
+def _counts(preview: dict[str, Any]) -> dict[str, Any]:
+    return {"quotes": preview["quotes"], "above": preview["market"]["above"], "near": preview["market"]["near"],
+            "long": len(preview["long"]["picks"]), "watch": len(preview["long"]["watch"]),
+            "short": len(preview["short"]["picks"]), "alt": len(preview["short"]["alt"])}
+
+
+def load_preview(day: str | None = None) -> dict[str, Any] | None:
+    """存起來的預告；day 沒給就拿最新一份。沒有、讀不懂回 None。"""
+    initialize_database()
+    with get_connection() as connection:
+        _schema(connection)
+        if day:
+            row = connection.execute("SELECT payload FROM pick_list_preview WHERE trade_date = ?", (day,)).fetchone()
+        else:
+            row = connection.execute("SELECT payload FROM pick_list_preview ORDER BY trade_date DESC LIMIT 1").fetchone()
+    if not row:
+        return None
+    try:
+        payload = json.loads(row["payload"])
+    except ValueError:
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+# ------------------------------------------------------------------ 給網站（接在 /api/hub/pick-lists 的回應上）
+
+def _rows(value: Any) -> list[dict[str, Any]]:
+    return [r for r in value if isinstance(r, dict) and isinstance(r.get("code"), str)] if isinstance(value, list) else []
+
+
+def _usable(preview: Any) -> bool:
+    return (isinstance(preview, dict) and preview.get("status") == "ok" and isinstance(preview.get("date"), str)
+            and isinstance(preview.get("market"), dict) and isinstance(preview.get("long"), dict) and isinstance(preview.get("short"), dict))
+
+
+def _compare(previewed: list[dict[str, Any]], final: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """預告的名單對照正式名單：previewed＝預告的，kept＝也在正式名單上的，dropped＝後來沒選到的，added＝預告沒有、正式名單才有的。"""
+    brief = lambda rows: [{"code": r["code"], "name": r.get("name") or r["code"]} for r in rows]
+    before, after = {r["code"] for r in previewed}, {r["code"] for r in final}
+    return {"previewed": brief(previewed), "kept": brief([r for r in previewed if r["code"] in after]),
+            "dropped": brief([r for r in previewed if r["code"] not in after]), "added": brief([r for r in final if r["code"] not in before])}
+
+
+def preview_view(payload: Any, preview: Any, now: datetime) -> dict[str, Any] | None:
+    """名單那包資料（payload）回應時要帶的預告；沒有要帶的回 None。
+    - 預告那天的正式名單還沒出來（名單還是前一天的、或還在等加權指數）：整份預告（state="ahead"），外加這幾檔的注意／處置／當沖標示。
+      過了那份名單本來該定案的時間（下一個平日 08:30）就不再拿出來。
+    - 正式名單出來了（同一天）：只給對照（state="settled"）：預告的幾檔後來在不在正式名單上、大盤燈號有沒有翻邊。
+    - 正式名單比預告新：不帶。"""
+    if not _usable(preview):
+        return None
+    payload = payload if isinstance(payload, dict) else {}
+    day = preview["date"]
+    as_of = payload.get("asOf") if isinstance(payload.get("asOf"), str) else None
+    listed = payload.get("status") == "ok" and as_of is not None
+    if as_of is not None and as_of > day:
+        return None
+    long_side, short_side = preview["long"], preview["short"]
+    if listed and as_of == day:
+        final_long = payload.get("long") if isinstance(payload.get("long"), dict) else {}
+        final_short = payload.get("short") if isinstance(payload.get("short"), dict) else {}
+        final_market = payload.get("market") if isinstance(payload.get("market"), dict) else {}
+        return {"state": "settled", "date": day, "at": preview.get("at") or AT_TEXT,
+                "marketSame": final_market.get("above") == preview["market"].get("above"),
+                "long": _compare(_rows(long_side.get("picks")), _rows(final_long.get("picks"))),
+                "short": _compare(_rows(short_side.get("picks")), _rows(final_short.get("picks")))}
+    try:
+        if PL._taipei(now) >= PL.freeze_time(day):
+            return None
+    except ValueError:
+        return None
+    try:
+        flags = pick_list_flags.build({"asOf": day, "long": {"picks": _rows(long_side.get("picks")) + _rows(long_side.get("watch"))},
+                                       "short": {"picks": _rows(short_side.get("picks")) + _rows(short_side.get("alt"))}})
+    except Exception:  # noqa: BLE001  標示算不出來不能害預告出不來
+        logger.exception("尾盤預告：注意／處置／當沖的標示算不出來")
+        flags = {"status": "error"}
+    return {"state": "ahead", **preview, "flags": flags}
+
+
+def notice_view(payload: Any, now: datetime) -> dict[str, Any] | None:
+    """今天還沒有預告可以給的時候，告訴網站現在是哪一種情況（沒有要講的回 None）：
+    waiting＝還沒到 13:10；computing＝到時間了、正在算；missing＝今天沒算出來（reason 是最後一次沒算成的原因）。
+    只有交易日、這一台有在跑預告的排程、今天的正式名單也還沒出來才講。"""
+    with _lock:
+        running, last = _state["running"], _state["lastRun"]
+    clock = PL._taipei(now)
+    day = clock.date().isoformat()
+    if not running or not is_trading_day(clock):
+        return None
+    payload = payload if isinstance(payload, dict) else {}
+    if payload.get("status") == "ok" and isinstance(payload.get("asOf"), str) and payload["asOf"] >= day:
+        return None
+    minutes = clock.hour * 60 + clock.minute
+    base = {"date": day, "at": AT_TEXT}
+    if minutes < PREVIEW_AT[0] * 60 + PREVIEW_AT[1]:
+        return {"state": "waiting", **base}
+    reason = last.get("skipped") if isinstance(last, dict) and last.get("date") == day else None
+    if minutes < PREVIEW_UNTIL[0] * 60 + PREVIEW_UNTIL[1] and not (isinstance(last, dict) and last.get("gaveUp") and last.get("date") == day):
+        return {"state": "computing", **base}
+    return {"state": "missing", **base, "reason": reason}
+
+
+def attach(payload: Any, now: datetime | None = None) -> Any:
+    """把預告接到名單的回應上，回同一個 payload（沒有要給的就不放）。出任何錯都不能害名單出不來。
+    payload["preview"]＝存著的那份預告（整份，或跟正式名單的對照）；payload["previewNotice"]＝今天的預告還沒有的時候現在是哪一種情況。
+    兩個可以同時有：週一早上看到的是上週五的名單和它的對照，同時要知道今天 13:10 才會有新的預告。"""
+    if not isinstance(payload, dict) or not enabled():
+        return payload
+    try:
+        now = now or _now()
+        latest = load_preview()
+        view = preview_view(payload, latest, now)
+        notice = None if _usable(latest) and latest["date"] == PL._taipei(now).date().isoformat() else notice_view(payload, now)
+        if view:
+            payload["preview"] = view
+        if notice:
+            payload["previewNotice"] = notice
+    except Exception:  # noqa: BLE001
+        logger.exception("尾盤預告：接到名單回應上的時候出錯")
+        payload.pop("preview", None)
+        payload.pop("previewNotice", None)
+    return payload
+
+
+def short_codes() -> set[str]:
+    """最新一份預告裡做空的那幾檔（含離月線很近時先列的候選）：可交易條件的背景暖機要把它們也查一查，預告上才標得出能不能現股當沖。"""
+    preview = load_preview()
+    if not _usable(preview):
+        return set()
+    return {r["code"] for r in _rows(preview["short"].get("picks")) + _rows(preview["short"].get("alt"))}
+
+
+def status() -> dict[str, Any]:
+    with _lock:
+        collector = dict(_state)
+    latest = load_preview()
+    return {"enabled": enabled(), "collector": collector,
+            "latest": {"date": latest["date"], "at": latest.get("at"), "computedAt": latest.get("computedAt"), "skipped": latest.get("skipped"),
+                       "volumeScale": latest.get("volumeScale"), "market": latest["market"], **_counts(latest)} if _usable(latest) else None}
+
+
+# ------------------------------------------------------------------ 排程
+
+def due(now: datetime, done_day: str | None) -> bool:
+    """交易日 13:10～13:25 之間、今天還沒算過、沒被關掉。"""
+    if not enabled() or not is_trading_day(now) or done_day == now.date().isoformat():
+        return False
+    minutes = now.hour * 60 + now.minute
+    return PREVIEW_AT[0] * 60 + PREVIEW_AT[1] <= minutes < PREVIEW_UNTIL[0] * 60 + PREVIEW_UNTIL[1]
+
+
+def retry_wait(tries: int) -> int:
+    """第 tries 次沒算成之後，隔幾秒再試。"""
+    return min(RETRY_MAX_SECONDS, RETRY_SECONDS * max(1, tries))
+
+
+def step(now: datetime, memo: dict[str, Any]) -> None:
+    """排程的一步（背景執行緒每 POLL_SECONDS 秒叫一次）。memo 記今天做到哪：done＝哪一天算好了、day／tries／nextAt＝今天試了幾次、下次什麼時候再試。"""
+    day = now.date().isoformat()
+    if memo.get("done") is None:
+        existing = load_preview(day)
+        memo["done"] = existing["date"] if existing and existing.get("date") == day else previous_trading_day(now.date()).isoformat()
+    if memo.get("day") != day:
+        memo.update({"day": day, "tries": 0, "nextAt": None})
+    if not due(now, memo["done"]) or memo["tries"] >= MAX_TRIES or (memo["nextAt"] is not None and now < memo["nextAt"]):
+        return
+    memo["tries"] += 1
+    try:
+        result = run_preview(now=now)
+        error = None
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("尾盤預告算不出來")
+        result, error = {"date": day, "skipped": "程式出錯"}, f"{type(exc).__name__}: {exc}"[:300]
+    if result.get("skipped"):
+        memo["nextAt"] = now + timedelta(seconds=retry_wait(memo["tries"]))
+        result = {**result, "tries": memo["tries"], "gaveUp": memo["tries"] >= MAX_TRIES}
+        logger.warning("尾盤預告第 %d 次沒算成：%s", memo["tries"], result["skipped"])
+    else:
+        memo["done"] = result["date"]
+    with _lock:
+        _state.update({"lastRun": result, "lastError": error})
+
+
+def _loop() -> None:
+    memo: dict[str, Any] = {}
+    while True:
+        try:
+            step(_now(), memo)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("尾盤預告的排程出錯")
+            with _lock:
+                _state["lastError"] = f"{type(exc).__name__}: {exc}"[:300]
+        time.sleep(POLL_SECONDS)
+
+
+def start_pick_list_preview_collector() -> bool:
+    with _lock:
+        if _state["running"]:
+            return False
+        _state["running"] = True
+    threading.Thread(target=_loop, name="pick-list-preview", daemon=True).start()
+    return True
