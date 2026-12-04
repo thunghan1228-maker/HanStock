@@ -199,7 +199,7 @@ async def _persistent_lifespan(fastapi_app):
             start_disposition_collector()
             # 冷門股整根 5 分 K 沒成交就等不到下一筆 tick 收尾：時間到了由背景執行緒收掉（123 才抓得到燁興這種）
             get_market_data_hub().start_bar_flusher()
-            start_trading_eligibility_warmer(_group_stock_codes)
+            start_trading_eligibility_warmer(_eligibility_codes)
             # 排全族群股票的主力副圖回補，不用等使用者自己點開每一支才觸發；
             # 純SQLite寫入(無Shioaji連線)但幾百檔股票還是有感時間，丟背景
             # 執行緒避免拖慢啟動就緒。只排最近3個平日（使用者明確說主力副圖
@@ -348,6 +348,19 @@ def _group_stock_codes() -> list[str]:
     return sorted(industry_group_codes())  # 只標 67 個族群的股票（股期標的清單不是族群）
 
 
+def _eligibility_codes() -> list[str]:
+    """能不能融資券／現股當沖要在背景查好的股票：67 個族群的，加上每日名單做空名單上的那幾檔
+    （做空是全市場選的，可能不在族群裡；沒查的話名單上只能寫「還不知道」。2026-12-04）。名單讀不到就只查族群的，不能讓背景暖機停掉。"""
+    codes = set(_group_stock_codes())
+    try:
+        import pick_list_flags
+
+        codes |= pick_list_flags.short_list_codes()
+    except Exception:  # noqa: BLE001
+        pass
+    return sorted(codes)
+
+
 @app.get("/api/hub/stock-flags")
 def get_stock_flags(summary: bool = Query(False)) -> dict[str, Any]:
     """全部族群個股的可交易旗標（可融資／可融券／可現股當沖／有股期）與是否為處置股，給訊號中心
@@ -362,7 +375,7 @@ def get_stock_flags(summary: bool = Query(False)) -> dict[str, Any]:
     sources = disposition_status().get("sources") or {}
     official_ok = bool((sources.get("shioaji") or {}).get("ok")) or all((sources.get(k) or {}).get("ok") for k in ("twse", "tpex"))
     codes = _group_stock_codes()
-    start_trading_eligibility_warmer(_group_stock_codes)  # 沒被 lifespan 啟動（例如測試環境）也能自救
+    start_trading_eligibility_warmer(_eligibility_codes)  # 沒被 lifespan 啟動（例如測試環境）也能自救
     stocks: dict[str, Any] = {}
     for code in codes:
         info = peek_trading_eligibility(code) or {
@@ -1361,7 +1374,13 @@ def get_pick_lists() -> dict[str, Any]:
     from stock_models import cached as stock_models_cached
 
     payload = stock_models_cached("pickLists")
-    return payload or {"status": "pending", "reason": "還沒算好（收盤後跟選股模型一起算），晚點再看"}
+    if not payload:
+        return {"status": "pending", "reason": "還沒算好（收盤後跟選股模型一起算），晚點再看"}
+    # 2026-12-04 使用者：注意股、處置股要在名單上標出來，做空名單要標能不能現股當沖。
+    # 這些標示回應的時候才查（公告晚上才進來、當沖資格是券商連線上的資料），放在 flags；名單本身（上面那份快取）不動。
+    from pick_list_flags import attach as attach_pick_list_flags
+
+    return attach_pick_list_flags(payload)
 
 
 @app.get("/api/hub/stock-models/status")

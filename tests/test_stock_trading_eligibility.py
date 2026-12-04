@@ -88,6 +88,57 @@ class TradingEligibilityTests(unittest.TestCase):
         module._cache_day = "2000-01-01"  # 假裝跨日
         self.assertFalse(module.get_trading_eligibility("2330", service=service)["marginable"])
 
+    # ---- 2026-12-04 每日名單：做空名單要分清楚「可以先賣」跟「只能先買後賣」，所以多留原始值和資料日期 ----
+    def test_info_row_keeps_the_raw_day_trade_value_and_its_data_date(self):
+        fields = module._fields_from_info({"day_trade": "OnlyBuy", "update_date": "2026/12/04"})
+        self.assertEqual((fields["dayTrade"], fields["infoDate"], fields["dayTradeEligible"]), ("onlybuy", "2026-12-04", True))
+        self.assertEqual(module._fields_from_info({"day_trade": "Yes", "update_date": "2026-12-04"})["dayTrade"], "yes")
+        self.assertEqual(module._fields_from_info({"day_trade": "No"})["dayTrade"], "no")
+
+    def test_info_date_accepts_date_objects_and_drops_garbage(self):
+        from datetime import date, datetime
+
+        self.assertEqual(module._fields_from_info({"day_trade": "Yes", "update_date": date(2026, 12, 4)})["infoDate"], "2026-12-04")
+        self.assertEqual(module._fields_from_info({"day_trade": "Yes", "update_date": datetime(2026, 12, 4, 8, 0)})["infoDate"], "2026-12-04")
+        for junk in (None, "", "昨天", 20261204, "2026-13-40"):
+            self.assertNotIn("infoDate", module._fields_from_info({"day_trade": "Yes", "update_date": junk}), junk)
+
+    def test_blank_day_trade_leaves_no_raw_value(self):
+        self.assertNotIn("dayTrade", module._fields_from_info({"day_trade": "", "margin_loan_ratio": 0.6}))
+
+    # ---- 2026-12-05 複查：能不能先賣不能只看 day_trade，暫停融券（停券）也要留下來給名單看 ----
+    def test_info_row_keeps_whether_short_selling_is_suspended(self):
+        self.assertIs(module._fields_from_info({"day_trade": "Yes", "short_selling_suspended": True})["shortSellingSuspended"], True)
+        self.assertIs(module._fields_from_info({"day_trade": "Yes", "short_selling_suspended": False})["shortSellingSuspended"], False)
+        self.assertNotIn("shortSellingSuspended", module._fields_from_info({"day_trade": "Yes", "short_selling_suspended": None}))   # 券商沒給＝不知道
+
+    def test_cached_entry_carries_short_selling_suspended(self):
+        from types import SimpleNamespace
+
+        class Contracts:
+            def get(self, code):
+                return SimpleNamespace(code=code)
+
+            def info(self, base):
+                return SimpleNamespace(day_trade="Yes", margin_loan_ratio=0.6, short_margin_ratio=0.9, short_selling_suspended=True, disposition_level=0,
+                                       attention_flag=False, trading_suspended=False, update_date="2026-12-04")
+
+        module.warm_trading_eligibility(["2454"], service=SimpleNamespace(api=SimpleNamespace(contracts=Contracts())))
+        cached = module.peek_trading_eligibility("2454")
+        self.assertEqual((cached["dayTrade"], cached["shortSellingSuspended"], cached["tradingSuspended"]), ("yes", True, False))
+
+    def test_full_contract_keeps_the_raw_day_trade_value_and_its_data_date(self):
+        contract = FakeContract(day_trade="No")
+        contract.update_date = "2026/12/04"
+        result = module.get_trading_eligibility("2330", service=FakeService(contract))
+        self.assertEqual((result["dayTrade"], result["infoDate"], result["dayTradeEligible"]), ("no", "2026-12-04", False))
+        self.assertEqual(module.peek_trading_eligibility("2330")["dayTrade"], "no")
+
+    def test_unknown_stock_has_no_raw_day_trade(self):
+        result = module.get_trading_eligibility("2330", service=FakeService(None))
+        self.assertIsNone(result["dayTrade"])
+        self.assertIsNone(result["infoDate"])
+
     def test_inspect_contract_reports_raw_fields(self):
         service = FakeService(FakeContract(margin_trading_balance=5, short_selling_balance=0, day_trade="OnlyBuy"))
         info = module.inspect_contract("2330", service=service)
