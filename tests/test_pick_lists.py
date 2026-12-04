@@ -326,10 +326,10 @@ class ShortSignalTests(unittest.TestCase):
 FLAT = (100.0, 101.0, 99.0, 100.0)
 
 
-def after_signal(*days: tuple[float, float, float, float]) -> tuple[sm.StockSeries, int]:
+def after_signal(*days: tuple[float, float, float, float], code: str = "1234") -> tuple[sm.StockSeries, int]:
     """訊號日（2026-01-05，週一）收盤 100，後面接 days（每天：開、高、低、收）。"""
     opens, highs, lows, closes = ([100.0] + [d[k] for d in days] for k in range(4))
-    return mk(closes, highs=highs, lows=lows, opens=opens), 0
+    return mk(closes, highs=highs, lows=lows, opens=opens, code=code), 0
 
 
 class SimulateLongTests(unittest.TestCase):

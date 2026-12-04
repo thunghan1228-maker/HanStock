@@ -14,10 +14,13 @@
 
 from __future__ import annotations
 
+import json
 from bisect import bisect_left
+from datetime import date, datetime, time, timedelta
 from typing import Any
 
-from stock_models import COST_PCT, DAYTRADE_COST_PCT, LIMIT_UP_GAP_PCT, StockSeries
+from database import get_connection
+from stock_models import COST_PCT, DAYTRADE_COST_PCT, LIMIT_UP_GAP_PCT, TW_TZ, StockSeries
 
 # ── 做多 ──
 LONG_TARGET_PCT = 10.0     # 停利
@@ -39,6 +42,9 @@ GROUP_TOP = 5              # 最強幾個族群
 TENKAN_DAYS = 9            # 轉換線
 KIJUN_DAYS = 26            # 樞紐線
 MA_DAYS = 20               # 月線
+# ── 實盤紀錄 ──
+FREEZE_AT = time(8, 30)    # 名單隔天（下一個平日）這個時間定案，之後不能改
+GIVE_UP_DAYS = 5           # 選到之後這麼多個交易日都沒有日K（停牌）就當沒買到
 
 
 def _midline(high: list[float], low: list[float], n: int) -> list[float | None]:
@@ -303,3 +309,104 @@ def run_backtest(series: dict[str, StockSeries], days: list[str], market: dict[s
                     busy[code] = t["exitIdx"]
             picks.setdefault(d, []).append({"code": code, "rank": rank, "i": i, "why": {k: v for k, v in why.items() if k != "_sort"}, "trade": t})
     return {"trades": trades, "picks": picks}
+
+
+# ------------------------------------------------------------------ 實盤紀錄（公布後不能改）
+
+def _log_schema(connection: Any) -> None:
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS pick_list_log (
+            list_date TEXT NOT NULL, side TEXT NOT NULL, stock_code TEXT NOT NULL, stock_name TEXT NOT NULL,
+            rank INTEGER NOT NULL, why TEXT NOT NULL, status TEXT NOT NULL,
+            entry_date TEXT, entry REAL, exit_date TEXT, exit REAL, ret REAL, reason TEXT, held_days INTEGER,
+            logged_at TEXT NOT NULL,
+            PRIMARY KEY (list_date, side, stock_code)
+        )
+        """
+    )
+
+
+def _taipei(now: datetime) -> datetime:
+    """台北的牆上時間（不帶時區）。沒帶時區的就當它已經是台北時間。"""
+    return now.astimezone(TW_TZ).replace(tzinfo=None) if now.tzinfo is not None else now
+
+
+def frozen(list_date: str, now: datetime) -> bool:
+    """list_date 那天的名單定案了沒：下一個平日的 08:30（開盤前）以後就不能再改。
+    收盤當晚到隔天早上之間還會重算（融券資料晚上才進來、族群表可能調整），那段時間以最後一次算的為準。"""
+    day = date.fromisoformat(list_date) + timedelta(days=1)
+    while day.weekday() >= 5:
+        day += timedelta(days=1)
+    return _taipei(now) >= datetime.combine(day, FREEZE_AT)
+
+
+def _trade_columns(trade: dict[str, Any]) -> tuple:
+    return (trade["status"], trade["entryDate"], trade["entry"], trade["exitDate"], trade["exit"], trade["ret"], trade["reason"], trade["days"])
+
+
+def record(list_date: str, side: str, picks: list[dict[str, Any]], names: dict[str, str], now: datetime) -> bool:
+    """把 list_date 那天的名單寫進實盤紀錄：還沒定案就整份換掉（空名單也照換），定案了就什麼都不動、回 False。"""
+    if frozen(list_date, now):
+        return False
+    stamp = _taipei(now).isoformat(timespec="seconds")
+    with get_connection() as connection:
+        _log_schema(connection)
+        connection.execute("DELETE FROM pick_list_log WHERE list_date = ? AND side = ?", (list_date, side))
+        connection.executemany(
+            "INSERT INTO pick_list_log (list_date, side, stock_code, stock_name, rank, why, status, entry_date, entry, exit_date, exit, ret, reason,"
+            " held_days, logged_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [(list_date, side, p["code"], names.get(p["code"]) or p["code"], p["rank"], json.dumps(p["why"], ensure_ascii=False),
+              *_trade_columns(p["trade"]), stamp) for p in picks])
+    return True
+
+
+def settle(series: dict[str, StockSeries], days: list[str] | None = None) -> int:
+    """用最新的日K 把還沒結束的紀錄（等開盤的、還抱著的）重算一次；已經結束或沒買到的不再動。回更新了幾筆。
+    days＝市場的交易日（舊到新）：選到之後過了 GIVE_UP_DAYS 個交易日這檔都還沒有新的日K（停牌），就記成沒買到。"""
+    with get_connection() as connection:
+        _log_schema(connection)
+        waiting = connection.execute("SELECT list_date, side, stock_code, status FROM pick_list_log WHERE status IN ('pending', 'open')").fetchall()
+        updated = 0
+        for row in waiting:
+            list_date, side, code = row["list_date"], row["side"], row["stock_code"]
+            s = series.get(code)
+            i = bisect_left(s.dates, list_date) if s else -1
+            trade = None
+            if s and i < len(s.dates) and s.dates[i] == list_date:
+                trade = simulate_long(s, i) if side == "long" else simulate_short(s, i)
+            if trade is None or trade["status"] == "pending":
+                if row["status"] == "pending" and days and sum(1 for d in days if d > list_date) >= GIVE_UP_DAYS:
+                    trade = {"status": "skipped", "entryDate": None, "entry": None, "exitDate": None, "exit": None, "ret": None,
+                             "reason": "noBar", "days": None}
+                else:
+                    continue
+            connection.execute(
+                "UPDATE pick_list_log SET status = ?, entry_date = ?, entry = ?, exit_date = ?, exit = ?, ret = ?, reason = ?, held_days = ?"
+                " WHERE list_date = ? AND side = ? AND stock_code = ?", (*_trade_columns(trade), list_date, side, code))
+            updated += 1
+    return updated
+
+
+def _log_row(row: Any) -> dict[str, Any]:
+    """紀錄表的一列 → 跟回測交易同樣的欄位名稱（signal＝名單日期），summarize()／months() 可以直接吃。"""
+    return {"signal": row["list_date"], "side": row["side"], "code": row["stock_code"], "name": row["stock_name"], "rank": row["rank"],
+            "why": json.loads(row["why"]), "status": row["status"], "reason": row["reason"],
+            "entryDate": row["entry_date"], "entry": row["entry"], "exitDate": row["exit_date"], "exit": row["exit"], "ret": row["ret"],
+            "days": row["held_days"], "loggedAt": row["logged_at"]}
+
+
+def log_rows(*, limit: int | None = 300) -> list[dict[str, Any]]:
+    """實盤紀錄，新到舊（同一天：做多在前、照名次）。limit=None＝全部。"""
+    with get_connection() as connection:
+        _log_schema(connection)
+        rows = connection.execute("SELECT * FROM pick_list_log ORDER BY list_date DESC, side, rank LIMIT ?", (-1 if limit is None else limit,)).fetchall()
+    return [_log_row(r) for r in rows]
+
+
+def logged_picks(list_date: str, side: str) -> list[dict[str, Any]]:
+    """實盤紀錄裡 list_date 那天、那一邊的名單（照名次）。"""
+    with get_connection() as connection:
+        _log_schema(connection)
+        rows = connection.execute("SELECT * FROM pick_list_log WHERE list_date = ? AND side = ? ORDER BY rank", (list_date, side)).fetchall()
+    return [_log_row(r) for r in rows]
