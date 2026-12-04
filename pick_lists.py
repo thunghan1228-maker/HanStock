@@ -30,6 +30,7 @@ SHORT_STOP_PCT = 5.0       # 停損
 SHORT_MAX_RATIO = 30.0     # 券資比超過這個不選（容易被軋）
 DIF_FRESH_DAYS = 5         # DIF 翻負幾天內才算「剛翻負」
 # ── 共同 ──
+MIN_PRICE = 10.0           # 收盤價
 MIN_VALUE = 50_000_000     # 20 日均成交值（元）
 MIN_BARS = 60              # 至少要有幾根日K
 MAX_PICKS = 5              # 每天每張名單最多幾檔
@@ -106,3 +107,68 @@ def market_light(index_rows: list[tuple[str, float]], until: str) -> dict[str, A
         streak += 1
     return {"status": "ok", "date": until, "close": round(close, 2), "ma20": round(ma, 2), "above": above,
             "gapPct": round((close / ma - 1) * 100, 2), "streak": streak}
+
+
+def _basic_ok(s: StockSeries, i: int) -> bool:
+    """做多、做空共同的門檻：夠多根日K、股價、成交值，而且今天有交易（停牌那天的 K 棒不能拿來發訊號）。"""
+    value = s.value20[i]
+    return i >= MIN_BARS - 1 and s.close[i] >= MIN_PRICE and value is not None and value >= MIN_VALUE and s.vol[i] > 0
+
+
+def long_signal(s: StockSeries, i: int, market: dict[str, bool] | None, *, need_market: bool = True) -> dict[str, Any] | None:
+    """第 i 天收盤後這檔符不符合做多名單；符合就回「為什麼」（_sort 是排序用的量比，越小越前面）。
+    market＝market_map() 的結果；None＝不判斷大盤（單元測試）。need_market=False＝大盤在月線下時的觀察名單用。"""
+    d = s.dates[i]
+    if need_market and market is not None and market.get(d) is not True:
+        return None
+    rank = s.hot_rank.get(d)
+    if rank is None or rank >= GROUP_TOP or not _basic_ok(s, i):
+        return None
+    base = s.close[i - 20]
+    if base <= 0:
+        return None
+    gain = (s.close[i] / base - 1) * 100
+    if gain < LONG_MIN_GAIN20 - 1e-9:
+        return None
+    f = features(s)
+    ratio = f["vol_ratio"]
+    quiet = 0
+    while i - quiet >= 0 and ratio[i - quiet] is not None and ratio[i - quiet] <= QUIET_RATIO:
+        quiet += 1
+    if quiet < QUIET_DAYS:
+        return None
+    tenkan, kijun = f["tenkan"][i], f["kijun"][i]
+    if tenkan is None or kijun is None or s.close[i] <= kijun or f["dif"][i] <= 0:
+        return None
+    # 站上轉換線只顯示、不當條件：三年考試加了這條反而少賺（強勢股量縮整理時常常就在轉換線附近）
+    return {"group": s.hot_group.get(d), "groupRank": rank + 1, "gain20": round(gain, 1), "volRatio": round(ratio[i], 2), "quietDays": quiet,
+            "aboveTenkan": s.close[i] > tenkan, "tenkan": round(tenkan, 2), "kijun": round(kijun, 2), "_sort": ratio[i]}
+
+
+def short_signal(s: StockSeries, i: int, market: dict[str, bool] | None) -> dict[str, Any] | None:
+    """第 i 天收盤後這檔符不符合做空（隔天現股當沖）名單。_sort 是排序用的：20 日均成交值越大越前面（好券、好回補）。"""
+    d = s.dates[i]
+    if market is not None and market.get(d) is not False:
+        return None
+    if not _basic_ok(s, i):
+        return None
+    f = features(s)
+    tenkan, kijun, dif = f["tenkan"], f["kijun"], f["dif"]
+    if tenkan[i] is None or kijun[i] is None or not (s.close[i] < tenkan[i] and s.close[i] < kijun[i]):
+        return None
+    if tenkan[i - 1] is not None and kijun[i - 1] is not None and s.close[i - 1] < tenkan[i - 1] and s.close[i - 1] < kijun[i - 1]:
+        return None                                    # 昨天就在兩條線下面了：不是「剛跌破」
+    if dif[i] >= 0:
+        return None
+    neg = 1                                            # DIF 連續第幾天是負的
+    while neg <= DIF_FRESH_DAYS and i - neg >= 0 and dif[i - neg] < 0:
+        neg += 1
+    if neg > DIF_FRESH_DAYS:
+        return None
+    short_ratio = s.short_ratio(i)
+    if short_ratio is not None and short_ratio > SHORT_MAX_RATIO:
+        return None
+    prev = s.close[i - 1]
+    return {"tenkan": round(tenkan[i], 2), "kijun": round(kijun[i], 2), "dayPct": round((s.close[i] / prev - 1) * 100, 2) if prev > 0 else None,
+            "difDays": neg, "shortRatio": None if short_ratio is None else round(short_ratio, 1), "group": s.cold_group.get(d),
+            "_sort": -s.value20[i]}
