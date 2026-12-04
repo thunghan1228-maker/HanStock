@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from typing import Any
 
 from stock_models import COST_PCT, DAYTRADE_COST_PCT, LIMIT_UP_GAP_PCT, StockSeries
@@ -261,3 +262,44 @@ def months(trades: list[dict[str, Any]]) -> list[dict[str, Any]]:
             by_month.setdefault(str(t["signal"])[:7], []).append(t["ret"])
     return [{"ym": ym, "trades": len(rets), "winRate": _pct(sum(1 for r in rets if r > 0), len(rets)), "avgRet": round(sum(rets) / len(rets), 2)}
             for ym, rets in sorted(by_month.items())]
+
+
+def run_backtest(series: dict[str, StockSeries], days: list[str], market: dict[str, bool] | None, *, side: str,
+                 hold_out: set[str] | None = None, need_market: bool = True) -> dict[str, Any]:
+    """照日期一天一天走（days 舊到新）：當天符合的先照排序值取前 MAX_PICKS 檔，名單定了才去看隔天以後的日K 算輸贏——
+    回測不能因為「隔天開盤漲停買不到」就回頭換一檔，那是偷看答案。
+    做多：還抱著的不重複選（賣掉的隔天才可以再選），也不佔名額。hold_out＝最後一天另外不選的代號（實盤紀錄裡還抱著的）。
+    做空是當沖不留倉，沒有持有中這回事。
+    回 {"trades": 有成交的交易（照選到的日期、名次）, "picks": {日期: [{"code", "rank", "i", "why", "trade"}]}}。"""
+    if not days:
+        return {"trades": [], "picks": {}}
+    wanted, first, last = set(days), days[0], days[-1]
+    is_long = side == "long"
+    found: dict[str, list[tuple[float, str, int, dict[str, Any]]]] = {}
+    for code, s in series.items():
+        for i in range(bisect_left(s.dates, first), len(s.dates)):
+            d = s.dates[i]
+            if d > last:
+                break
+            if d not in wanted:
+                continue
+            why = long_signal(s, i, market, need_market=need_market) if is_long else short_signal(s, i, market)
+            if why:
+                found.setdefault(d, []).append((why["_sort"], code, i, why))
+    busy: dict[str, int] = {}                          # 做多：代號 → 抱到第幾根（那一根以前的訊號都不選）
+    trades: list[dict[str, Any]] = []
+    picks: dict[str, list[dict[str, Any]]] = {}
+    for d in days:
+        candidates = found.get(d, [])
+        if is_long:
+            candidates = [c for c in candidates if c[2] > busy.get(c[1], -1) and not (d == last and hold_out and c[1] in hold_out)]
+        candidates.sort(key=lambda c: (c[0], c[1]))
+        for rank, (_key, code, i, why) in enumerate(candidates[:MAX_PICKS], 1):
+            s = series[code]
+            t = simulate_long(s, i) if is_long else simulate_short(s, i)
+            if t["status"] in ("open", "closed"):
+                trades.append(t)
+                if is_long:
+                    busy[code] = t["exitIdx"]
+            picks.setdefault(d, []).append({"code": code, "rank": rank, "i": i, "why": {k: v for k, v in why.items() if k != "_sort"}, "trade": t})
+    return {"trades": trades, "picks": picks}

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import unittest
 from datetime import date, timedelta
+from unittest.mock import patch
 
 import pick_lists as pl
 import stock_models as sm
@@ -451,6 +452,124 @@ class SummaryTests(unittest.TestCase):
                          trade(9.0, None, "open", signal="2026-02-03")])
         self.assertEqual(got, [{"ym": "2026-01", "trades": 2, "winRate": 50.0, "avgRet": 0.5},
                                {"ym": "2026-02", "trades": 1, "winRate": 100.0, "avgRet": 4.0}])
+
+
+DAYS = weekdays(date(2026, 1, 5), 14)
+
+
+def flat(code: str, *, opens: dict[int, float] | None = None, skip: set[int] | None = None) -> sm.StockSeries:
+    """14 根都收 100 的平盤股（永遠碰不到停利停損）。opens＝改某幾天的開盤價；skip＝那幾天沒有日K（停牌）。"""
+    o = [100.0] * 14
+    for k, v in (opens or {}).items():
+        o[k] = v
+    bars = [(d, o[k], max(o[k], 100.0), min(o[k], 100.0), 100.0, 1000.0) for k, d in enumerate(DAYS) if k not in (skip or set())]
+    return sm.StockSeries(code, bars, {}, set(DAYS), [], {})
+
+
+def table_signal(table: dict[tuple[str, str], float]):
+    """假的選股條件：照表回答（代號、日期）→ 排序值，其他都不符合。只用來測「每天怎麼從符合的裡面挑」。"""
+    def signal(s, i, market, **_kw):
+        key = table.get((s.code, s.dates[i]))
+        return None if key is None else {"_sort": key, "note": f"{s.code}@{s.dates[i]}"}
+    return signal
+
+
+def run_long(series: list[sm.StockSeries], table: dict, **kw) -> dict:
+    with patch.object(pl, "long_signal", side_effect=table_signal(table)):
+        return pl.run_backtest({s.code: s for s in series}, kw.pop("days", DAYS), None, side="long", **kw)
+
+
+def codes(picks: list[dict]) -> list[str]:
+    return [p["code"] for p in picks]
+
+
+class BacktestTests(unittest.TestCase):
+    def test_takes_the_five_best_by_sort_key_without_peeking_at_tomorrow(self) -> None:
+        # 7 檔同一天符合；排第 2 的那檔隔天開盤漲停買不到——名單還是照今天的排序取 5 檔，不會偷看明天把它換掉
+        series = [flat(f"100{k}", opens={3: 109.5} if k == 2 else None) for k in range(1, 8)]
+        got = run_long(series, {(f"100{k}", DAYS[2]): k / 10 for k in range(1, 8)})
+        day = got["picks"][DAYS[2]]
+        self.assertEqual(codes(day), ["1001", "1002", "1003", "1004", "1005"])
+        self.assertEqual([p["rank"] for p in day], [1, 2, 3, 4, 5])
+        self.assertEqual([p["trade"]["status"] for p in day], ["closed", "skipped", "closed", "closed", "closed"])
+        self.assertEqual(codes(got["trades"]), ["1001", "1003", "1004", "1005"])
+        self.assertEqual(day[0]["why"], {"note": f"1001@{DAYS[2]}"})          # 排序值不外流
+        self.assertEqual(day[0]["i"], 2)
+
+    def test_equal_sort_keys_fall_back_to_code_order(self) -> None:
+        got = run_long([flat("2002"), flat("2001")], {("2002", DAYS[2]): 0.5, ("2001", DAYS[2]): 0.5})
+        self.assertEqual(codes(got["picks"][DAYS[2]]), ["2001", "2002"])
+
+    def test_a_held_stock_is_not_picked_again_until_the_day_after_it_is_sold(self) -> None:
+        # 第 2 天選到 → 第 3 天買 → 抱滿 5 天，第 7 天收盤賣。第 3、4、7 天的訊號都不選，第 8 天的才選
+        got = run_long([flat("1001")], {("1001", DAYS[k]): 0.1 for k in (2, 3, 4, 7, 8)})
+        self.assertEqual(sorted(got["picks"]), [DAYS[2], DAYS[8]])
+        self.assertEqual([(t["signal"], t["exitDate"], t["reason"]) for t in got["trades"]],
+                         [(DAYS[2], DAYS[7], "time"), (DAYS[8], DAYS[13], "time")])
+
+    def test_a_pick_that_could_not_be_bought_does_not_block_the_next_day(self) -> None:
+        got = run_long([flat("1001", opens={3: 109.5})], {("1001", DAYS[2]): 0.1, ("1001", DAYS[3]): 0.1})
+        self.assertEqual([got["picks"][d][0]["trade"]["status"] for d in (DAYS[2], DAYS[3])], ["skipped", "closed"])
+
+    def test_a_held_stock_does_not_take_a_slot(self) -> None:
+        # 持有中的那檔第 4 天排第 1 名：不選它，名額往下補滿 5 檔
+        table = {("9999", DAYS[2]): 0.1, ("9999", DAYS[4]): 0.01}
+        table.update({(f"100{k}", DAYS[4]): k / 10 for k in range(1, 7)})
+        got = run_long([flat("9999")] + [flat(f"100{k}") for k in range(1, 7)], table)
+        self.assertEqual(codes(got["picks"][DAYS[4]]), ["1001", "1002", "1003", "1004", "1005"])
+
+    def test_hold_out_removes_codes_from_the_last_day_only(self) -> None:
+        table = {("1001", DAYS[2]): 0.1, ("1001", DAYS[13]): 0.1, ("1002", DAYS[13]): 0.2}
+        got = run_long([flat("1001"), flat("1002")], table, hold_out={"1001"})
+        self.assertEqual(codes(got["picks"][DAYS[2]]), ["1001"])
+        self.assertEqual(codes(got["picks"][DAYS[13]]), ["1002"])
+        self.assertEqual(codes(run_long([flat("1001"), flat("1002")], table)["picks"][DAYS[13]]), ["1001", "1002"])
+
+    def test_last_day_picks_wait_for_tomorrow(self) -> None:
+        got = run_long([flat("1001")], {("1001", DAYS[13]): 0.1})
+        self.assertEqual(got["picks"][DAYS[13]][0]["trade"]["status"], "pending")
+        self.assertEqual(got["trades"], [])
+
+    def test_only_the_given_days_are_considered(self) -> None:
+        got = run_long([flat("1001")], {("1001", DAYS[2]): 0.1, ("1001", DAYS[9]): 0.1}, days=DAYS[5:12])
+        self.assertEqual(sorted(got["picks"]), [DAYS[9]])
+
+    def test_a_stock_with_no_bar_that_day_is_not_picked_and_indexes_stay_per_stock(self) -> None:
+        # 2002 第 1、2 天停牌沒有日K：第 2 天不會選到它；第 5 天選到時 i 是它自己那串日K 的位置
+        table = {("2001", DAYS[2]): 0.2, ("2002", DAYS[2]): 0.1, ("2002", DAYS[5]): 0.1}
+        got = run_long([flat("2001"), flat("2002", skip={1, 2})], table)
+        self.assertEqual(codes(got["picks"][DAYS[2]]), ["2001"])
+        self.assertEqual((got["picks"][DAYS[5]][0]["i"], got["picks"][DAYS[5]][0]["trade"]["entryDate"]), (3, DAYS[6]))
+
+    def test_trades_are_ordered_by_signal_day_then_rank(self) -> None:
+        table = {("1002", DAYS[2]): 0.2, ("1001", DAYS[2]): 0.1, ("1003", DAYS[1]): 0.9}
+        got = run_long([flat("1001"), flat("1002"), flat("1003")], table)
+        self.assertEqual(codes(got["trades"]), ["1003", "1001", "1002"])
+
+    def test_short_side_puts_biggest_value_first_and_can_repeat_next_day(self) -> None:
+        table = {("1001", DAYS[2]): -100.0, ("1002", DAYS[2]): -200.0, ("1002", DAYS[3]): -200.0}
+        with patch.object(pl, "short_signal", side_effect=table_signal(table)):
+            got = pl.run_backtest({"1001": flat("1001"), "1002": flat("1002")}, DAYS, None, side="short", hold_out={"1002"})
+        self.assertEqual(codes(got["picks"][DAYS[2]]), ["1002", "1001"])
+        self.assertEqual(codes(got["picks"][DAYS[3]]), ["1002"])               # 當沖不留倉：隔天可以再選，hold_out 也不管做空
+        self.assertEqual([(t["code"], t["reason"], t["ret"]) for t in got["trades"]],
+                         [("1002", "close", -0.23), ("1001", "close", -0.23), ("1002", "close", -0.23)])
+
+    def test_real_long_rule_runs_end_to_end_and_respects_need_market(self) -> None:
+        s, i = long_base()
+        below = {s.dates[i]: False}
+        self.assertEqual(pl.run_backtest({s.code: s}, s.dates, below, side="long")["picks"], {})
+        got = pl.run_backtest({s.code: s}, s.dates, below, side="long", need_market=False)
+        self.assertEqual(list(got["picks"]), [s.dates[i]])
+        self.assertEqual(got["picks"][s.dates[i]][0]["why"]["groupRank"], 1)
+
+    def test_real_short_rule_runs_end_to_end(self) -> None:
+        s, i = short_base()
+        got = pl.run_backtest({s.code: s}, s.dates, {s.dates[i]: False}, side="short")
+        self.assertEqual([(d, codes(p)) for d, p in got["picks"].items()], [(s.dates[i], ["1234"])])
+
+    def test_no_days_gives_nothing(self) -> None:
+        self.assertEqual(pl.run_backtest({"1001": flat("1001")}, [], None, side="long"), {"trades": [], "picks": {}})
 
 
 if __name__ == "__main__":
