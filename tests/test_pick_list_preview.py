@@ -174,6 +174,9 @@ class PreviewListsTests(unittest.TestCase):
         rows = index_until_yesterday() + [(DAY, 5000.0)]
         got = module.preview_lists(series, live, DAY, YDAY, rows, 900.0, names=NAMES, groups=GROUPS)
         self.assertEqual((got["market"]["close"], got["market"]["above"]), (900.0, False))
+        # 換掉、不是多加一列：月線還是「前 19 天＋13:10 這一筆」算出來的（日K 表裡那一列今天的不能混進去）
+        low = module.preview_lists(series, live, DAY, YDAY, index_until_yesterday() + [(DAY, 100.0)], 1079.0, names=NAMES, groups=GROUPS)
+        self.assertEqual((low["market"]["close"], low["market"]["ma20"], low["market"]["gapPct"]), (1079.0, 1069.5, 0.89))
 
     def test_close_to_the_line_is_flagged_and_gives_the_other_side_too(self) -> None:
         # 月線＝(1060+…+1078+今天) ÷ 20；今天 1075 → 高 0.53%（很近，收盤可能翻到線下）；1079 → 高 0.89%（不算近）
@@ -195,6 +198,17 @@ class PreviewListsTests(unittest.TestCase):
     def test_stocks_still_held_in_the_live_log_are_not_picked_again(self) -> None:
         got = preview(*universe(), 1079.0, held={"1002"})
         self.assertEqual(sorted(codes(got["long"]["picks"])), ["1001", "1003"])
+
+    def test_stocks_still_held_are_left_off_the_watch_list_too(self) -> None:
+        # 收盤名單的觀察名單也不放還抱著的
+        got = preview(*universe(), 1921.0, above=False, held={"1002"})
+        self.assertEqual(sorted(codes(got["long"]["watch"])), ["1001", "1003"])
+
+    def test_only_todays_quotes_are_counted(self) -> None:
+        series, live = universe()
+        live["9999"] = {**live["1001"], "date": YDAY}
+        live["9998"] = "x"
+        self.assertEqual(preview(series, live, 1079.0)["quotes"], 4)
 
     def test_a_stock_the_replay_is_still_holding_is_not_previewed_again(self) -> None:
         # 昨天就符合條件的（連 3 天量縮）：收盤名單的回測裡它昨天被選到、今天開盤買進、還抱著，今天不會再選一次——預告要一樣。
@@ -318,17 +332,65 @@ class RunPreviewTests(DbCase):
         self.assertIn("即時報價", result["skipped"])
         self.assertIsNone(module.load_preview(DAY))
 
+    def test_a_handful_of_quotes_is_not_enough_even_when_every_listed_stock_has_one(self) -> None:
+        # 前一天的日K 只進來一小部分的時候，「該有的檔數」本身就很少、每一檔都有報價也只是那一小部分：至少要有 min_quotes 檔才算
+        result = module.run_preview(now=datetime.fromisoformat(f"{DAY}T13:10:20+08:00"), live=lambda universe: self.live, taiex=lambda day: 1079.0, min_quotes=5)
+        self.assertIn("即時報價", result["skipped"])
+        self.assertIsNone(module.load_preview(DAY))
+
+    def test_too_little_history_is_skipped(self) -> None:
+        with patch.object(module, "MIN_DAYS", 500):
+            self.assertIn("日K 不夠", self.run_preview()["skipped"])
+        self.assertIsNone(module.load_preview(DAY))
+
+    def test_only_long_positions_still_open_count_as_held(self) -> None:
+        log = [{"code": "1001", "side": "long", "status": "closed"}, {"code": "1003", "side": "short", "status": "open"}, {"code": "1002", "side": "long", "status": "open"}]
+        with patch.object(pl, "log_rows", return_value=log):
+            self.run_preview()
+        self.assertEqual(sorted(codes(module.load_preview(DAY)["long"]["picks"])), ["1001", "1003"])
+
+    def test_stocks_with_too_few_bars_or_no_bar_yesterday_are_not_loaded(self) -> None:
+        # 跟收盤名單（prepare_inputs）一樣：不到 30 根的（剛掛牌）、最後一根不是前一個交易日的（停牌）不讀
+        dates = self.series["1001"].dates
+        with database.get_connection() as connection:
+            connection.executemany("INSERT INTO bars_1d (stock_code, bar_time, open, high, low, close, volume) VALUES ('7001', ?, 10, 10, 10, 10, 100)",
+                                   [(d + "T00:00:00",) for d in dates[-29:]])
+            connection.executemany("INSERT INTO bars_1d (stock_code, bar_time, open, high, low, close, volume) VALUES ('7002', ?, 10, 10, 10, 10, 100)",
+                                   [(d + "T00:00:00",) for d in dates[-40:-1]])
+            connection.executemany("INSERT INTO bars_1d (stock_code, bar_time, open, high, low, close, volume) VALUES ('7003', ?, 10, 10, 10, 10, 100)",
+                                   [(d + "T00:00:00",) for d in dates[-30:]])
+        got = module._load_series(["1001", "7001", "7002", "7003"], dates[0], YDAY, ({}, set()), ({}, set()))
+        self.assertEqual(sorted(got), ["1001", "7003"])
+
     def test_no_index_value_is_skipped_and_nothing_is_stored(self) -> None:
         result = self.run_preview(taiex=None)
         self.assertIn("加權指數", result["skipped"])
         self.assertIsNone(module.load_preview(DAY))
 
-    def test_skipped_when_the_official_bars_for_today_are_already_in(self) -> None:
+    def test_unfinished_bars_dated_today_neither_block_nor_change_the_preview(self) -> None:
+        # 2026-11-24 出過這種事：收盤前就有一根「今天」的日K 被寫進去（量只有一小段）。13:10 那時候的「今天的日K」一定是沒走完的，
+        # 不能因為它在就不算，也不能拿它來算——今天那一根只用即時報價
         with database.get_connection() as connection:
-            connection.execute("INSERT INTO bars_1d (stock_code, bar_time, open, high, low, close, volume) VALUES ('1001', ?, 130, 130, 130, 130, 400)", (DAY + "T00:00:00",))
+            connection.executemany("INSERT INTO bars_1d (stock_code, bar_time, open, high, low, close, volume) VALUES (?, ?, 1, 1, 1, 1, 9)",
+                                   [(code, DAY + "T00:00:00") for code in self.series])
         result = self.run_preview()
-        self.assertIn("日K", result["skipped"])
-        self.assertIsNone(module.load_preview(DAY))
+        self.assertEqual((result.get("skipped"), result["stored"], result["long"]), (None, True, 3))
+        got = module.load_preview(DAY)
+        self.assertEqual((sorted(codes(got["long"]["picks"])), got["long"]["picks"][0]["close"]), (["1001", "1002", "1003"], 130.0))
+
+    def test_a_preview_is_only_stored_while_the_market_is_still_trading_at_1310_to_1325(self) -> None:
+        # 存起來的那份會掛在名單上寫「13:10 尾盤預告」：太早（量還估不準）、收盤後（報價已經是收盤價，正式名單晚上就出）都不存
+        for clock in ("09:30:00", "13:09:59", "13:25:00", "13:31:00", "16:00:00"):
+            result = self.run_preview(at=clock)
+            self.assertIn("13:10", result.get("skipped", ""), clock)
+            self.assertIn(clock[:5], result["skipped"], clock)
+            self.assertIsNone(module.load_preview(DAY), clock)
+        for clock in ("13:10:00", "13:24:59"):
+            self.assertEqual((self.run_preview(at=clock).get("skipped"), module.load_preview(DAY)["at"]), (None, clock[:5]), clock)
+
+    def test_a_dry_run_is_not_tied_to_the_preview_window(self) -> None:
+        result = self.run_preview(at="16:00:00", store=False)
+        self.assertEqual((result.get("skipped"), result["stored"], result["long"]), (None, False, 3))
 
     def test_skipped_when_yesterdays_bars_have_not_arrived(self) -> None:
         with database.get_connection() as connection:
@@ -495,6 +557,13 @@ class TaiexNowTests(unittest.TestCase):
         self.assertIsNone(module.fetch_taiex_now(DAY, fetcher=lambda url: "x"))
 
 
+class TaiexStatusTests(unittest.TestCase):
+    def test_a_worker_answer_that_is_not_ok_is_not_used(self) -> None:
+        answer = {"status": "error", "date": DAY, "price": 41035.76, "time": f"{DAY}T05:10:00.000Z"}
+        self.assertIsNone(module.fetch_taiex_now(DAY, fetcher=lambda url: answer if "taiex-live" in url else {}))
+        self.assertEqual(module.fetch_taiex_now(DAY, fetcher=lambda url: {**answer, "status": "ok"} if "taiex-live" in url else {}), 41035.76)
+
+
 class DueTests(unittest.TestCase):
     def at(self, text: str) -> datetime:
         return datetime.fromisoformat(text + "+08:00")
@@ -640,6 +709,9 @@ class ViewTests(unittest.TestCase):
             module.preview_view(final_list(YDAY), stored(above=False, long=(), short=("2222",), watch=("1001",)), self.AFTERNOON)
         asked = build.call_args.args[0]
         self.assertEqual((asked["asOf"], codes(asked["long"]["picks"]), codes(asked["short"]["picks"])), (DAY, ["1001"], ["2222"]))
+        with patch.object(module.pick_list_flags, "build", return_value={"status": "ok"}) as build:      # 離月線很近時先列的做空候選也要標
+            module.preview_view(final_list(YDAY), stored(long=("1001",), alt=("2222",)), self.AFTERNOON)
+        self.assertEqual(codes(build.call_args.args[0]["short"]["picks"]), ["2222"])
 
     def test_labels_that_cannot_be_worked_out_do_not_hide_the_preview(self) -> None:
         with patch.object(module.pick_list_flags, "build", side_effect=RuntimeError("boom")):
@@ -668,7 +740,7 @@ class ViewTests(unittest.TestCase):
         self.assertEqual(self.view(final_list(YDAY), stored(), datetime.fromisoformat("2026-04-27T08:29:00+08:00"))["state"], "ahead")
 
     def test_nothing_without_a_usable_preview(self) -> None:
-        for bad in (None, {}, {"status": "pending", "date": DAY}, "x", {"status": "ok"}, {"status": "ok", "date": 5}):
+        for bad in (None, {}, {"status": "pending", "date": DAY}, "x", {"status": "ok"}, {"status": "ok", "date": 5}, {**stored(), "status": "pending"}):
             self.assertIsNone(self.view(final_list(YDAY), bad), bad)
 
     def test_a_list_payload_that_never_computed_gets_the_preview_too(self) -> None:
@@ -695,6 +767,12 @@ class NoticeTests(unittest.TestCase):
         self.assertEqual(self.notice(f"{DAY}T13:25:00", last=last), {"state": "missing", "date": DAY, "at": "13:10", "reason": "今天的即時報價只有 12 檔"})
         self.assertEqual(self.notice(f"{DAY}T15:00:00")["reason"], None)                      # 重新部署過、不知道原因：照樣講沒算出來
         self.assertEqual(self.notice(f"{DAY}T15:00:00", last={"date": YDAY, "skipped": "昨天的原因"})["reason"], None)
+
+    def test_the_window_ends_at_1325_sharp(self) -> None:
+        self.assertEqual(self.notice(f"{DAY}T13:25:00")["state"], "missing")
+
+    def test_giving_up_yesterday_says_nothing_about_today(self) -> None:
+        self.assertEqual(self.notice(f"{DAY}T13:12:00", last={"date": YDAY, "skipped": "報價不夠", "tries": 8, "gaveUp": True})["state"], "computing")
 
     def test_missing_as_soon_as_the_scheduler_gave_up(self) -> None:
         last = {"date": DAY, "skipped": "報價不夠", "tries": 8, "gaveUp": True}
@@ -763,6 +841,19 @@ class AttachTests(DbCase):
         self.assertEqual(module.short_codes(), set())
         self.run_preview(taiex=900.0)
         self.assertEqual(module.short_codes(), {"2222"})
+
+    def test_short_codes_include_the_candidates_listed_when_close_to_the_line(self) -> None:
+        self.run_preview(taiex=1075.0)
+        self.assertEqual((module.load_preview(DAY)["short"]["picks"], module.short_codes()), ([], {"2222"}))
+
+    def test_a_stored_row_that_cannot_be_read_counts_as_no_preview(self) -> None:
+        self.run_preview()
+        with database.get_connection() as connection:
+            connection.execute("UPDATE pick_list_preview SET payload = '{broken'")
+        self.assertIsNone(module.load_preview(DAY))
+        with database.get_connection() as connection:
+            connection.execute("UPDATE pick_list_preview SET payload = '[1, 2]'")
+        self.assertIsNone(module.load_preview(DAY))
 
     def test_route_carries_the_preview_and_the_dry_run_route_does_not_store(self) -> None:
         self.run_preview()

@@ -1407,7 +1407,7 @@ def get_pick_list_preview_status() -> dict[str, Any]:
 @app.post("/api/hub/pick-lists/preview/run")
 def post_pick_list_preview_run(dry: int = Query(1), day: str | None = Query(None), scale: float | None = Query(None, gt=0, le=5)) -> dict[str, Any]:
     """立刻算一次尾盤預告。預設 dry=1：只算不存，把整份結果回來看（收盤後可以用 day＝那一天、scale=1 拿收盤報價試跑，對照正式名單）。
-    dry=0＝存成今天的預告（盤中 13:10 那次沒算成時補算用；只能存今天的，今天的正式日K 進來之後不能存）。"""
+    dry=0＝存成今天的預告（盤中 13:10 那次沒算成時補算用；只能存今天的，而且只在 13:10～13:25 之間）。"""
     from pick_list_preview import VOLUME_SCALE, run_preview
 
     if day:

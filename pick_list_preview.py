@@ -39,6 +39,7 @@ TW_TZ = SM.TW_TZ
 PREVIEW_AT = (13, 10)          # 幾點算
 PREVIEW_UNTIL = (13, 25)       # 這之後不補算：13:25 起是收盤前的集合競價，報價不再是「盤中現在的價」
 AT_TEXT = f"{PREVIEW_AT[0]:02d}:{PREVIEW_AT[1]:02d}"
+UNTIL_TEXT = f"{PREVIEW_UNTIL[0]:02d}:{PREVIEW_UNTIL[1]:02d}"
 POLL_SECONDS = 20
 RETRY_SECONDS = 20             # 沒算成（報價太少、指數讀不到）隔多久再試：20、40、60…秒，最多 RETRY_MAX_SECONDS
 RETRY_MAX_SECONDS = 120
@@ -278,12 +279,15 @@ def run_preview(*, now: datetime | None = None, day: str | None = None, scale: f
         return _skip(day, "上一次還在算")
     try:
         initialize_database()
+        clock = now.astimezone(TW_TZ) if now.tzinfo is not None else now
         if store:
             if day != today_text:
                 return _skip(day, "只能存今天的預告")
-            latest = recent_bar_dates(1)
-            if latest and latest[0] >= day:
-                return _skip(day, "今天的正式日K 已經進來了，以收盤後的正式名單為準")
+            # 2026-12-05：原本是看「日K 表裡有沒有今天」來擋收盤後的補存。可是 2026-11-24 出過收盤前就有一根今天的日K 被寫進去的事
+            # （量只有一小段），那樣 13:10 會被誤擋。改成看時間：只有 13:10～13:25 還在盤中的這一段才存；
+            # 今天那一根反正只用即時報價（日K 只讀到前一個交易日）。
+            if not _in_window(clock):
+                return _skip(day, f"只在 {AT_TEXT}～{UNTIL_TEXT} 之間存預告（現在 {clock:%H:%M}）")
         history = list(reversed(recent_bar_dates(SM.BACKTEST_DAYS + SM.WARMUP_DAYS + 4, before=day)))    # 加上今天剛好跟收盤名單讀的一樣多天
         if len(history) < MIN_DAYS:
             return _skip(day, "日K 不夠")
@@ -298,7 +302,7 @@ def run_preview(*, now: datetime | None = None, day: str | None = None, scale: f
         universe = {code: listed[code] for code in codes if code in listed}
         quotes = (live or grail_radar.fetch_live_bars)(universe)
         quotes = {code: q for code, q in (quotes or {}).items() if isinstance(q, dict) and q.get("date") == day}
-        if len(quotes) < min(min_quotes, max(1, len(universe) // 2)) or len(quotes) < len(universe) * MIN_QUOTE_SHARE:
+        if len(quotes) < min_quotes or len(quotes) < len(universe) * MIN_QUOTE_SHARE:
             return _skip(day, f"今天的即時報價只有 {len(quotes)} 檔（應該要有 {len(universe)} 檔上下），不夠算")
         index_now = (taiex or (lambda d: fetch_taiex_now(d, now=_now() if store else None)))(day)
         if not index_now or index_now <= 0:
@@ -316,7 +320,6 @@ def run_preview(*, now: datetime | None = None, day: str | None = None, scale: f
                 yield _load_series(rest[k:k + BATCH], since, until, margin, short)
 
         index_rows = PL.taiex_rows({"index": SM._load_index(since), "since": since})
-        clock = now.astimezone(TW_TZ) if now.tzinfo is not None else now
         preview = preview_lists(first, quotes, day, until, index_rows, float(index_now), names=SM._names(), groups=groups, held=_held(),
                                 days=history[-(SM.BACKTEST_DAYS - 1):], scale=scale, at=clock.strftime("%H:%M"), more=more())
         if preview["status"] != "ok":
@@ -457,9 +460,7 @@ def attach(payload: Any, now: datetime | None = None) -> Any:
         if notice:
             payload["previewNotice"] = notice
     except Exception:  # noqa: BLE001
-        logger.exception("尾盤預告：接到名單回應上的時候出錯")
-        payload.pop("preview", None)
-        payload.pop("previewNotice", None)
+        logger.exception("尾盤預告：接到名單回應上的時候出錯")       # 兩個欄位都是最後才放上去的，出錯的時候一定都還沒放
     return payload
 
 
@@ -482,12 +483,17 @@ def status() -> dict[str, Any]:
 
 # ------------------------------------------------------------------ 排程
 
+def _in_window(clock: datetime) -> bool:
+    """13:10（含）～13:25（不含）：還在盤中、量也估得準的那一段。clock 是台北時間。"""
+    minutes = clock.hour * 60 + clock.minute
+    return PREVIEW_AT[0] * 60 + PREVIEW_AT[1] <= minutes < PREVIEW_UNTIL[0] * 60 + PREVIEW_UNTIL[1]
+
+
 def due(now: datetime, done_day: str | None) -> bool:
     """交易日 13:10～13:25 之間、今天還沒算過、沒被關掉。"""
     if not enabled() or not is_trading_day(now) or done_day == now.date().isoformat():
         return False
-    minutes = now.hour * 60 + now.minute
-    return PREVIEW_AT[0] * 60 + PREVIEW_AT[1] <= minutes < PREVIEW_UNTIL[0] * 60 + PREVIEW_UNTIL[1]
+    return _in_window(now)
 
 
 def retry_wait(tries: int) -> int:
