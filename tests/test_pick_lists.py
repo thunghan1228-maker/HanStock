@@ -322,5 +322,136 @@ class ShortSignalTests(unittest.TestCase):
         self.assertIsNone(pl.short_signal(s, 79, None))
 
 
+FLAT = (100.0, 101.0, 99.0, 100.0)
+
+
+def after_signal(*days: tuple[float, float, float, float]) -> tuple[sm.StockSeries, int]:
+    """訊號日（2026-01-05，週一）收盤 100，後面接 days（每天：開、高、低、收）。"""
+    opens, highs, lows, closes = ([100.0] + [d[k] for d in days] for k in range(4))
+    return mk(closes, highs=highs, lows=lows, opens=opens), 0
+
+
+class SimulateLongTests(unittest.TestCase):
+    def test_target_hit_intraday(self) -> None:
+        got = pl.simulate_long(*after_signal(FLAT, (100.0, 111.0, 99.0, 105.0)))
+        self.assertEqual(got, {"code": "1234", "signal": "2026-01-05", "status": "closed", "reason": "target",
+                               "entryDate": "2026-01-06", "entry": 100.0, "exitDate": "2026-01-07", "exit": 110.0,
+                               "ret": 9.62, "days": 2, "entryIdx": 1, "exitIdx": 2})        # 10 − 成本 0.3798
+
+    def test_stop_hit_intraday(self) -> None:
+        got = pl.simulate_long(*after_signal(FLAT, (100.0, 101.0, 89.0, 95.0)))
+        self.assertEqual((got["reason"], got["exit"], got["ret"], got["days"]), ("stop", 90.0, -10.38, 2))
+
+    def test_same_day_target_and_stop_counts_as_stop(self) -> None:
+        got = pl.simulate_long(*after_signal(FLAT, (100.0, 111.0, 89.0, 100.0)))
+        self.assertEqual((got["reason"], got["exit"]), ("stop", 90.0))
+
+    def test_gap_open_below_stop_sells_at_the_open(self) -> None:
+        got = pl.simulate_long(*after_signal(FLAT, (85.0, 86.0, 84.0, 85.0)))
+        self.assertEqual((got["reason"], got["exit"], got["ret"]), ("stop", 85.0, -15.38))
+
+    def test_gap_open_above_target_sells_at_the_open(self) -> None:
+        got = pl.simulate_long(*after_signal(FLAT, (115.0, 116.0, 114.0, 115.0)))
+        self.assertEqual((got["reason"], got["exit"], got["ret"]), ("target", 115.0, 14.62))
+
+    def test_entry_price_is_the_next_open(self) -> None:
+        got = pl.simulate_long(*after_signal((105.0, 106.0, 104.0, 105.0), (105.0, 116.0, 104.0, 110.0)))
+        self.assertEqual((got["entry"], got["reason"], got["exit"], got["ret"]), (105.0, "target", 115.5, 9.62))
+
+    def test_target_can_be_hit_on_the_entry_day(self) -> None:
+        got = pl.simulate_long(*after_signal((100.0, 111.0, 99.0, 105.0)))
+        self.assertEqual((got["status"], got["reason"], got["exitDate"], got["days"]), ("closed", "target", "2026-01-06", 1))
+
+    def test_stop_can_be_hit_on_the_entry_day(self) -> None:
+        got = pl.simulate_long(*after_signal((100.0, 101.0, 89.0, 95.0)))
+        self.assertEqual((got["status"], got["reason"], got["exit"], got["days"]), ("closed", "stop", 90.0, 1))
+
+    def test_fifth_day_close_is_the_time_exit(self) -> None:
+        got = pl.simulate_long(*after_signal(FLAT, FLAT, FLAT, FLAT, (100.0, 104.0, 99.0, 103.0)))
+        self.assertEqual((got["status"], got["reason"], got["exitDate"], got["exit"], got["ret"], got["days"]),
+                         ("closed", "time", "2026-01-12", 103.0, 2.62, 5))
+
+    def test_sixth_day_is_never_looked_at(self) -> None:
+        got = pl.simulate_long(*after_signal(FLAT, FLAT, FLAT, FLAT, FLAT, (100.0, 150.0, 50.0, 100.0)))
+        self.assertEqual((got["reason"], got["exitDate"], got["ret"]), ("time", "2026-01-12", -0.38))
+
+    def test_still_open_before_the_fifth_day_uses_latest_close(self) -> None:
+        got = pl.simulate_long(*after_signal(FLAT, FLAT, (100.0, 104.0, 99.0, 103.0)))
+        self.assertEqual(got, {"code": "1234", "signal": "2026-01-05", "status": "open", "reason": None,
+                               "entryDate": "2026-01-06", "entry": 100.0, "exitDate": "2026-01-08", "exit": 103.0,
+                               "ret": 2.62, "days": 3, "entryIdx": 1, "exitIdx": 3})
+
+    def test_pending_until_the_next_bar_exists(self) -> None:
+        self.assertEqual(pl.simulate_long(*after_signal()),
+                         {"code": "1234", "signal": "2026-01-05", "status": "pending", "reason": None, "entryDate": None, "entry": None,
+                          "exitDate": None, "exit": None, "ret": None, "days": None, "entryIdx": None, "exitIdx": None})
+
+    def test_limit_up_open_cannot_be_bought(self) -> None:
+        got = pl.simulate_long(*after_signal((109.5, 110.0, 109.5, 110.0), FLAT))
+        self.assertEqual((got["status"], got["reason"], got["entryDate"], got["entry"], got["ret"], got["exitIdx"]),
+                         ("skipped", "limitUp", "2026-01-06", None, None, None))
+        self.assertEqual(pl.simulate_long(*after_signal((109.4, 110.0, 109.0, 110.0)))["entry"], 109.4)
+
+    def test_missing_open_price_is_skipped(self) -> None:
+        got = pl.simulate_long(*after_signal((0.0, 0.0, 0.0, 0.0)))
+        self.assertEqual((got["status"], got["reason"]), ("skipped", "noPrice"))
+
+
+class SimulateShortTests(unittest.TestCase):
+    def test_covers_at_the_close(self) -> None:
+        got = pl.simulate_short(*after_signal((100.0, 101.0, 96.0, 97.0)))
+        self.assertEqual(got, {"code": "1234", "signal": "2026-01-05", "status": "closed", "reason": "close",
+                               "entryDate": "2026-01-06", "entry": 100.0, "exitDate": "2026-01-06", "exit": 97.0,
+                               "ret": 2.77, "days": 1, "entryIdx": 1, "exitIdx": 1})        # 3 − 當沖成本 0.2298
+
+    def test_stops_out_when_the_high_reaches_plus_5_percent(self) -> None:
+        got = pl.simulate_short(*after_signal((100.0, 105.0, 96.0, 97.0)))
+        self.assertEqual((got["reason"], got["exit"], got["ret"]), ("stop", 105.0, -5.23))
+        self.assertEqual(pl.simulate_short(*after_signal((100.0, 104.9, 96.0, 97.0)))["reason"], "close")
+
+    def test_later_days_do_not_matter(self) -> None:
+        got = pl.simulate_short(*after_signal((100.0, 101.0, 96.0, 97.0), (97.0, 120.0, 97.0, 120.0)))
+        self.assertEqual((got["exitDate"], got["ret"]), ("2026-01-06", 2.77))
+
+    def test_limit_down_open_cannot_be_shorted(self) -> None:
+        got = pl.simulate_short(*after_signal((90.5, 91.0, 90.5, 90.5)))
+        self.assertEqual((got["status"], got["reason"], got["entry"], got["ret"]), ("skipped", "limitDown", None, None))
+        self.assertEqual(pl.simulate_short(*after_signal((90.6, 91.0, 90.5, 90.6)))["status"], "closed")
+
+    def test_pending_until_the_next_bar_exists(self) -> None:
+        got = pl.simulate_short(*after_signal())
+        self.assertEqual((got["status"], got["entryDate"], got["ret"]), ("pending", None, None))
+
+
+def trade(ret: float | None, reason: str | None = "time", status: str = "closed", signal: str = "2026-01-05") -> dict:
+    return {"status": status, "ret": ret, "reason": reason, "signal": signal}
+
+
+class SummaryTests(unittest.TestCase):
+    def test_only_closed_trades_count(self) -> None:
+        got = pl.summarize([trade(5.0), trade(-3.0), trade(9.0, None, "open"), trade(None, "limitUp", "skipped"), trade(None, None, "pending")])
+        self.assertEqual((got["trades"], got["wins"], got["avgRet"]), (2, 1, 1.0))
+
+    def test_rates_and_averages(self) -> None:
+        got = pl.summarize([trade(9.62, "target"), trade(-10.38, "stop"), trade(2.0), trade(0.0)])
+        self.assertEqual(got, {"trades": 4, "wins": 2, "winRate": 50.0, "targetRate": 25.0, "stopRate": 25.0,
+                               "avgRet": 0.31, "avgWin": 5.81, "avgLoss": -5.19, "total": 1.24})   # 剛好 0 算賠（沒賺到）
+
+    def test_no_trades_gives_none_instead_of_zero_rates(self) -> None:
+        self.assertEqual(pl.summarize([trade(1.0, None, "open")]),
+                         {"trades": 0, "wins": 0, "winRate": None, "targetRate": None, "stopRate": None,
+                          "avgRet": None, "avgWin": None, "avgLoss": None, "total": None})
+
+    def test_all_wins_has_no_average_loss(self) -> None:
+        got = pl.summarize([trade(1.0), trade(3.0)])
+        self.assertEqual((got["avgWin"], got["avgLoss"], got["winRate"]), (2.0, None, 100.0))
+
+    def test_months_group_closed_trades_by_signal_month_oldest_first(self) -> None:
+        got = pl.months([trade(4.0, signal="2026-02-02"), trade(2.0, signal="2026-01-30"), trade(-1.0, signal="2026-01-05"),
+                         trade(9.0, None, "open", signal="2026-02-03")])
+        self.assertEqual(got, [{"ym": "2026-01", "trades": 2, "winRate": 50.0, "avgRet": 0.5},
+                               {"ym": "2026-02", "trades": 1, "winRate": 100.0, "avgRet": 4.0}])
+
+
 if __name__ == "__main__":
     unittest.main()

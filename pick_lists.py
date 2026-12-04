@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from stock_models import StockSeries
+from stock_models import COST_PCT, DAYTRADE_COST_PCT, LIMIT_UP_GAP_PCT, StockSeries
 
 # ── 做多 ──
 LONG_TARGET_PCT = 10.0     # 停利
@@ -172,3 +172,92 @@ def short_signal(s: StockSeries, i: int, market: dict[str, bool] | None) -> dict
     return {"tenkan": round(tenkan[i], 2), "kijun": round(kijun[i], 2), "dayPct": round((s.close[i] / prev - 1) * 100, 2) if prev > 0 else None,
             "difDays": neg, "shortRatio": None if short_ratio is None else round(short_ratio, 1), "group": s.cold_group.get(d),
             "_sort": -s.value20[i]}
+
+
+def _trade(s: StockSeries, i: int, status: str, reason: str | None = None, *, entry_idx: int | None = None, exit_idx: int | None = None,
+           entry: float | None = None, exit_px: float | None = None, cost: float = 0.0, short: bool = False,
+           entry_date: str | None = None) -> dict[str, Any]:
+    """一筆交易的固定格式。ret 是 %（已扣成本）；還沒進場的（pending／skipped）價格欄位都是 None。"""
+    ret = None
+    if entry and exit_px is not None:
+        ret = round(((entry - exit_px) if short else (exit_px - entry)) / entry * 100 - cost, 2)
+    return {"code": s.code, "signal": s.dates[i], "status": status, "reason": reason,
+            "entryDate": entry_date if entry_idx is None else s.dates[entry_idx], "entry": None if entry is None else round(entry, 2),
+            "exitDate": None if exit_idx is None else s.dates[exit_idx], "exit": None if exit_px is None else round(exit_px, 2),
+            "ret": ret, "days": None if entry_idx is None or exit_idx is None else exit_idx - entry_idx + 1,
+            "entryIdx": entry_idx, "exitIdx": exit_idx}
+
+
+def simulate_long(s: StockSeries, i: int) -> dict[str, Any]:
+    """第 i 天收盤選到 → 隔天開盤買（開盤就漲停買不到）→ 漲 10% 賣、跌 10% 賣、都沒碰到第 5 個交易日收盤賣。
+    同一天兩個價位都碰到算停損（日K 分不出先後，往保守算）；買進隔天起開盤直接跳過價位的，照開盤價算。
+    日K 還不夠判斷的回 open（先照最新收盤算目前損益），隔天的 K 都還沒有的回 pending。"""
+    e, n = i + 1, len(s.dates)
+    if e >= n:
+        return _trade(s, i, "pending")
+    entry = s.open[e]
+    if entry <= 0:
+        return _trade(s, i, "skipped", "noPrice", entry_date=s.dates[e])
+    if entry >= s.close[i] * (1 + LIMIT_UP_GAP_PCT / 100):
+        return _trade(s, i, "skipped", "limitUp", entry_date=s.dates[e])
+    stop, target = entry * (1 - LONG_STOP_PCT / 100), entry * (1 + LONG_TARGET_PCT / 100)
+    last = e + LONG_HOLD_DAYS - 1
+    for j in range(e, min(last, n - 1) + 1):
+        exit_px, reason = None, None
+        if j > e and s.open[j] <= stop:
+            exit_px, reason = s.open[j], "stop"
+        elif j > e and s.open[j] >= target:
+            exit_px, reason = s.open[j], "target"
+        elif s.low[j] <= stop:
+            exit_px, reason = stop, "stop"
+        elif s.high[j] >= target:
+            exit_px, reason = target, "target"
+        elif j == last:
+            exit_px, reason = s.close[j], "time"
+        if reason:
+            return _trade(s, i, "closed", reason, entry_idx=e, exit_idx=j, entry=entry, exit_px=exit_px, cost=COST_PCT)
+    return _trade(s, i, "open", entry_idx=e, exit_idx=n - 1, entry=entry, exit_px=s.close[n - 1], cost=COST_PCT)
+
+
+def simulate_short(s: StockSeries, i: int) -> dict[str, Any]:
+    """第 i 天收盤選到 → 隔天開盤放空（開盤就跌停空不到）→ 當天最高碰到 +5% 停損，不然收盤回補（現股當沖，不留倉）。"""
+    e = i + 1
+    if e >= len(s.dates):
+        return _trade(s, i, "pending")
+    entry = s.open[e]
+    if entry <= 0:
+        return _trade(s, i, "skipped", "noPrice", entry_date=s.dates[e])
+    if entry <= s.close[i] * (1 - LIMIT_UP_GAP_PCT / 100):
+        return _trade(s, i, "skipped", "limitDown", entry_date=s.dates[e])
+    stop = entry * (1 + SHORT_STOP_PCT / 100)
+    exit_px, reason = (stop, "stop") if s.high[e] >= stop else (s.close[e], "close")
+    return _trade(s, i, "closed", reason, entry_idx=e, exit_idx=e, entry=entry, exit_px=exit_px, cost=DAYTRADE_COST_PCT, short=True)
+
+
+def _pct(part: int, whole: int) -> float:
+    return round(part / whole * 100, 1)
+
+
+def summarize(trades: list[dict[str, Any]]) -> dict[str, Any]:
+    """已經結束的交易的成績（還抱著的、沒買到的不算）。剛好 0 算賠。"""
+    closed = [t for t in trades if t.get("status") == "closed" and t.get("ret") is not None]
+    if not closed:
+        return {"trades": 0, "wins": 0, "winRate": None, "targetRate": None, "stopRate": None,
+                "avgRet": None, "avgWin": None, "avgLoss": None, "total": None}
+    rets = [t["ret"] for t in closed]
+    wins, losses = [r for r in rets if r > 0], [r for r in rets if r <= 0]
+    return {"trades": len(rets), "wins": len(wins), "winRate": _pct(len(wins), len(rets)),
+            "targetRate": _pct(sum(1 for t in closed if t.get("reason") == "target"), len(rets)),
+            "stopRate": _pct(sum(1 for t in closed if t.get("reason") == "stop"), len(rets)),
+            "avgRet": round(sum(rets) / len(rets), 2), "avgWin": round(sum(wins) / len(wins), 2) if wins else None,
+            "avgLoss": round(sum(losses) / len(losses), 2) if losses else None, "total": round(sum(rets), 2)}
+
+
+def months(trades: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """按選到的月份分開看（舊到新），讓人看得出哪幾個月不靈。"""
+    by_month: dict[str, list[float]] = {}
+    for t in trades:
+        if t.get("status") == "closed" and t.get("ret") is not None:
+            by_month.setdefault(str(t["signal"])[:7], []).append(t["ret"])
+    return [{"ym": ym, "trades": len(rets), "winRate": _pct(sum(1 for r in rets if r > 0), len(rets)), "avgRet": round(sum(rets) / len(rets), 2)}
+            for ym, rets in sorted(by_month.items())]
