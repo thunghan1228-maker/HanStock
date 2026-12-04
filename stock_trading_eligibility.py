@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import threading
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -113,6 +114,24 @@ def _bool_or_none(value: Any) -> Optional[bool]:
             return None
         return text in {"1", "true", "yes", "y", "t"}
     return bool(value)
+
+
+_INFO_DATE_RE = re.compile(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})")
+
+
+def _date_text(value: Any) -> Optional[str]:
+    """合約資料日期（update_date）→ 'YYYY-MM-DD'。新版 SDK 給 date、舊版給 '2026/12/04' 這種字串；看不懂回 None。"""
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    match = _INFO_DATE_RE.match(value.strip()) if isinstance(value, str) else None
+    if not match:
+        return None
+    try:
+        return date(int(match.group(1)), int(match.group(2)), int(match.group(3))).isoformat()
+    except ValueError:
+        return None
 
 
 def has_stock_futures(code: str) -> bool:
@@ -303,11 +322,16 @@ def _fields_from_contract(contract: Any) -> dict[str, Any]:
     day_trade = _enum_text(getattr(contract, "day_trade", None))
     if day_trade not in _POPULATED_DAY_TRADE:
         return {}
-    return {
+    fields = {
         "marginable": bool(_int_or_none(getattr(contract, "margin_trading_balance", 0)) or 0),
         "shortable": bool(_int_or_none(getattr(contract, "short_selling_balance", 0)) or 0),
         "dayTradeEligible": day_trade in _DAY_TRADE_ELIGIBLE,
+        "dayTrade": day_trade,
     }
+    info_date = _date_text(getattr(contract, "update_date", None))
+    if info_date:
+        fields["infoDate"] = info_date
+    return fields
 
 
 def _fields_from_info(info: Any) -> dict[str, Any]:
@@ -321,6 +345,11 @@ def _fields_from_info(info: Any) -> dict[str, Any]:
     day_trade = _enum_text(_read(info, "day_trade", mapping))
     if day_trade in _POPULATED_DAY_TRADE:
         fields["dayTradeEligible"] = day_trade in _DAY_TRADE_ELIGIBLE
+        # 2026-12-04 每日名單：做空名單是現股當沖先賣，要分清楚 yes（可先賣）跟 onlybuy（只能先買後賣），所以原始值也留著
+        fields["dayTrade"] = day_trade
+    info_date = _date_text(_read(info, "update_date", mapping))
+    if info_date:
+        fields["infoDate"] = info_date   # 這一列是券商哪一天的資料（隔天開盤前可能還是前一個交易日的）
     loan_ratio = _float_or_none(_read(info, "margin_loan_ratio", mapping))
     short_ratio = _float_or_none(_read(info, "short_margin_ratio", mapping))
     if loan_ratio is not None:
@@ -443,14 +472,17 @@ def _empty_result(code: str) -> dict[str, Any]:
     return {
         "marginable": None, "shortable": None, "dayTradeEligible": None, "hasStockFutures": has_stock_futures(code),
         "dispositionLevel": None, "source": None,
+        "dayTrade": None,   # yes＝可先買也可先賣、onlybuy＝只能先買後賣、no＝不能現股當沖；None＝還不知道
+        "infoDate": None,   # 上面那些是券商哪一天的資料（'YYYY-MM-DD'）
     }
 
 
 def get_trading_eligibility(code: str, *, service: Any = None, deep: bool = False) -> dict[str, Any]:
-    """回傳 {marginable, shortable, dayTradeEligible, hasStockFutures, dispositionLevel, source}。
+    """回傳 {marginable, shortable, dayTradeEligible, hasStockFutures, dispositionLevel, source, dayTrade, infoDate}。
 
     同一個交易日內不會變動，查到就快取供高頻呼叫重複使用。dayTradeEligible 對 Yes（可雙向）跟
-    OnlyBuy（限先買後賣）都視為可當沖；需要嚴格區分的呼叫端請直接讀 day_trade。
+    OnlyBuy（限先買後賣）都視為可當沖；需要嚴格區分的呼叫端讀 dayTrade（yes／onlybuy／no），
+    infoDate 是券商那份資料的日期。
 
     deep=False（請求路徑、訊號標註）只讀合約物件本身，成本趨近零；deep=True（背景暖機）才會走
     contracts.info 與 Contracts.Stocks 這兩條成本未知、有計時／停用機制的路。"""

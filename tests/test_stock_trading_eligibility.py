@@ -88,6 +88,36 @@ class TradingEligibilityTests(unittest.TestCase):
         module._cache_day = "2000-01-01"  # 假裝跨日
         self.assertFalse(module.get_trading_eligibility("2330", service=service)["marginable"])
 
+    # ---- 2026-12-04 每日名單：做空名單要分清楚「可以先賣」跟「只能先買後賣」，所以多留原始值和資料日期 ----
+    def test_info_row_keeps_the_raw_day_trade_value_and_its_data_date(self):
+        fields = module._fields_from_info({"day_trade": "OnlyBuy", "update_date": "2026/12/04"})
+        self.assertEqual((fields["dayTrade"], fields["infoDate"], fields["dayTradeEligible"]), ("onlybuy", "2026-12-04", True))
+        self.assertEqual(module._fields_from_info({"day_trade": "Yes", "update_date": "2026-12-04"})["dayTrade"], "yes")
+        self.assertEqual(module._fields_from_info({"day_trade": "No"})["dayTrade"], "no")
+
+    def test_info_date_accepts_date_objects_and_drops_garbage(self):
+        from datetime import date, datetime
+
+        self.assertEqual(module._fields_from_info({"day_trade": "Yes", "update_date": date(2026, 12, 4)})["infoDate"], "2026-12-04")
+        self.assertEqual(module._fields_from_info({"day_trade": "Yes", "update_date": datetime(2026, 12, 4, 8, 0)})["infoDate"], "2026-12-04")
+        for junk in (None, "", "昨天", 20261204, "2026-13-40"):
+            self.assertNotIn("infoDate", module._fields_from_info({"day_trade": "Yes", "update_date": junk}), junk)
+
+    def test_blank_day_trade_leaves_no_raw_value(self):
+        self.assertNotIn("dayTrade", module._fields_from_info({"day_trade": "", "margin_loan_ratio": 0.6}))
+
+    def test_full_contract_keeps_the_raw_day_trade_value_and_its_data_date(self):
+        contract = FakeContract(day_trade="No")
+        contract.update_date = "2026/12/04"
+        result = module.get_trading_eligibility("2330", service=FakeService(contract))
+        self.assertEqual((result["dayTrade"], result["infoDate"], result["dayTradeEligible"]), ("no", "2026-12-04", False))
+        self.assertEqual(module.peek_trading_eligibility("2330")["dayTrade"], "no")
+
+    def test_unknown_stock_has_no_raw_day_trade(self):
+        result = module.get_trading_eligibility("2330", service=FakeService(None))
+        self.assertIsNone(result["dayTrade"])
+        self.assertIsNone(result["infoDate"])
+
     def test_inspect_contract_reports_raw_fields(self):
         service = FakeService(FakeContract(margin_trading_balance=5, short_selling_balance=0, day_trade="OnlyBuy"))
         info = module.inspect_contract("2330", service=service)
