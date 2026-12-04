@@ -96,6 +96,12 @@
 - `build(ctx, now)` 組出整包 payload；`stock_models.run_once()` 算完模型後呼叫（出錯只記錄、不影響選股模型），存進 `stock_models_cache` 的 `pickLists`。
 - 大盤用加權指數：`model_index_daily` 加上 `fund_umbrella_series` 的 taiex（後者 15:30 起每 20 分鐘抓到有為止，比較早進來）。
   `_input_key()` 加上 fund_umbrella 的最新指數日期，指數進來會觸發重算。
+- （2026-12-04 獨立複查後補上）每日名單有自己的重算鑰匙 `_pick_lists_key()`＝選股模型那把 ＋ 官方融資融券表（`margin_daily`）最新一天的筆數
+  （上市晚上 9 點多、上櫃約 10 點才公布）＋ 最新一天日K 的檔數；這兩樣有變就只重算名單，不重算選股模型。
+  當天的融資融券還沒到齊（前一天有資料的股票，今天也有的不到九成）時，做空名單照出，但 `short.ratioChecked` 是 false，
+  網站要寫明「券資比這一條還沒套用」；還沒到的那一檔 `why.shortRatio` 是 null、不是 0。定案時的 `ratioChecked` 跟名單一起記在 `pick_list_days.ratio_checked`。
+- （同上）名單算失敗（例如資料庫正忙）下一輪（30 分鐘後）會再試，同一份資料最多 3 次（`PICK_LISTS_MAX_TRIES`）。
+  做多、做空寫進實盤紀錄、整包資料存進快取是同一筆交易，其中一步失敗就整筆退回：實盤紀錄和網站顯示的一定是同一份。
 - API：`GET /api/hub/pick-lists`（只讀快取；沒有就回 pending）。
 
 Payload 大意：
@@ -103,7 +109,7 @@ Payload 大意：
 {status, asOf, generatedAt, backtest:{from,to,days},
  market:{status, date, close, ma20, above, gapPct, streak},
  long:{enabled, picks[], watch[], holding[], stats, months[], lastTrades[], rules[], backtestRules[], entryTip},
- short:{enabled, picks[], stats, months[], lastTrades[], rules[], backtestRules[], entryTip},
+ short:{enabled, picks[], ratioChecked, stats, months[], lastTrades[], rules[], backtestRules[], entryTip},
  live:{since, long:{stats}, short:{stats}, rows[]},
  caveats[]}
 ```

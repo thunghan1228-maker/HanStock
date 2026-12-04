@@ -214,6 +214,7 @@ BACKTEST_RULES = [
 ]
 
 _state: dict[str, Any] = {"running": False, "lastRunAt": None, "lastError": None, "backfill": {}, "computedKey": None, "computeSeconds": None}
+PICK_LISTS_MAX_TRIES = 3       # 同一份資料算每日名單連續失敗這麼多次就先不試（資料有變再算）：壞掉的時候不要每 30 分鐘白讀一次全部日K
 _lock = threading.Lock()
 _started = False
 
@@ -1709,6 +1710,29 @@ def _input_key() -> str:
     return "|".join(str(x) for x in (days[0] if days else "", inst["d"], inst["n"], rev["n"], tdcc["d"], idx["d"], fresh_index))
 
 
+def _pick_lists_key(input_key: str) -> str:
+    """每日名單（pick_lists）什麼時候要重算。選股模型那把鑰匙（input_key）變了要重算，另外再看兩樣它沒在看的（2026-12-04 複查）：
+    一、官方融資融券表最新一天進來幾筆了——上市晚上 9 點多、上櫃約 10 點才公布，收盤後第一次算名單時還沒有，
+        到了要重算，做空名單的「券資比 30% 以下」才篩得到；
+    二、最新一天的日K 進來幾檔了——有晚到的要補進去算。"""
+    from margin_balance import _schema as margin_schema
+
+    days = _trade_dates(1)
+    with get_connection() as connection:
+        margin_schema(connection)
+        bars = connection.execute("SELECT COUNT(*) AS n FROM bars_1d WHERE bar_time >= ? AND bar_time < ? || 'z'", (days[0], days[0])).fetchone()["n"] if days else 0
+        margin = connection.execute(
+            "SELECT MAX(trade_date) AS d, COUNT(*) AS n FROM margin_daily WHERE trade_date = (SELECT MAX(trade_date) FROM margin_daily)").fetchone()
+    return "|".join(str(x) for x in (input_key, bars, margin["d"], margin["n"]))
+
+
+def _pick_lists_due(lists_key: str) -> bool:
+    """這份資料的每日名單還要不要算：算成功過就不用；失敗過的再試，同一份資料最多試 PICK_LISTS_MAX_TRIES 次。"""
+    if lists_key == _state.get("pickListsKey"):
+        return False
+    return not (_state.get("pickListsFailedKey") == lists_key and int(_state.get("pickListsTries") or 0) >= PICK_LISTS_MAX_TRIES)
+
+
 def cached(key: str = "latest") -> dict[str, Any] | None:
     initialize_database()
     with get_connection() as connection:
@@ -1717,11 +1741,17 @@ def cached(key: str = "latest") -> dict[str, Any] | None:
     return json.loads(row["payload"]) if row else None
 
 
-def _save_cache(key: str, input_key: str, payload: dict[str, Any]) -> None:
-    with get_connection() as connection:
-        _schema(connection)
-        connection.execute("INSERT OR REPLACE INTO stock_models_cache (key, input_key, payload, at) VALUES (?, ?, ?, ?)",
-                           (key, input_key, json.dumps(payload, ensure_ascii=False), _now().isoformat(timespec="seconds")))
+def _save_cache(key: str, input_key: str, payload: dict[str, Any], connection: Any = None) -> None:
+    """connection 有給＝接在那一筆交易後面寫、由呼叫的人送出（每日名單：紀錄和這包資料要一起成功）。
+    那種用法不能在這裡跑 _schema()：executescript 會先把還沒送出的交易送出去，表要呼叫的人事先建好。"""
+    row = (key, input_key, json.dumps(payload, ensure_ascii=False), _now().isoformat(timespec="seconds"))
+    sql = "INSERT OR REPLACE INTO stock_models_cache (key, input_key, payload, at) VALUES (?, ?, ?, ?)"
+    if connection is not None:
+        connection.execute(sql, row)
+        return
+    with get_connection() as own:
+        _schema(own)
+        own.execute(sql, row)
 
 
 def _run_tuning(ctx: dict[str, Any], input_key: str) -> None:
@@ -1739,20 +1769,27 @@ def _run_tuning(ctx: dict[str, Any], input_key: str) -> None:
         _state["tuningError"] = f"{type(exc).__name__}: {exc}"[:300]
 
 
-def _run_pick_lists(ctx: dict[str, Any], input_key: str) -> None:
+def _run_pick_lists(ctx: dict[str, Any], lists_key: str) -> None:
     """每日名單（pick_lists：做多／做空各最多 5 檔；2026-12-04 使用者）。用同一份日K 接著算；出錯不影響主要的模型結果。
-    「等加權指數」的結果也照存：收盤後、指數還沒進來那段時間，網站要顯示「還在等」，不能繼續掛著昨天的名單。"""
+    「等加權指數」的結果也照存：收盤後、指數還沒進來那段時間，網站要顯示「還在等」，不能繼續掛著昨天的名單。
+    名單寫進實盤紀錄、整包資料存給網站是同一筆交易：其中一步失敗就整筆退回，不會紀錄換了、網站還掛著舊名單（2026-12-04 複查）。
+    成功才記下這把鑰匙（pickListsKey）；失敗的下一輪再試（_pick_lists_due）。"""
     try:
         import pick_lists
 
-        payload = pick_lists.build(ctx)
-        if payload.get("status") in ("ok", "pending"):
-            _save_cache("pickLists", input_key, payload)
+        with get_connection() as connection:
+            _schema(connection)                        # 先把表建好：它用 executescript，會把交易先送出去，所以要在名單開始寫之前跑
+            payload = pick_lists.build(ctx, connection=connection)
+            if payload.get("status") in ("ok", "pending"):
+                _save_cache("pickLists", lists_key, payload, connection)
         _state["pickListsError"] = None
         _state["pickListsSeconds"] = payload.get("computeSeconds")
+        _state["pickListsKey"], _state["pickListsFailedKey"], _state["pickListsTries"] = lists_key, None, 0
     except Exception as exc:  # noqa: BLE001
         logger.exception("每日名單計算失敗")
         _state["pickListsError"] = f"{type(exc).__name__}: {exc}"[:300]
+        tries = int(_state.get("pickListsTries") or 0) + 1 if _state.get("pickListsFailedKey") == lists_key else 1
+        _state["pickListsFailedKey"], _state["pickListsTries"] = lists_key, tries
 
 
 def run_once(*, force: bool = False) -> dict[str, Any]:
@@ -1764,18 +1801,25 @@ def run_once(*, force: bool = False) -> dict[str, Any]:
         days = _trade_dates(BACKTEST_DAYS + 5)
         _state["backfill"] = backfill(days)
         key = _input_key()
-        if not force and key == _state.get("computedKey") and cached():
+        lists_key = _pick_lists_key(key)
+        models_due = force or key != _state.get("computedKey") or not cached()
+        # 每日名單有自己的鑰匙：選股模型的資料沒變，它也可能要重算（融資融券晚上才到、上一輪算失敗）
+        if not models_due and not _pick_lists_due(lists_key):
             return {"status": "unchanged", "key": key}
         ctx = prepare_inputs()
-        payload = compute(ctx=ctx)
-        if payload.get("status") == "ok":
-            _save_cache("latest", key, payload)
-            _state["computedKey"] = key
-            _state["computeSeconds"] = payload.get("computeSeconds")
-            _run_tuning(ctx, key)
-            _run_pick_lists(ctx, key)
+        status = ctx.get("status")
+        if models_due:
+            payload = compute(ctx=ctx)
+            status = payload.get("status")
+            if status == "ok":
+                _save_cache("latest", key, payload)
+                _state["computedKey"] = key
+                _state["computeSeconds"] = payload.get("computeSeconds")
+                _run_tuning(ctx, key)
+        if status == "ok" and (force or _pick_lists_due(lists_key)):
+            _run_pick_lists(ctx, lists_key)
         _state["lastError"] = None
-        return {"status": payload.get("status"), "key": key}
+        return {"status": status, "key": key}
     except Exception as exc:  # noqa: BLE001
         logger.exception("選股模型計算失敗")
         _state["lastError"] = f"{type(exc).__name__}: {exc}"[:300]

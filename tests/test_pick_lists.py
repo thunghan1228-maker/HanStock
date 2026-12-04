@@ -296,6 +296,21 @@ class ShortSignalTests(unittest.TestCase):
         s.short_days = set()
         self.assertIsNone(pl.short_signal(s, i, None)["shortRatio"])
 
+    def test_a_margin_table_that_has_not_arrived_for_this_stock_is_not_read_as_zero(self) -> None:
+        # 官方的表上市晚上 9 點、上櫃約 10 點才公布：別的股票今天已經有了（short_days 有今天），這檔昨天有、今天還沒有
+        s, i = short_base()
+        d, prev = s.dates[i], s.dates[i - 1]
+        s.margin, s.short = {prev: 1000}, {prev: 900}
+        s.margin_days, s.short_days = {prev, d}, {prev, d}
+        self.assertIsNone(pl.short_signal(s, i, None)["shortRatio"])           # 還不能判斷，不是券資比 0%
+        s.margin[d], s.short[d] = 1000, 900                                    # 這檔的也到了：券資比 90%，不選
+        self.assertIsNone(pl.short_signal(s, i, None))
+
+    def test_a_stock_that_never_has_margin_rows_counts_as_zero(self) -> None:
+        s, i = short_base()
+        s.margin_days = s.short_days = {s.dates[i - 1], s.dates[i]}             # 市場這兩天都有資料，這檔都沒有：本來就不能融資融券
+        self.assertEqual(pl.short_signal(s, i, None)["shortRatio"], 0.0)
+
     def test_reports_weak_group_when_the_stock_is_in_one(self) -> None:
         s, i = short_base()
         s.cold_group = {s.dates[i]: "弱族群"}
