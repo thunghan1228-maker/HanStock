@@ -63,6 +63,11 @@ KEEP_DAYS = 400
 POLL_SECONDS = 15 * 60
 POLL_START = 17 * 60 + 20   # 證交所約 18:00 前後公告
 POLL_END = 22 * 60
+# 2026-12-05：公告時段以外（半夜、隔天開盤前、週末、休市日）也每小時補抓一次。2026-12-04（週五）上櫃鏡像的排程三次都沒跑，
+# 後端又只在交易日傍晚抓，每日名單上的注意／處置標示就停在前一天，本來要等到下週一傍晚才會好。
+OFF_HOURS_SECONDS = 60 * 60
+QUIET_START = 8 * 60 + 45   # 交易日盤中（08:45～13:35）一律不抓：不跟盤中報價搶
+QUIET_END = 13 * 60 + 35
 MARKET_LABEL = {"TSE": "上市", "OTC": "上櫃"}
 ACCUM_CLAUSES = set(range(1, 9))   # 第六條累積只算第一～八款
 
@@ -1019,13 +1024,26 @@ def run_collect(*, days: int | None = None) -> dict[str, Any]:
         return {"error": str(exc)}
 
 
+def collect_due(now: datetime, last: datetime | None) -> bool:
+    """背景排程這一輪（每 POLL_SECONDS 秒問一次）要不要抓。last＝上一次開始抓的時間。
+    交易日 17:20～22:00（公告時段）每一輪都抓；交易日 08:45～13:35（盤中）不抓；其他時間離上一次滿一小時才抓。"""
+    minute = now.hour * 60 + now.minute
+    if is_trading_day(now.date()):
+        if POLL_START <= minute <= POLL_END:
+            return True
+        if QUIET_START <= minute <= QUIET_END:
+            return False
+    return last is None or (now - last).total_seconds() >= OFF_HOURS_SECONDS
+
+
 def _loop() -> None:
+    last = _now()
     run_collect()
     while True:
         time.sleep(POLL_SECONDS)
         now = _now()
-        minute = now.hour * 60 + now.minute
-        if is_trading_day(now.date()) and POLL_START <= minute <= POLL_END:
+        if collect_due(now, last):
+            last = now
             run_collect()
 
 

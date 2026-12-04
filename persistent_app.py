@@ -163,6 +163,9 @@ async def _persistent_lifespan(fastapi_app):
             from heilong_noon import start_heilong_noon_collector
 
             start_heilong_noon_collector()  # 創高黑龍 12:00 暫定名單：MIS 即時報價組今天K棒套同一組參數（2026-10-10 使用者）
+            from pick_list_preview import start_pick_list_preview_collector
+
+            start_pick_list_preview_collector()  # 每日名單的 13:10 尾盤預告：即時報價接在日K 後面套收盤名單同一套規則（2026-12-04 使用者）
             from macro_calendar import start_macro_calendar_collector
 
             start_macro_calendar_collector()  # 國際大事行事曆：TradingView 經濟日曆每小時更新公布值（2026-10-10 使用者）
@@ -356,6 +359,12 @@ def _eligibility_codes() -> list[str]:
         import pick_list_flags
 
         codes |= pick_list_flags.short_list_codes()
+    except Exception:  # noqa: BLE001
+        pass
+    try:  # 13:10 尾盤預告裡做空的那幾檔也要查（2026-12-04），讀不到一樣不能讓暖機停掉
+        import pick_list_preview
+
+        codes |= pick_list_preview.short_codes()
     except Exception:  # noqa: BLE001
         pass
     return sorted(codes)
@@ -1373,14 +1382,42 @@ def get_pick_lists() -> dict[str, Any]:
     """每日名單：做多／做空各最多 5 檔＋大盤燈號＋近一年回測＋實盤成績（2026-12-04 使用者）。收盤後跟選股模型一起算好存起來，這裡只讀快取。"""
     from stock_models import cached as stock_models_cached
 
+    # 2026-12-04 使用者：要加 13:10 的尾盤預告名單。預告另外存一張表（pick_list_preview），回應的時候才接上來，放在 preview；
+    # 名單還沒算好也照樣帶（第一天上線、或正式名單出不來的時候，預告是唯一看得到的）。
+    from pick_list_preview import attach as attach_pick_list_preview
+
     payload = stock_models_cached("pickLists")
     if not payload:
-        return {"status": "pending", "reason": "還沒算好（收盤後跟選股模型一起算），晚點再看"}
+        return attach_pick_list_preview({"status": "pending", "reason": "還沒算好（收盤後跟選股模型一起算），晚點再看"})
     # 2026-12-04 使用者：注意股、處置股要在名單上標出來，做空名單要標能不能現股當沖。
     # 這些標示回應的時候才查（公告晚上才進來、當沖資格是券商連線上的資料），放在 flags；名單本身（上面那份快取）不動。
     from pick_list_flags import attach as attach_pick_list_flags
 
-    return attach_pick_list_flags(payload)
+    return attach_pick_list_preview(attach_pick_list_flags(payload))
+
+
+@app.get("/api/hub/pick-lists/preview/status")
+def get_pick_list_preview_status() -> dict[str, Any]:
+    """13:10 尾盤預告的排程狀態和最新一份預告的摘要（查「今天為什麼沒有預告」用）。"""
+    from pick_list_preview import status as pick_list_preview_status
+
+    return {"status": "ok", **pick_list_preview_status()}
+
+
+@app.post("/api/hub/pick-lists/preview/run")
+def post_pick_list_preview_run(dry: int = Query(1), day: str | None = Query(None), scale: float | None = Query(None, gt=0, le=5)) -> dict[str, Any]:
+    """立刻算一次尾盤預告。預設 dry=1：只算不存，把整份結果回來看（收盤後可以用 day＝那一天、scale=1 拿收盤報價試跑，對照正式名單）。
+    dry=0＝存成今天的預告（盤中 13:10 那次沒算成時補算用；只能存今天的，而且只在 13:10～13:25 之間）。"""
+    from pick_list_preview import VOLUME_SCALE, run_preview
+
+    if day:
+        try:
+            datetime.strptime(day, "%Y-%m-%d")
+        except ValueError as exc:
+            from fastapi import HTTPException
+
+            raise HTTPException(status_code=422, detail="day 必須是 YYYY-MM-DD") from exc
+    return {"status": "ok", "result": run_preview(day=day or None, scale=VOLUME_SCALE if scale is None else scale, store=not dry)}
 
 
 @app.get("/api/hub/stock-models/status")

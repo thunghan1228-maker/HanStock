@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -321,3 +321,63 @@ class PayloadTests(DbTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CollectScheduleTests(unittest.TestCase):
+    """背景排程什麼時候去抓公告。2026-12-04（週五）上櫃鏡像的三次排程都沒跑、後端又只在交易日傍晚抓，
+    名單上的注意／處置標示就停在前一天，要等到下週一傍晚才會好——公告時段以外（含週末）也要每小時補抓一次。"""
+
+    FRI, SAT, HOLIDAY = "2026-12-04", "2026-12-05", "2027-01-01"
+
+    def at(self, text: str) -> datetime:
+        return datetime.fromisoformat(text + "+08:00")
+
+    def due(self, now: str, last: str | None) -> bool:
+        return module.collect_due(self.at(now), self.at(last) if last else None)
+
+    def test_every_round_during_the_evening_announcement_hours_of_a_trading_day(self) -> None:
+        self.assertFalse(self.due(f"{self.FRI}T17:19:00", f"{self.FRI}T17:04:00"))
+        self.assertTrue(self.due(f"{self.FRI}T17:20:00", f"{self.FRI}T17:05:00"))
+        self.assertTrue(self.due(f"{self.FRI}T22:00:00", f"{self.FRI}T21:45:00"))
+        self.assertFalse(self.due(f"{self.FRI}T22:01:00", f"{self.FRI}T21:46:00"))
+
+    def test_outside_those_hours_once_an_hour_weekends_and_holidays_included(self) -> None:
+        self.assertFalse(self.due(f"{self.FRI}T23:30:00", f"{self.FRI}T22:31:00"))       # 還沒滿一小時
+        self.assertTrue(self.due(f"{self.FRI}T23:30:00", f"{self.FRI}T22:30:00"))
+        self.assertTrue(self.due(f"{self.SAT}T10:00:00", f"{self.SAT}T09:00:00"))        # 週六
+        self.assertFalse(self.due(f"{self.SAT}T10:00:00", f"{self.SAT}T09:15:00"))
+        self.assertTrue(self.due(f"{self.SAT}T19:00:00", f"{self.SAT}T18:00:00"))        # 週六傍晚：沒有新公告，照樣一小時一次就好
+        self.assertFalse(self.due(f"{self.SAT}T19:00:00", f"{self.SAT}T18:45:00"))
+        self.assertTrue(self.due(f"{self.HOLIDAY}T12:00:00", f"{self.HOLIDAY}T11:00:00"))    # 休市日（週五）的盤中時段：沒有盤，照抓
+        self.assertTrue(self.due(f"{self.FRI}T07:00:00", f"{self.FRI}T06:00:00"))        # 交易日開盤前：補得回前一晚漏掉的
+        self.assertTrue(self.due(f"{self.FRI}T15:00:00", f"{self.FRI}T08:40:00"))        # 交易日收盤後
+
+    def test_never_while_the_market_is_open(self) -> None:
+        # 盤中的報價不能被拖慢：交易日 08:45～13:35 一律不抓，隔再久都一樣
+        for clock in ("08:45:00", "09:00:00", "11:30:00", "13:10:00", "13:35:00"):
+            self.assertFalse(self.due(f"{self.FRI}T{clock}", f"{self.FRI}T01:00:00"), clock)
+            self.assertFalse(self.due(f"{self.FRI}T{clock}", None), clock)
+        self.assertTrue(self.due(f"{self.FRI}T08:44:00", f"{self.FRI}T07:44:00"))
+        self.assertTrue(self.due(f"{self.FRI}T13:36:00", f"{self.FRI}T08:30:00"))
+
+    def test_with_no_record_of_a_last_time_it_is_due(self) -> None:
+        self.assertTrue(self.due(f"{self.SAT}T03:00:00", None))
+
+    def test_the_background_loop_collects_at_start_and_then_only_when_due(self) -> None:
+        clock = [self.at(f"{self.SAT}T09:00:00")]
+        collected: list[datetime] = []
+        rounds = {"n": 0}
+
+        def sleep(seconds: float) -> None:
+            self.assertEqual(seconds, module.POLL_SECONDS)
+            rounds["n"] += 1
+            if rounds["n"] > 9:
+                raise StopIteration
+            clock[0] = clock[0] + timedelta(seconds=seconds)
+
+        with patch.object(module, "_now", side_effect=lambda: clock[0]), patch.object(module.time, "sleep", side_effect=sleep), \
+             patch.object(module, "run_collect", side_effect=lambda: collected.append(clock[0])):
+            with self.assertRaises(StopIteration):
+                module._loop()
+        # 週六 09:00 啟動先抓一次，之後每 15 分鐘醒來一次、滿一小時才再抓：10:00、11:00
+        self.assertEqual([t.strftime("%H:%M") for t in collected], ["09:00", "10:00", "11:00"])
