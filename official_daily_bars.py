@@ -387,6 +387,86 @@ def _save_day(rows: list[dict[str, Any]]) -> int:
         return connection.total_changes - changes_before_bars
 
 
+# 2026-12-05 日K成交量修正：2026-11-24 全部股票的日K只有正常成交量的 3～30%，而且很多檔開盤價＝收盤價（2330 開 2230 收 2230）——
+# 那天收盤前就把「還沒收齊」的資料寫進 bars_1d，之後 _save_day 是 ON CONFLICT DO NOTHING、這一天又算「收齊」不再重抓，錯的資料就一直留著
+# （成交量副圖那天幾乎是空的、隔天「量增」永遠成立）。這裡加「重抓換掉」：官方量比資料庫的大＝資料庫那筆不完整，整根換成官方的。
+SUSPECT_VOLUME_RATIO = 0.5       # 這天全市場總成交量低於近期中位數的一半，就當成資料不完整
+REFRESH_TODAY_FROM = datetime_time(16, 30)   # 今天要 16:30 以後才算最終資料（官方 14:00～15:00 才公布）
+_refreshed_days: set[str] = set()   # 這個程序已經重抓過的日子（每天最多重抓一次，不會一直打證交所）
+
+
+def _upsert_day(rows: list[dict[str, Any]]) -> int:
+    """跟 _save_day 一樣寫入，但同一檔同一天已經有資料時：官方成交量比資料庫的大才整根（開高低收量）換成官方的。"""
+    if not rows:
+        return 0
+    updated_at = datetime.now().astimezone().isoformat(timespec="seconds")
+    stock_rows = {
+        row["stock_code"]: (row["stock_code"], row["stock_name"], row["market"], updated_at)
+        for row in rows
+    }
+    bar_rows = [
+        (row["stock_code"], row["time"].isoformat(), row["open"], row["high"], row["low"], row["close"], row["volume"])
+        for row in rows
+    ]
+    with get_connection() as connection:
+        connection.executemany(
+            """
+            INSERT INTO stocks (stock_code, stock_name, market, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(stock_code) DO UPDATE SET
+                stock_name = excluded.stock_name,
+                market = excluded.market,
+                updated_at = excluded.updated_at
+            """,
+            stock_rows.values(),
+        )
+        changes_before_bars = connection.total_changes
+        connection.executemany(
+            """
+            INSERT INTO bars_1d
+                (stock_code, bar_time, open, high, low, close, volume)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(stock_code, bar_time) DO UPDATE SET
+                open = excluded.open, high = excluded.high, low = excluded.low,
+                close = excluded.close, volume = excluded.volume
+            WHERE excluded.volume > bars_1d.volume
+            """,
+            bar_rows,
+        )
+        return connection.total_changes - changes_before_bars
+
+
+def _suspect_volume_days(start: date, end: date) -> set[date]:
+    """全市場當天總成交量低於這段期間中位數 SUSPECT_VOLUME_RATIO 的日子（收盤前寫進去的不完整日K）。資料不到 8 個交易日就不判斷。"""
+    try:
+        with get_connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT substr(bar_time, 1, 10) AS d, SUM(volume) AS v, COUNT(*) AS n FROM bars_1d
+                WHERE bar_time >= ? AND bar_time < ? || 'z' GROUP BY d
+                """,
+                (start.isoformat(), end.isoformat()),
+            ).fetchall()
+    except Exception:  # noqa: BLE001
+        return set()
+    totals = {str(row[0]): float(row[1] or 0) for row in rows if int(row[2] or 0) >= TSE_DAY_COMPLETE_MIN}
+    if len(totals) < 8:
+        return set()
+    ordered = sorted(totals.values())
+    median = ordered[len(ordered) // 2]
+    return {date.fromisoformat(day) for day, total in totals.items() if total < median * SUSPECT_VOLUME_RATIO}
+
+
+def _refresh_days(dates: list[date], end: date) -> set[date]:
+    """這一輪要「重抓換掉」的日子：全市場總成交量明顯偏低的日子；這個程序已經重抓過的不再抓（不會一直打證交所）。
+    今天要 16:30 以後才算（盤中重抓換進來的還是不完整的資料，又被標成「已重抓」就永遠不會再換了）。"""
+    tw_now = datetime.now(timezone(timedelta(hours=8)))
+    picked = set(_suspect_volume_days(dates[0], end)) if dates else set()
+    if tw_now.time() < REFRESH_TODAY_FROM:
+        picked.discard(tw_now.date())
+    return {day for day in picked if day.isoformat() not in _refreshed_days}
+
+
 def _otc_bars_exist(trade_date: date, minimum: int = 100) -> bool:
     """這天已經有夠多上櫃日K（官方或 FinMind 先前補過）就不用再打 FinMind。"""
     try:
@@ -613,11 +693,15 @@ def download_official_daily_bars(
     gap_days: list[date] = []
     tpex_down: str | None = None
     _progress.update({"phase": "official", "date": None, "index": 0, "total": len(dates), "yahooDone": 0, "yahooTotal": 0})
+    refresh = _refresh_days(dates, end)
     for index, trade_date in enumerate(dates, start=1):
         _progress.update({"date": trade_date.isoformat(), "index": index})
         # 每小時一輪、往回 60 天：已經收齊的日子不用再打證交所／櫃買（一直重打會被證交所限流，
         # 限流時連今天都抓不到，上櫃備援也跟著跳過）
         tse_done, otc_done = _day_done(trade_date)
+        forced = trade_date in refresh   # 2026-12-05：全市場成交量偏低的日子重抓一次，把不完整的資料換掉
+        if forced:
+            tse_done = otc_done = False
         if tse_done and otc_done:
             gap_days.append(trade_date)   # 收齊的日子：最後再補一次族群股裡缺的上櫃代號
             continue
@@ -662,10 +746,12 @@ def download_official_daily_bars(
         if not tpex_rows:
             otc_unsourced.append(trade_date)  # 櫃買跟 FinMind 都沒給：迴圈結束後用 Yahoo 補缺的代號
         day_rows.extend(tpex_rows)
-        day_inserted = _save_day(day_rows)
+        day_inserted = (_upsert_day if forced else _save_day)(day_rows)
         inserted += day_inserted
+        if forced:
+            _refreshed_days.add(trade_date.isoformat())
         print(
-            f"[{index}/{len(dates)}] {trade_date}: 官方 {len(day_rows)} 筆，新增 {day_inserted} 筆",
+            f"[{index}/{len(dates)}] {trade_date}: 官方 {len(day_rows)} 筆，{'重抓換掉／' if forced else ''}新增 {day_inserted} 筆",
             flush=True,
         )
         time.sleep(max(0.0, delay))
