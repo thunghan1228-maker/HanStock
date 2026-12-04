@@ -58,21 +58,33 @@ class RefreshIncompleteDaysTests(unittest.TestCase):
         _upsert_day([_bar("2317", "2026-11-24", 7)])                                    # 沒有的照樣新增
         self.assertEqual(_volume("2317", "2026-11-24")[2], 7)
 
-    def _seed(self, low_day="2026-11-24"):
+    def _seed(self, low_day="2026-11-24", low_frac=0.4, quiet_day=None):
+        """520 檔 × 平日：low_day 那天 low_frac 比例的股票量只剩 5%（其餘照常）；quiet_day 全市場量都 ×0.65（安靜的一天，不算異常）。"""
         codes = [f"{1000 + i}" for i in range(520)]
-        for day in _weekdays("2026-11-16", "2026-11-30"):
-            volume = 50 if day == low_day else 1000
-            _save_day([_bar(code, day, volume) for code in codes])
+        for day in _weekdays("2026-11-02", "2026-11-30"):
+            rows = []
+            for n, code in enumerate(codes):
+                volume = 1000
+                if day == low_day and n < int(len(codes) * low_frac):
+                    volume = 50
+                if day == quiet_day:
+                    volume = 650
+                rows.append(_bar(code, day, volume))
+            _save_day(rows)
         return codes
 
-    def test_suspect_days_flags_the_low_volume_day_only(self):
+    def test_suspect_days_flags_the_partially_bad_day_only(self):
         self._seed()
-        suspects = module._suspect_volume_days(date(2026, 11, 1), date(2026, 12, 10))
-        self.assertEqual(suspects, {date(2026, 11, 24)})
+        self.assertEqual(module._suspect_volume_days(date(2026, 11, 1), date(2026, 12, 10)), {date(2026, 11, 24)})
+
+    def test_quiet_market_day_and_a_few_low_stocks_are_not_suspect(self):
+        self._seed(low_day="2026-11-24", low_frac=0.03, quiet_day="2026-11-18")
+        self.assertEqual(module._suspect_volume_days(date(2026, 11, 1), date(2026, 12, 10)), set())
 
     def test_download_refetches_low_volume_day_once(self):
         codes = self._seed()
         full = [_bar(code, "2026-11-24", 1000, close=105.0) for code in codes]
+        self.assertEqual(_volume("1000", "2026-11-24")[2], 50)
         calls = []
 
         def twse(trade_date, **_kw):
