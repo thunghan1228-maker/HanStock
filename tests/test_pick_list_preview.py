@@ -625,14 +625,14 @@ class StepTests(unittest.TestCase):
         self.results = [{"date": DAY, "skipped": "報價不夠"}, {"date": DAY, "skipped": "報價不夠"}]
         memo: dict = {}
         module.step(self.at("13:10:00"), memo)
-        module.step(self.at("13:10:19"), memo)            # 第 1 次沒成：等 20 秒
+        module.step(self.at("13:10:44"), memo)            # 第 1 次沒成：等 45 秒
         self.assertEqual(len(self.calls), 1)
         self.assertEqual((module._state["lastRun"]["skipped"], module._state["lastRun"]["tries"], module._state["lastRun"]["gaveUp"]), ("報價不夠", 1, False))
-        module.step(self.at("13:10:20"), memo)
-        module.step(self.at("13:10:59"), memo)            # 第 2 次沒成：等 40 秒
+        module.step(self.at("13:10:45"), memo)
+        module.step(self.at("13:12:14"), memo)            # 第 2 次沒成：等 90 秒
         self.assertEqual(len(self.calls), 2)
-        module.step(self.at("13:11:00"), memo)            # 第 3 次成了
-        module.step(self.at("13:12:00"), memo)
+        module.step(self.at("13:12:15"), memo)            # 第 3 次成了
+        module.step(self.at("13:13:00"), memo)
         self.assertEqual((len(self.calls), memo["done"]), (3, DAY))
 
     def test_an_error_counts_as_a_failed_try_and_is_reported(self) -> None:
@@ -640,7 +640,7 @@ class StepTests(unittest.TestCase):
         memo: dict = {}
         module.step(self.at("13:10:00"), memo)
         self.assertEqual((module._state["lastError"], module._state["lastRun"]["skipped"], memo["tries"]), ("RuntimeError: boom", "程式出錯", 1))
-        module.step(self.at("13:10:20"), memo)
+        module.step(self.at("13:10:45"), memo)
         self.assertEqual((len(self.calls), memo["done"], module._state["lastError"]), (2, DAY, None))
 
     def test_gives_up_after_the_maximum_number_of_tries(self) -> None:
@@ -650,9 +650,11 @@ class StepTests(unittest.TestCase):
         while clock < self.at("13:30:00"):
             module.step(clock, memo)
             clock += timedelta(seconds=10)
-        self.assertEqual(len(self.calls), module.MAX_TRIES)
+        # 沒算成的時候每一次都要重抓全市場的報價：最多 5 次、越隔越久（13:10:00、:50、13:12:20、13:14:40、13:17:40），
+        # 不能為了一份預告在盤中一直重抓；也要在飆股雷達 13:20 那一輪之前收工
+        self.assertEqual((module.MAX_TRIES, len(self.calls)), (5, 5))
         self.assertTrue(module._state["lastRun"]["gaveUp"])
-        self.assertLess(self.calls[-1], self.at("13:25:00"))
+        self.assertEqual([t.strftime("%H:%M:%S") for t in self.calls], ["13:10:00", "13:10:50", "13:12:20", "13:14:40", "13:17:40"])
 
     def test_the_next_trading_day_starts_fresh(self) -> None:
         self.results = [{"date": DAY, "skipped": "報價不夠"}] * module.MAX_TRIES
@@ -670,7 +672,7 @@ class StepTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
     def test_retry_waits(self) -> None:
-        self.assertEqual([module.retry_wait(k) for k in (1, 2, 3, 6, 7, 30)], [20, 40, 60, 120, 120, 120])
+        self.assertEqual([module.retry_wait(k) for k in (1, 2, 3, 4, 5, 30)], [45, 90, 135, 180, 180, 180])
 
 
 def stored(day: str = DAY, *, above: bool = True, long: tuple[str, ...] = ("1001", "1002"), short: tuple[str, ...] = (), watch: tuple[str, ...] = (),
