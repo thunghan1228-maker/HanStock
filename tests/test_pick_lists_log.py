@@ -12,7 +12,9 @@ from fastapi.testclient import TestClient
 import database
 import fund_umbrella
 import margin_balance
+import disposition_jail
 import persistent_app
+import pick_list_flags
 import pick_lists as pl
 import stock_models as sm
 from test_pick_lists import FLAT, after_signal, long_base, mk, short_base, weekdays
@@ -575,8 +577,22 @@ class RouteTests(LogTestCase):
         client = TestClient(persistent_app.app)
         first = client.get("/api/hub/pick-lists")
         self.assertEqual((first.status_code, first.json()["status"]), (200, "pending"))
+        self.assertNotIn("flags", first.json())                                 # 還沒算過：沒有名單可以標
         sm._save_cache("pickLists", "k", {"status": "ok", "asOf": LIST_DAY})
-        self.assertEqual(client.get("/api/hub/pick-lists").json(), {"status": "ok", "asOf": LIST_DAY})
+        got = client.get("/api/hub/pick-lists").json()
+        self.assertEqual({k: v for k, v in got.items() if k != "flags"}, {"status": "ok", "asOf": LIST_DAY})
+        self.assertEqual(got["flags"], {"status": "ok", "tradeDay": pick_list_flags.trade_day(LIST_DAY), "notice": {}, "stocks": {}})
+
+    def test_route_marks_the_listed_stocks_when_it_answers(self) -> None:
+        # 2026-12-04 使用者：注意股、處置股要在名單上標出來，做空名單要標能不能現股當沖。標示是回應的時候才查的，不存進名單的快取
+        day = pick_list_flags.trade_day(LIST_DAY)
+        sm._save_cache("pickLists", "k", {"status": "ok", "asOf": LIST_DAY, "short": {"picks": [{"code": "2317", "name": "鴻海"}]}})
+        disposition_jail.save_punishes([{"code": "2317", "start": day, "end": day, "market": "TSE", "name": "鴻海", "announce": LIST_DAY, "condition": "",
+                                         "measure": "", "days": 1, "minutes": 5, "content": ""}])
+        got = TestClient(persistent_app.app).get("/api/hub/pick-lists").json()
+        self.assertEqual(got["flags"]["stocks"]["2317"]["disposition"]["active"], True)
+        self.assertEqual(got["flags"]["stocks"]["2317"]["dayTrade"]["value"], "no")
+        self.assertNotIn("flags", sm.cached("pickLists"))
 
 
 if __name__ == "__main__":
