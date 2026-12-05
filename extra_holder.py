@@ -201,9 +201,9 @@ def payload(codes: Iterable[str], *, now: Optional[datetime] = None, universe: O
     if len(wanted) > MAX_CODES:
         raise ValueError(f"一次最多 {MAX_CODES} 檔")
     if universe is None:
-        from stock_groups import industry_group_codes
+        from stock_groups import tick_scan_codes
 
-        universe = set(industry_group_codes())
+        universe = set(tick_scan_codes())   # 2026-12-05：有訂逐筆的才不用補算；被拿掉逐筆的族群股也走收盤後補算
     wanted = [c for c in wanted if c not in universe]          # 族群股盤中本來就有大戶力
     date = target_date(now)
     if not date or not wanted:

@@ -5,7 +5,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 
 import stock_universe_subscriber as subscriber
-from stock_groups import industry_group_codes
+from stock_groups import tick_scan_codes
 
 TW = timezone(timedelta(hours=8))
 
@@ -19,7 +19,7 @@ class StockUniverseSubscriberTests(unittest.TestCase):
         self.assertFalse(subscriber.in_subscribe_window(datetime(2026, 10, 17, 9, 0, tzinfo=TW)))      # 週六
         self.assertFalse(subscriber.in_subscribe_window(datetime(2026, 10, 9, 9, 0, tzinfo=TW)))       # 國慶補假（休市）
 
-    def test_subscribe_once_sends_every_industry_group_code(self):
+    def test_subscribe_once_sends_every_tick_scan_code(self):
         calls = []
 
         def ensure(codes):
@@ -28,7 +28,7 @@ class StockUniverseSubscriberTests(unittest.TestCase):
 
         service = types.SimpleNamespace(state=types.SimpleNamespace(logged_in=True), ensure_stock_subscriptions=ensure)
         summary = subscriber.subscribe_once(service)
-        expected = sorted(industry_group_codes())
+        expected = sorted(tick_scan_codes())   # 2026-12-05：族群股扣掉冷門的、加上 XQ 細產業新增的
         self.assertEqual(calls, [expected])
         self.assertEqual(summary["requested"], len(expected))
         self.assertEqual(summary["newlySubscribed"], 3)

@@ -24,7 +24,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable
 
 from database import get_connection, initialize_database
-from stock_groups import industry_group_codes
+from stock_groups import TICK_ADD_CODES, industry_group_codes
 from trading_days import is_trading_day, previous_trading_day
 
 logger = logging.getLogger("hanstock.chips_daily")
@@ -390,7 +390,7 @@ def chips_daily(trade_date: str | None = None) -> dict[str, Any]:
         trade_date = inst_dates[0] if inst_dates else (mf_dates[0] if mf_dates else None)
     if not trade_date:
         return {"status": "empty", "date": None, "dates": [], "stocks": {}, "sources": {}}
-    codes = sorted(industry_group_codes())
+    codes = sorted(industry_group_codes() | TICK_ADD_CODES)   # 2026-12-05：族群股（法人資料照舊都要）＋XQ 細產業新增逐筆的（主力大單要）
     # 連續天數：從這一天往前看最近 STREAK_DAYS 個有資料的交易日
     inst_window = [d for d in inst_dates if d <= trade_date][:STREAK_DAYS]
     mf_window = [d for d in mf_dates if d <= trade_date][:STREAK_DAYS]
