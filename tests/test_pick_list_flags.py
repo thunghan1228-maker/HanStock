@@ -451,6 +451,7 @@ class AttachTests(DbTestCase):
         jail.save_notices([notice("2317", D)])
         payload = lists(short=["2317"])
         before = copy.deepcopy(payload)
+        before["short"]["removed"] = []                                                    # 2026-12-05：沒有要拿掉的也講一聲（空的）
         got = pf.attach(payload)
         self.assertIs(got, payload)
         self.assertEqual({k: v for k, v in got.items() if k != "flags"}, before)
@@ -466,6 +467,122 @@ class AttachTests(DbTestCase):
 
     def test_attach_leaves_non_dict_alone(self) -> None:
         self.assertIsNone(pf.attach(None))
+
+
+def ranked(short: list[str], as_of: str = D) -> dict:
+    """做空名單（有名次的）。"""
+    return {"status": "ok", "asOf": as_of, "long": {"picks": [{"code": "1101", "name": "股1101", "rank": 1}]},
+            "short": {"picks": [{"code": c, "name": "股" + c, "rank": k} for k, c in enumerate(short, 1)]}}
+
+
+def day_trade(code: str, value, why=None) -> tuple[str, dict]:
+    return code, {"dayTrade": {"value": value, "why": why, "infoDate": D}}
+
+
+class BlockedTests(unittest.TestCase):
+    """2026-12-05 使用者：做空名單裡「不能當沖／處置中」的直接拿掉。只拿掉確定不能先賣當沖的；還不確定的（網站上的「當沖？」）照列。"""
+
+    @staticmethod
+    def flags(*stocks: tuple[str, dict]) -> dict:
+        return {"status": "ok", "tradeDay": E, "notice": {}, "stocks": dict(stocks)}
+
+    def test_only_a_definite_no_counts(self) -> None:
+        flags = self.flags(day_trade("1001", "no", "disposition"), day_trade("1002", "no", "suspended"), day_trade("1003", "no"),
+                           day_trade("1004", "onlybuy", "shortSuspended"), day_trade("1005", "onlybuy"), day_trade("1006", "yes"),
+                           *[day_trade(str(2000 + k), None, why) for k, why in enumerate(("pending", "undated", "stale", "released", "brokerDisposition", None))],
+                           ("3001", {"attention": {"date": D, "clauses": [1], "info": ""}}))
+        got = {code: pf.blocked(flags, code) for code in [*flags["stocks"], "9999"]}
+        self.assertEqual(got, {"1001": "disposition", "1002": "suspended", "1003": "no", "1004": "shortSuspended", "1005": "onlybuy", "1006": None,
+                               "2000": None, "2001": None, "2002": None, "2003": None, "2004": None, "2005": None, "3001": None, "9999": None})
+
+    def test_labels_that_are_not_ok_block_nothing(self) -> None:
+        for flags in ({"status": "error"}, None, {"status": "ok"}, {"status": "ok", "stocks": None}, {"status": "ok", "stocks": {"1001": "no"}}):
+            self.assertIsNone(pf.blocked(flags, "1001"), flags)
+
+    def test_drop_blocked_takes_them_out_and_renumbers_the_rest(self) -> None:
+        rows = [{"code": "1001", "name": "甲", "rank": 1, "close": 50.0}, {"code": "1002", "name": "乙", "rank": 2}, {"code": "1003", "name": "丙", "rank": 3}]
+        kept, removed = pf.drop_blocked(rows, self.flags(day_trade("1002", "no", "disposition")))
+        self.assertEqual(kept, [{"code": "1001", "name": "甲", "rank": 1, "close": 50.0}, {"code": "1003", "name": "丙", "rank": 2}])
+        self.assertEqual(removed, [{"code": "1002", "name": "乙", "rank": 2, "reason": "disposition"}])
+        self.assertEqual(rows[2]["rank"], 3)                                                  # 原本那一份不動
+        self.assertEqual(pf.drop_blocked(rows, self.flags()), (rows, []))
+        self.assertEqual(pf.drop_blocked([{"code": "1002"}], self.flags(day_trade("1002", "no"))), ([], [{"code": "1002", "name": "1002", "rank": None, "reason": "no"}]))
+
+
+class AttachRemovesTests(DbTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.patches = [patch.object(pf, "peek_trading_eligibility", nobody), patch.object(pf, "get_disposition_map", dict), patch.object(pf, "get_upcoming_map", dict)]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self) -> None:
+        for p in self.patches:
+            p.stop()
+        super().tearDown()
+
+    def test_attach_takes_the_blocked_short_picks_off_the_list(self) -> None:
+        jail.save_punishes([punish("2317", E, "2026-12-18", D)])                              # 12/07 起處置
+        payload = ranked(["2330", "2317", "3008", "2454"])
+        long_before = copy.deepcopy(payload["long"])
+        broker = {"2330": {"dayTrade": "yes", "infoDate": D}, "3008": {"dayTrade": "yes", "infoDate": D, "shortSellingSuspended": True},
+                  "2454": {"dayTrade": "yes", "infoDate": PREV}}                               # 2454：券商資料比名單舊＝還不確定，照列
+        with patch.object(pf, "peek_trading_eligibility", broker.get):
+            got = pf.attach(payload)
+        self.assertEqual([(r["code"], r["rank"]) for r in got["short"]["picks"]], [("2330", 1), ("2454", 2)])
+        self.assertEqual(got["short"]["removed"], [{"code": "2317", "name": "股2317", "rank": 2, "reason": "disposition"},
+                                                   {"code": "3008", "name": "股3008", "rank": 3, "reason": "shortSuspended"}])
+        self.assertEqual(got["flags"]["stocks"]["2317"]["dayTrade"]["value"], "no")           # 標示照樣給：網站要寫為什麼拿掉
+        self.assertEqual(got["long"], long_before)                                             # 做多名單不動
+
+    def test_nothing_is_removed_when_the_labels_cannot_be_worked_out(self) -> None:
+        payload = ranked(["2330"])
+        with patch.object(pf, "build", side_effect=RuntimeError("boom")), self.assertLogs(pf.logger, level="ERROR"):
+            got = pf.attach(payload)
+        self.assertEqual([r["code"] for r in got["short"]["picks"]], ["2330"])
+        self.assertNotIn("removed", got["short"])
+
+    def test_a_list_without_short_picks_is_left_as_it_is(self) -> None:
+        for payload in ({"status": "pending", "asOf": D, "long": {"holding": []}}, {"status": "ok", "asOf": D, "short": {"enabled": False}}):
+            got = pf.attach(copy.deepcopy(payload))
+            self.assertEqual({k: v for k, v in got.items() if k != "flags"}, payload)
+
+    def test_the_live_record_row_of_a_removed_pick_reads_not_done(self) -> None:
+        jail.save_punishes([punish("2317", E, "2026-12-18", D)])
+        payload = ranked(["2330", "2317"])
+        row = lambda signal, side, code, status, reason=None: {"signal": signal, "side": side, "code": code, "name": "股" + code, "rank": 1,
+                                                               "status": status, "reason": reason, "entryDate": None, "entry": None,
+                                                               "exitDate": None, "exit": None, "ret": None, "days": None}
+        payload["live"] = {"waiting": 3, "rows": [row(D, "long", "1101", "pending"), row(D, "short", "2330", "pending"), row(D, "short", "2317", "pending"),
+                                                  row(PREV, "long", "2317", "open"), row(PREV, "short", "2317", "closed", "close")]}
+        got = pf.attach(payload)
+        self.assertEqual([(r["side"], r["code"], r["status"], r["reason"]) for r in got["live"]["rows"]],
+                         [("long", "1101", "pending", None), ("short", "2330", "pending", None), ("short", "2317", "skipped", "noDayTrade"),
+                          ("long", "2317", "open", None), ("short", "2317", "closed", "close")])
+        self.assertEqual(got["live"]["waiting"], 2)
+
+
+class BlockedOnTests(DbTestCase):
+    """實盤結算的時候：名單要用的那一天，這一檔是不是確定不能現股當沖先賣（2026-12-05 使用者：做空名單拿掉的不算成績）。"""
+
+    def blocked_on(self, code: str, peek=nobody, active=None, upcoming=None, list_date: str = D):
+        return pf.blocked_on(list_date, code, peek=peek, active=active or {}, upcoming=upcoming or {})
+
+    def test_disposition_on_the_trade_day_blocks(self) -> None:
+        jail.save_punishes([punish("2317", E, "2026-12-18", D), punish("2330", NEXT, "2026-12-18", D)])
+        self.assertEqual(self.blocked_on("2317"), "disposition")
+        self.assertIsNone(self.blocked_on("2330"))                                             # 隔一天才開始
+        self.assertEqual(self.blocked_on("7777", upcoming={"7777": {"start": E, "end": "2026-12-18"}}), "disposition")
+
+    def test_broker_data_only_counts_from_the_list_day_to_the_trade_day(self) -> None:
+        for info_date, want in ((PREV, None), (D, "no"), (E, "no"), (NEXT, None), (None, None)):
+            self.assertEqual(self.blocked_on("2330", peek=lambda _c, d=info_date: {"dayTrade": "no", "infoDate": d}), want, info_date)
+        self.assertEqual(self.blocked_on("2330", peek=lambda _c: {"dayTrade": "yes", "infoDate": E, "shortSellingSuspended": True}), "shortSuspended")
+        self.assertEqual(self.blocked_on("2330", peek=lambda _c: {"dayTrade": "yes", "infoDate": E, "tradingSuspended": True}), "suspended")
+        self.assertIsNone(self.blocked_on("2330", peek=lambda _c: {"dayTrade": "yes", "infoDate": E}))
+
+    def test_unreadable_list_date_blocks_nothing(self) -> None:
+        self.assertIsNone(self.blocked_on("2330", list_date="x"))
 
 
 class ShortListCodesTests(DbTestCase):

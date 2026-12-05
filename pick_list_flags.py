@@ -4,7 +4,13 @@
 
 只在 /api/hub/pick-lists 回應的時候把標示貼上去（attach）——名單一天算幾次、存在快取裡，
 可是注意／處置公告晚上 6～9 點才陸續進來，當沖資格是券商連線上的資料；回應的時候才查，名單不用重算、公告一到下一次打開就是新的。
-不改名單的算法、不碰實盤紀錄。請求路徑只做三個小的 SQLite 查詢＋讀記憶體，不連外。
+不改名單的算法。請求路徑只做三個小的 SQLite 查詢＋讀記憶體，不連外。
+
+2026-12-05 使用者：做空名單裡「不能當沖／處置中」的直接拿掉。
+- 回應的時候（attach）：確定不能現股當沖先賣的（dayTrade 是 no／onlybuy：處置中、暫停交易、暫停融券、券商說不能當沖或只能先買後賣）
+  從做空名單拿掉，剩下的名次重排，拿掉的放在 short.removed（網站寫出拿掉了哪幾檔、為什麼）。還不確定的（網站上的「當沖？」）照列。
+  不補下一名（名單是收盤後照成交值排的前 5 名，拿掉就是少幾檔）；快取和實盤紀錄裡的名單不動。
+- 實盤結算的時候（pick_lists.settle → blocked_on）：照名單要用的那一天的狀況，確定不能當沖的記成沒做（noDayTrade），不算成績。
 
 資料：
 - 注意／處置：處置監獄那兩張表（disposition_jail：證交所直抓＋櫃買鏡像，上市上櫃都有）。
@@ -30,6 +36,7 @@ NOTICE_DAYS = 60       # 讀幾天內的注意紀錄：累積規則最長看 30 
 PUNISH_DAYS = 180      # 處置紀錄往回看幾天：累積只算「最近一次處置公告之後」的注意，所以要知道上一次是哪天公告的
 LATEST_DAYS = 30       # 「公告更新到哪一天」只看最近這麼多天；更舊＝資料斷了，當作沒有
 DAY_TRADE_VALUES = ("yes", "onlybuy", "no")
+BLOCKED_VALUES = ("no", "onlybuy")      # 確定不能先賣當沖（2026-12-05 使用者：做空名單裡這些直接拿掉）
 
 
 def trade_day(as_of: Any) -> str | None:
@@ -258,6 +265,14 @@ def day_trade_of(info: dict[str, Any] | None, disposition: dict[str, Any] | None
     return {"value": value, "why": None, "infoDate": info_date}
 
 
+def _reason(trade: Any) -> str | None:
+    """dayTrade 標示 → 確定不能先賣當沖的原因：why 有寫就用 why（disposition／suspended／shortSuspended），沒寫就用券商的值（no／onlybuy）。
+    不是確定不能的（可以、還不知道）回 None。"""
+    if not isinstance(trade, dict) or trade.get("value") not in BLOCKED_VALUES:
+        return None
+    return trade.get("why") or trade["value"]
+
+
 def build(payload: Any, *, peek: Callable[[str], dict[str, Any] | None] | None = None, active: dict[str, dict[str, Any]] | None = None,
           upcoming: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
     """名單那包資料 → 標示：{"status": "ok", "tradeDay", "notice": {市場: 注意公告更新到哪一天}, "stocks": {代號: {attention?, warn?, disposition?, dayTrade?}}}。
@@ -291,8 +306,49 @@ def build(payload: Any, *, peek: Callable[[str], dict[str, Any] | None] | None =
     return out
 
 
+def blocked(flags: Any, code: Any) -> str | None:
+    """build() 給的標示裡，做空名單上的 code 是不是確定不能現股當沖先賣：是的話回原因，不是、還不確定、標示不是 ok 的都回 None。"""
+    stocks = flags.get("stocks") if isinstance(flags, dict) and flags.get("status") == "ok" else None
+    entry = stocks.get(code) if isinstance(stocks, dict) and isinstance(code, str) else None
+    return _reason(entry.get("dayTrade")) if isinstance(entry, dict) else None
+
+
+def drop_blocked(rows: list[Any], flags: Any) -> tuple[list[Any], list[dict[str, Any]]]:
+    """名單（rows）裡確定不能先賣當沖的拿掉。回 (留下的——名次照順序重排成 1、2、3…, 拿掉的 [{"code","name","rank"（原本的名次）,"reason"}])。
+    rows 本身不動；沒有要拿掉的就原樣回。"""
+    kept: list[Any] = []
+    removed: list[dict[str, Any]] = []
+    for row in rows:
+        why = blocked(flags, row.get("code")) if isinstance(row, dict) else None
+        if why:
+            removed.append({"code": row["code"], "name": row.get("name") or row["code"], "rank": row.get("rank"), "reason": why})
+        else:
+            kept.append(row)
+    if not removed:
+        return rows, []
+    return [{**r, "rank": k} if isinstance(r, dict) and "rank" in r else r for k, r in enumerate(kept, 1)], removed
+
+
+def _not_done(payload: dict[str, Any], removed: list[dict[str, Any]]) -> None:
+    """拿掉的那幾檔：實盤紀錄裡這份名單還在等開盤的那一列，畫面上先寫成沒做（noDayTrade），「等開盤」的數目跟著減。
+    結算的時候 pick_lists.settle() 會照名單要用的那天的狀況正式記。"""
+    live = payload.get("live")
+    if not removed or not isinstance(live, dict) or not isinstance(live.get("rows"), list):
+        return
+    gone = {r["code"] for r in removed}
+    changed = 0
+    for row in live["rows"]:
+        if (isinstance(row, dict) and row.get("side") == "short" and row.get("signal") == payload.get("asOf") and row.get("status") == "pending"
+                and row.get("code") in gone):
+            row["status"], row["reason"] = "skipped", "noDayTrade"
+            changed += 1
+    if changed and isinstance(live.get("waiting"), int):
+        live["waiting"] = max(0, live["waiting"] - changed)
+
+
 def attach(payload: Any) -> Any:
-    """把標示放進 payload["flags"]，回同一個 payload。標示算不出來不能害名單出不來：flags 變成 {"status": "error"}，網站會寫「暫時讀不到」。"""
+    """把標示放進 payload["flags"]，回同一個 payload。標示算不出來不能害名單出不來：flags 變成 {"status": "error"}，網站會寫「暫時讀不到」。
+    標示算得出來：做空名單裡確定不能先賣當沖的拿掉，放在 short.removed（2026-12-05 使用者）；算不出來就不拿（沒有 removed，網站要提醒）。"""
     if not isinstance(payload, dict):
         return payload
     try:
@@ -300,7 +356,35 @@ def attach(payload: Any) -> Any:
     except Exception:  # noqa: BLE001
         logger.exception("每日名單：注意／處置／當沖的標示算不出來")
         payload["flags"] = {"status": "error"}
+        return payload
+    try:
+        short = payload.get("short")
+        if isinstance(short, dict) and isinstance(short.get("picks"), list):
+            short["picks"], short["removed"] = drop_blocked(short["picks"], payload["flags"])
+            _not_done(payload, short["removed"])
+    except Exception:  # noqa: BLE001
+        logger.exception("每日名單：做空名單拿掉不能當沖的股票時出錯")
     return payload
+
+
+def blocked_on(list_date: str, code: str, *, peek: Callable[[str], dict[str, Any] | None] | None = None,
+               active: dict[str, dict[str, Any]] | None = None, upcoming: dict[str, dict[str, Any]] | None = None) -> str | None:
+    """實盤結算用：list_date 那天的做空名單上的 code，在名單要用的那一天（下一個交易日）是不是確定不能現股當沖先賣。
+    是的話回原因（跟 short.removed 的 reason 一樣），不是、還不知道回 None。
+    處置照公告的期間算；券商的資料只認名單那天到要用的那天之間的（更新的那份講的是之後的事，不能拿來說那一天）。
+    peek／active／upcoming 是給測試換掉資料來源用的，平常不用給。"""
+    day = trade_day(list_date)
+    if day is None:
+        return None
+    rows, _ = load_rows({code}, list_date)
+    row = rows.get(code) or {"market": None, "notices": {}, "punishes": []}
+    active = get_disposition_map() if active is None else active
+    upcoming = get_upcoming_map() if upcoming is None else upcoming
+    disposition = disposition_of(row["punishes"], day, [active.get(code), upcoming.get(code)])
+    info = (peek or peek_trading_eligibility)(code)
+    if isinstance(info, dict) and (_iso_day(info.get("infoDate")) or "") > day:
+        info = None
+    return _reason(day_trade_of(info, disposition, row["punishes"], as_of=list_date))
 
 
 def short_list_codes() -> set[str]:
