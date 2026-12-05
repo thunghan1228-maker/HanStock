@@ -390,7 +390,11 @@ def _save_day(rows: list[dict[str, Any]]) -> int:
 # 2026-12-05 日K成交量修正：2026-11-24 全部股票的日K只有正常成交量的 3～30%，而且很多檔開盤價＝收盤價（2330 開 2230 收 2230）——
 # 那天收盤前就把「還沒收齊」的資料寫進 bars_1d，之後 _save_day 是 ON CONFLICT DO NOTHING、這一天又算「收齊」不再重抓，錯的資料就一直留著
 # （成交量副圖那天幾乎是空的、隔天「量增」永遠成立）。這裡加「重抓換掉」：官方量比資料庫的大＝資料庫那筆不完整，整根換成官方的。
-SUSPECT_VOLUME_RATIO = 0.5       # 這天全市場總成交量低於近期中位數的一半，就當成資料不完整
+SUSPECT_LOW_RATIO = 0.25        # 這天的量不到自己前 10 個交易日中位數的 25% ＝ 量異常低
+SUSPECT_DAY_FRAC = 0.10         # 能比較的股票裡量異常低的占比 ≥ 10% ＝ 這天的資料不完整
+SUSPECT_LOOKBACK = 10
+SUSPECT_MIN_MEDIAN = 300        # 前 10 日中位數不到 300 張的冷門股不拿來比（量本來就忽大忽小）
+SUSPECT_MIN_STOCKS = 100        # 當天至少 100 檔能比較才判斷
 REFRESH_TODAY_FROM = datetime_time(16, 30)   # 今天要 16:30 以後才算最終資料（官方 14:00～15:00 才公布）
 _refreshed_days: set[str] = set()   # 這個程序已經重抓過的日子（每天最多重抓一次，不會一直打證交所）
 
@@ -437,24 +441,46 @@ def _upsert_day(rows: list[dict[str, Any]]) -> int:
 
 
 def _suspect_volume_days(start: date, end: date) -> set[date]:
-    """全市場當天總成交量低於這段期間中位數 SUSPECT_VOLUME_RATIO 的日子（收盤前寫進去的不完整日K）。資料不到 8 個交易日就不判斷。"""
+    """收盤前寫進去的不完整日K：這天「成交量不到自己前 10 個交易日中位數 25%」的股票占比 ≥ 10% 就算。
+    （2026-11-24 實測：82 檔裡 41% 的股票量不到 25%、54% 開盤＝收盤；全市場總量只剩 0.65 倍，所以看總量抓不到。
+    正常日子這個占比中位數是 0、90% 的日子 < 2.6%、最高 ~12%。）每天要有 100 檔以上能比較才判斷。"""
     try:
         with get_connection() as connection:
             rows = connection.execute(
                 """
-                SELECT substr(bar_time, 1, 10) AS d, SUM(volume) AS v, COUNT(*) AS n FROM bars_1d
-                WHERE bar_time >= ? AND bar_time < ? || 'z' GROUP BY d
+                SELECT stock_code, substr(bar_time, 1, 10) AS d, volume FROM bars_1d
+                WHERE bar_time >= ? AND bar_time < ? || 'z' ORDER BY stock_code, d
                 """,
-                (start.isoformat(), end.isoformat()),
+                ((start - timedelta(days=21)).isoformat(), end.isoformat()),
             ).fetchall()
     except Exception:  # noqa: BLE001
         return set()
-    totals = {str(row[0]): float(row[1] or 0) for row in rows if int(row[2] or 0) >= TSE_DAY_COMPLETE_MIN}
-    if len(totals) < 8:
-        return set()
-    ordered = sorted(totals.values())
-    median = ordered[len(ordered) // 2]
-    return {date.fromisoformat(day) for day, total in totals.items() if total < median * SUSPECT_VOLUME_RATIO}
+    tested: dict[str, int] = {}
+    low: dict[str, int] = {}
+    series: list[tuple[str, int]] = []
+    current: str | None = None
+
+    def flush() -> None:
+        for i in range(SUSPECT_LOOKBACK, len(series)):
+            median = sorted(v for _, v in series[i - SUSPECT_LOOKBACK:i])[SUSPECT_LOOKBACK // 2]
+            if median < SUSPECT_MIN_MEDIAN:
+                continue
+            day = series[i][0]
+            tested[day] = tested.get(day, 0) + 1
+            if series[i][1] < median * SUSPECT_LOW_RATIO:
+                low[day] = low.get(day, 0) + 1
+
+    for row in rows:
+        code = str(row[0])
+        if code != current:
+            flush()
+            series, current = [], code
+        series.append((str(row[1]), int(row[2] or 0)))
+    flush()
+    return {
+        date.fromisoformat(day) for day, n in tested.items()
+        if n >= SUSPECT_MIN_STOCKS and low.get(day, 0) / n >= SUSPECT_DAY_FRAC and date.fromisoformat(day) >= start
+    }
 
 
 def _refresh_days(dates: list[date], end: date) -> set[date]:
@@ -743,6 +769,12 @@ def download_official_daily_bars(
             })
         elif tpex_error:
             source_failures.append({"date": trade_date.isoformat(), "source": "TPEx", "error": tpex_error})
+        if forced and not tpex_rows:
+            # 重抓的日子：櫃買官方抓不到（被擋）時，上櫃的不完整資料也要換——改用 FinMind 整天的資料（量比資料庫大才會換）
+            try:
+                tpex_rows, _note = _finmind_otc_day(trade_date)
+            except Exception:  # noqa: BLE001
+                tpex_rows = []
         if not tpex_rows:
             otc_unsourced.append(trade_date)  # 櫃買跟 FinMind 都沒給：迴圈結束後用 Yahoo 補缺的代號
         day_rows.extend(tpex_rows)
