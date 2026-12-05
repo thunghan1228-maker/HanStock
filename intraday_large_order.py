@@ -13,7 +13,7 @@ from typing import Any
 from group_strength_store import load_group_strength_history, save_group_strength_snapshot
 from intraday_signal_store import save_intraday_signals
 from main_force_store import compute_holder_strength_pct
-from stock_groups import STOCK_GROUPS
+from stock_groups import STOCK_GROUPS, tick_scan_codes
 
 TW_TZ = timezone(timedelta(hours=8))
 GROUP_LIMIT = max(1, min(50, int(os.getenv("HANSTOCK_INSTANT_LARGE_GROUP_LIMIT", "20"))))
@@ -195,12 +195,18 @@ def _ensure_group_universe_subscriptions(service: Any) -> None:
     排在後面的族群永遠一檔都訂不到——族群涵蓋數量因此長期卡在
     MIN_LIVE_GROUPS門檻之下(例如69個族群裡只有29個有資料)，族群瞬間
     大單/特大買賣單也就跟著整天卡在candidateCount=0。"""
-    codes = list(dict.fromkeys(
-        ticker
-        for group, members in STOCK_GROUPS.items()
-        if group not in EXCLUDED_GROUPS
-        for ticker, _name in members[:GROUP_REPRESENTATIVE_COUNT]
-    ))
+    # 2026-12-05：代表股優先從「有訂逐筆的」成員挑（逐筆名單換過一批，拿掉的 103 檔不再訂）；
+    # 不然這 135 檔代表裡有 24 檔是被拿掉的，加上逐筆名單 581 檔會到 605 檔、超過 586 上限，後面的股票（含新加的）訂不到。
+    # 整個族群的成員都被拿掉（鋰電池、黃金）時，退回挑該族群第 1 檔，讓每個族群至少有一檔即時報價（多訂 2 檔）。
+    scan = tick_scan_codes()
+    codes: list[str] = []
+    for group, members in STOCK_GROUPS.items():
+        if group in EXCLUDED_GROUPS:
+            continue
+        live = [m for m in members if str(m[0]).strip().upper() in scan]
+        for ticker, _name in (live or members)[:GROUP_REPRESENTATIVE_COUNT if live else 1]:
+            if ticker not in codes:
+                codes.append(ticker)
     service.ensure_stock_subscriptions(codes)
 
 

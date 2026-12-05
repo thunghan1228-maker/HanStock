@@ -34,3 +34,20 @@ def test_subscribe_once_uses_tick_scan_codes():
     sent = set(service.ensure_stock_subscriptions.call_args[0][0])
     assert sent == set(stock_groups.tick_scan_codes())
     assert out["requested"] == len(stock_groups.tick_scan_codes())
+
+
+def test_group_representatives_do_not_blow_the_subscription_cap():
+    """本地族群排名備援的代表股（每族群 2 檔）優先挑有逐筆的；整族都被拿掉的族群只退回挑 1 檔。
+    代表股＋逐筆名單加起來不能超過 586 上限（以前代表股裡有 24 檔是被拿掉的，會到 605 檔）。"""
+    import intraday_large_order
+
+    service = MagicMock()
+    intraday_large_order._ensure_group_universe_subscriptions(service)
+    sent = set(service.ensure_stock_subscriptions.call_args[0][0])
+    scan = stock_groups.tick_scan_codes()
+    outside = sent - scan
+    empty_groups = [g for g, m in stock_groups.STOCK_GROUPS.items()
+                    if g not in intraday_large_order.EXCLUDED_GROUPS and not any(str(c).strip().upper() in scan for c, _ in m)]
+    assert sorted(empty_groups) == ["鋰電池", "黃金"]
+    assert len(outside) == len(empty_groups), "scan 以外的代表股只能是整族被拿掉的族群退回挑的那 1 檔"
+    assert len(scan | sent) <= TICK_LIMIT - 3
