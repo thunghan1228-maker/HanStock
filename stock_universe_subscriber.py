@@ -51,9 +51,9 @@ def subscribe_once(service=None) -> dict:
         service = get_quote_service()
     if not bool(getattr(getattr(service, "state", None), "logged_in", False)):
         return {"skipped": "shioaji_not_ready"}
-    from stock_groups import industry_group_codes
+    from stock_groups import tick_scan_codes
 
-    codes = sorted(industry_group_codes())
+    codes = sorted(tick_scan_codes())   # 2026-12-05：族群股扣掉冷門的、加上 XQ 細產業新增的（stock_groups.TICK_DROP_CODES／TICK_ADD_CODES）
     result = service.ensure_stock_subscriptions(codes)
     failed = result.get("failed") or {}
     return {

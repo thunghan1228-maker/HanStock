@@ -25,7 +25,7 @@ from main_force_store import (
 )
 from main_force_backfill_jobs import list_main_force_backfill_jobs, prune_pending_backfill_jobs, queue_backfill_for_all_group_stocks, request_main_force_backfill
 from disposition_stocks import disposition_status, get_disposition_map, start_disposition_collector
-from stock_groups import industry_group_codes
+from stock_groups import industry_group_codes, tick_scan_codes
 from brew_launch_history import (
     PREOPEN_FROM_MINUTE,
     _preopen_window,
@@ -854,7 +854,7 @@ def get_main_force_ranking(
         date = datetime.now(TW_TZ).strftime("%Y-%m-%d")
     # 只排 55 個一般族群裡的股票：收集器也會追蹤開過圖的 ETF 等族群外的代號，使用者 2026-09-23
     # 要求排行不要出現 ETF；2026-09-24 再要求只看 67 個族群（股期標的清單不算）。
-    codes = industry_group_codes()
+    codes = tick_scan_codes()   # 2026-12-05：有逐筆的族群股＋XQ 細產業新增的（stock_groups.TICK_ADD_CODES）
     ranking = load_main_force_ranking(date, interval=interval, limit=limit, codes=codes)
     held_from = None
     if not trade_date and not ranking:
@@ -893,7 +893,7 @@ def get_holder_timeline(
             raise HTTPException(status_code=422, detail="trade_date 必須是 YYYY-MM-DD") from exc
     else:
         date = datetime.now(TW_TZ).strftime("%Y-%m-%d")
-    codes = industry_group_codes()
+    codes = tick_scan_codes()
     stocks = load_holder_timeline(date, interval=interval, codes=codes)
     held_from = None
     if not trade_date and not stocks:
