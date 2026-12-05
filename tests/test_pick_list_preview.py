@@ -22,6 +22,7 @@ from test_pick_lists import idx_rows, long_base, short_base
 
 DAY = "2026-04-24"            # long_base()／short_base() 的最後一天（週五）：當成「今天」
 YDAY = "2026-04-23"
+DBY = "2026-04-22"             # 昨天的前一個交易日
 GROUPS = {"強勢": ["1001", "1002", "1003"]}
 NAMES = {"1001": "甲", "1002": "乙", "1003": "丙", "2222": "空"}
 
@@ -359,8 +360,13 @@ class RunPreviewTests(DbCase):
                                    [(d + "T00:00:00",) for d in dates[-40:-1]])
             connection.executemany("INSERT INTO bars_1d (stock_code, bar_time, open, high, low, close, volume) VALUES ('7003', ?, 10, 10, 10, 10, 100)",
                                    [(d + "T00:00:00",) for d in dates[-30:]])
-        got = module._load_series(["1001", "7001", "7002", "7003"], dates[0], YDAY, ({}, set()), ({}, set()))
+        flat = {"date": DAY, "time": "13:10:02", "open": 10, "high": 10, "low": 10, "close": 10, "volume": 100, "prevClose": 10}
+        live = {"1001": self.live["1001"], "7001": flat, "7002": flat, "7003": flat}
+        got: dict = {}
+        for batch, _skipped in module._load_today(["1001", "7001", "7002", "7003"], dates[0], YDAY, DAY, live, 1.0, ({}, set()), ({}, set())):
+            got.update(batch)
         self.assertEqual(sorted(got), ["1001", "7003"])
+        self.assertEqual({s.dates[-1] for s in got.values()}, {DAY})          # 讀出來就已經接上今天那一根
 
     def test_no_index_value_is_skipped_and_nothing_is_stored(self) -> None:
         result = self.run_preview(taiex=None)
@@ -592,8 +598,11 @@ class StepTests(unittest.TestCase):
     def setUp(self) -> None:
         self.calls: list[datetime] = []
         self.results: list[dict] = []
+        self.took = 0.0               # 假裝每一次嘗試花了幾秒（抓全市場報價）
+        self.mono = 1000.0
         self.patches = [patch.object(module, "run_preview", side_effect=self.fake_run), patch.object(module, "load_preview", return_value=None),
-                        patch.dict(module._state, {"lastRun": None, "lastError": None})]
+                        patch.dict(module._state, {"lastRun": None, "lastError": None}),
+                        patch.object(module, "_tick", create=True, side_effect=lambda: self.mono)]
         for p in self.patches:
             p.start()
 
@@ -603,6 +612,7 @@ class StepTests(unittest.TestCase):
 
     def fake_run(self, *, now: datetime) -> dict:
         self.calls.append(now)
+        self.mono += self.took
         result = self.results.pop(0) if self.results else {"date": now.date().isoformat(), "quotes": 1800}
         if isinstance(result, Exception):
             raise result
@@ -655,6 +665,43 @@ class StepTests(unittest.TestCase):
         self.assertEqual((module.MAX_TRIES, len(self.calls)), (5, 5))
         self.assertTrue(module._state["lastRun"]["gaveUp"])
         self.assertEqual([t.strftime("%H:%M:%S") for t in self.calls], ["13:10:00", "13:10:50", "13:12:20", "13:14:40", "13:17:40"])
+
+    def test_the_wait_before_a_retry_starts_when_the_failed_try_ended(self) -> None:
+        # 2026-12-05 複查：證交所慢的時候，沒算成的那一次自己就要一兩分鐘。等待如果從「開始」起算，45 秒早就過了，
+        # 等於一次接一次連著重抓全市場報價——要從那一次「結束」起算
+        self.results = [{"date": DAY, "skipped": "報價不夠"}] * 2
+        self.took = 100.0
+        memo: dict = {}
+        module.step(self.at("13:10:00"), memo)            # 13:11:40 才結束
+        module.step(self.at("13:12:24"), memo)            # 結束後 44 秒：還不能試
+        self.assertEqual(len(self.calls), 1)
+        module.step(self.at("13:12:25"), memo)            # 結束後 45 秒
+        self.assertEqual(len(self.calls), 2)
+
+    def test_no_retry_starts_from_1318_on(self) -> None:
+        # 重試最晚 13:18 前開始：再晚會跟飆股雷達 13:20 那一輪撞在一起（兩邊同時抓全市場報價）。
+        # 每次花 100 秒：13:10:00 → 等 45 秒 → 13:12:30 → 等 90 秒 → 13:15:40 → 再等 135 秒就過 13:18 了，不試第 4 次
+        self.results = [{"date": DAY, "skipped": "報價不夠"}] * 20
+        self.took = 100.0
+        memo: dict = {}
+        clock = self.at("13:10:00")
+        while clock < self.at("13:30:00"):
+            module.step(clock, memo)
+            clock += timedelta(seconds=10)
+        self.assertEqual([t.strftime("%H:%M:%S") for t in self.calls], ["13:10:00", "13:12:30", "13:15:40"])
+        # 不會再試了就馬上說（gaveUp）：網頁改顯示「今天沒算出來」，不用空等到 13:25
+        self.assertEqual((module._state["lastRun"]["tries"], module._state["lastRun"]["gaveUp"]), (3, True))
+
+    def test_a_first_try_late_in_the_window_is_still_made_but_not_retried(self) -> None:
+        # 13:18 以後才第一次算（例如剛好重開機）：照算一次；沒算成就不再試
+        self.results = [{"date": DAY, "skipped": "報價不夠"}] * 5
+        memo: dict = {}
+        clock = self.at("13:19:00")
+        while clock < self.at("13:30:00"):
+            module.step(clock, memo)
+            clock += timedelta(seconds=10)
+        self.assertEqual([t.strftime("%H:%M:%S") for t in self.calls], ["13:19:00"])
+        self.assertTrue(module._state["lastRun"]["gaveUp"])
 
     def test_the_next_trading_day_starts_fresh(self) -> None:
         self.results = [{"date": DAY, "skipped": "報價不夠"}] * module.MAX_TRIES
@@ -901,3 +948,182 @@ class AttachTests(DbCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MarginArrivalTests(unittest.TestCase):
+    """2026-12-05 複查：預告沿用「前一天」的券資比，可是前一天的融資融券表也可能還沒到齊（上市、上櫃分開進來，鏡像排程漏跑過）。
+    要照收盤名單同一條規則看前一天的到了沒：這檔前天有、昨天沒有＝還沒到，不能當成 0%；卡片要知道這次有沒有真的篩過。"""
+
+    def marginable(self, series: dict[str, sm.StockSeries], *, arrived: tuple[str, ...], short: int = 10) -> None:
+        """每一檔前天都有融資融券資料；arrived 這幾檔昨天也有（其他的＝昨天的還沒到）。昨天的表本身有東西（別檔的）。"""
+        for code, s in series.items():
+            has = code in arrived
+            s.margin = {DBY: 100, **({YDAY: 100} if has else {})}
+            s.short = {DBY: short, **({YDAY: short} if has else {})}
+            s.margin_days, s.short_days = {DBY, YDAY}, {DBY, YDAY}
+
+    def test_a_row_missing_yesterday_but_there_the_day_before_is_not_read_as_zero(self) -> None:
+        hist, bar = split(short_base()[0])
+        self.marginable({"1234": hist}, arrived=(), short=46)
+        s = module.with_today({"1234": hist}, {"1234": bar}, DAY, YDAY)[0]["1234"]
+        self.assertIsNone(pl.short_ratio_at(s, len(s.dates) - 1))
+
+    def test_a_row_there_on_both_days_is_carried_as_before(self) -> None:
+        hist, bar = split(short_base()[0])
+        self.marginable({"1234": hist}, arrived=("1234",), short=25)
+        s = module.with_today({"1234": hist}, {"1234": bar}, DAY, YDAY)[0]["1234"]
+        self.assertEqual(pl.short_ratio_at(s, len(s.dates) - 1), 25.0)
+
+    def test_the_preview_says_the_ratio_was_checked_when_yesterdays_table_is_all_there(self) -> None:
+        series, live = universe()
+        self.marginable(series, arrived=("1001", "1002", "1003", "2222"))
+        got = preview(series, live, 1921.0, above=False)["short"]
+        self.assertEqual((got["ratioChecked"], codes(got["picks"]), got["picks"][0]["why"]["shortRatio"]), (True, ["2222"], 10.0))
+
+    def test_the_preview_says_it_was_not_checked_when_yesterdays_table_is_only_partly_there(self) -> None:
+        # 四檔裡只有一檔昨天的到了：2222 的券資比看不出來——照樣列（跟收盤名單一樣），可是不寫 0%，而且整份標成「沒篩過」
+        series, live = universe()
+        self.marginable(series, arrived=("1001",), short=46)
+        got = preview(series, live, 1921.0, above=False)["short"]
+        self.assertEqual((got["ratioChecked"], codes(got["picks"])), (False, ["2222"]))
+        self.assertIsNone(got["picks"][0]["why"]["shortRatio"])
+
+    def test_the_preview_says_it_was_not_checked_when_yesterdays_table_is_missing(self) -> None:
+        series, live = universe()
+        for s in series.values():
+            s.margin, s.short, s.margin_days, s.short_days = {DBY: 100}, {DBY: 46}, {DBY}, {DBY}
+        got = preview(series, live, 1921.0, above=False)["short"]
+        self.assertEqual((got["ratioChecked"], codes(got["picks"])), (False, ["2222"]))
+        self.assertIsNone(got["picks"][0]["why"]["shortRatio"])
+
+    def test_with_no_margin_data_at_all_it_was_not_checked(self) -> None:
+        series, live = universe()
+        self.assertIs(preview(series, live, 1921.0, above=False)["short"]["ratioChecked"], False)
+
+    def test_stocks_read_in_later_batches_count_towards_whether_the_table_arrived(self) -> None:
+        series, live = universe()
+        self.marginable(series, arrived=("1001", "1002", "1003", "2222"))
+        batch = {}
+        for k in range(7):
+            hist, quote = split(short_base()[0], code=f"300{k}")
+            live[f"300{k}"] = quote
+            batch[f"300{k}"] = hist
+        self.marginable(batch, arrived=())                  # 後面那一批（其他股票）昨天的都還沒到：4 ÷ 11，不算到齊
+        self.assertIs(preview(series, live, 1921.0, above=False, more=iter([batch]))["short"]["ratioChecked"], False)
+        self.marginable(batch, arrived=tuple(batch))
+        self.assertIs(preview(series, live, 1921.0, above=False, more=iter([batch]))["short"]["ratioChecked"], True)
+
+    def test_the_candidates_listed_close_to_the_line_carry_the_same_flag(self) -> None:
+        series, live = universe()
+        self.marginable(series, arrived=("1001",))
+        got = preview(series, live, 1075.0)["short"]        # 月線上、離月線很近：做空候選
+        self.assertEqual((got["ratioChecked"], codes(got["alt"])), (False, ["2222"]))
+
+
+class RunPreviewMarginTests(DbCase):
+    """真的從資料庫讀的時候：融資融券表要連前幾天的一起讀，才分得出「昨天的還沒到」跟「本來就不能融資融券」。"""
+
+    def margins(self, rows: list[tuple[str, str, int, int]]) -> None:
+        """rows＝[(日期, 代號, 融資餘額, 融券餘額)]"""
+        with database.get_connection() as connection:
+            sm._schema(connection)
+            connection.executemany("INSERT OR REPLACE INTO model_margin_daily (trade_date, stock_code, balance) VALUES (?, ?, ?)", [(d, c, m) for d, c, m, _s in rows])
+            connection.executemany("INSERT OR REPLACE INTO model_short_daily (trade_date, stock_code, balance) VALUES (?, ?, ?)", [(d, c, sh) for d, c, _m, sh in rows])
+
+    def short_side(self) -> dict:
+        return self.run_preview(taiex=900.0, store=False)["preview"]["short"]
+
+    def test_a_row_that_has_not_arrived_yesterday_is_not_taken_for_zero(self) -> None:
+        both = [(d, c, 100, 10) for d in (DBY, YDAY) for c in ("1001", "1002", "1003")]
+        self.margins(both + [(DBY, "2222", 100, 46)])        # 2222 前天券資比 46%，昨天的還沒到
+        got = self.short_side()
+        self.assertEqual((got["ratioChecked"], codes(got["picks"])), (False, ["2222"]))
+        self.assertIsNone(got["picks"][0]["why"]["shortRatio"])
+
+    def test_with_yesterdays_rows_in_the_30_percent_rule_is_applied(self) -> None:
+        self.margins([(d, c, 100, 10) for d in (DBY, YDAY) for c in ("1001", "1002", "1003")] + [(DBY, "2222", 100, 20), (YDAY, "2222", 100, 31)])
+        got = self.short_side()
+        self.assertEqual((got["ratioChecked"], got["picks"]), (True, []))
+
+    def test_a_stock_that_was_never_marginable_is_still_zero(self) -> None:
+        self.margins([(d, c, 100, 10) for d in (DBY, YDAY) for c in ("1001", "1002", "1003")])      # 2222 兩天都沒有：本來就不能融資融券
+        got = self.short_side()
+        self.assertEqual((got["ratioChecked"], codes(got["picks"]), got["picks"][0]["why"]["shortRatio"]), (True, ["2222"], 0.0))
+
+
+class LoadTests(DbCase):
+    """2026-12-05 複查：13:10 是盤中，這一段計算不能比需要的重。"""
+
+    def test_each_stock_series_is_built_only_once(self) -> None:
+        # 原本每一檔先建一次（到昨天的日K）、接上今天那一根再建一次，均線那些全部算兩遍
+        built: list[str] = []
+        real = sm.StockSeries
+
+        class Counting(real):
+            def __init__(self, code, *args, **kwargs):
+                built.append(code)
+                super().__init__(code, *args, **kwargs)
+
+        with patch.object(sm, "StockSeries", Counting):
+            result = self.run_preview(taiex=900.0, store=False)
+        self.assertEqual((result["short"], sorted(built)), (1, ["1001", "1002", "1003", "2222"]))
+
+    def test_bars_are_read_a_few_stocks_at_a_time_with_a_pause_before_each_batch(self) -> None:
+        # 一次讀太多檔，資料庫那一下會佔住 CPU 幾十毫秒，盤中報價的請求只能等；一批少一點、每批之前停一下讓別人先跑
+        from heilong_backtest import _load_bars as real_load
+
+        sizes: list[int] = []
+        pauses: list[float] = []
+
+        def load(codes, **kwargs):
+            sizes.append(len(codes))
+            return real_load(codes, **kwargs)
+
+        with patch.object(module, "LOAD_CHUNK", 2, create=True), patch("heilong_backtest._load_bars", side_effect=load), \
+             patch.object(module.time, "sleep", side_effect=pauses.append):
+            result = self.run_preview(taiex=900.0, store=False)
+        self.assertEqual((result["short"], sizes), (1, [2, 1, 1]))          # 有族群的三檔分兩批；其他股票一檔
+        self.assertEqual(pauses, [module.PAUSE_SECONDS] * 3)
+        self.assertLessEqual(module.LOAD_CHUNK, 50)
+
+    def test_the_other_stocks_are_not_read_when_no_short_list_is_needed(self) -> None:
+        from heilong_backtest import _load_bars as real_load
+
+        sizes: list[int] = []
+
+        def load(codes, **kwargs):
+            sizes.append(len(codes))
+            return real_load(codes, **kwargs)
+
+        with patch("heilong_backtest._load_bars", side_effect=load):
+            self.run_preview(store=False)                   # 月線上、離月線不近
+        self.assertEqual(sizes, [3])
+
+
+class QuoteTimeTests(DbCase):
+    """2026-12-05 複查：卡片上寫「用幾點幾分的報價」，要寫真的讀到報價的時間。"""
+
+    def slow(self, seconds: float, at: str, **kwargs) -> dict:
+        tick = [1000.0]
+
+        def live(universe):
+            tick[0] += seconds                              # 抓全市場報價花了這麼久
+            return {c: q for c, q in self.live.items() if c in universe}
+
+        with patch.object(module, "_tick", create=True, side_effect=lambda: tick[0]):
+            return module.run_preview(now=datetime.fromisoformat(f"{DAY}T{at}+08:00"), live=live, taiex=lambda day: 1079.0, min_quotes=2, **kwargs)
+
+    def test_the_time_shown_is_when_the_quotes_were_read_not_when_the_fetch_began(self) -> None:
+        self.slow(125.0, "13:10:20")
+        got = module.load_preview(DAY)
+        self.assertEqual((got["at"], got["computedAt"]), ("13:12", f"{DAY}T13:12:25+08:00"))
+
+    def test_quotes_read_after_1325_are_not_stored(self) -> None:
+        # 開始抓的時候還沒 13:25、讀到的時候已經進了收盤前的集合競價：那不是「盤中現在的價」，不存
+        result = self.slow(20.0, "13:24:50")
+        self.assertIn("13:25", result["skipped"])
+        self.assertIsNone(module.load_preview(DAY))
+
+    def test_a_dry_run_reports_the_time_too_but_is_not_tied_to_the_window(self) -> None:
+        result = self.slow(20.0, "13:24:50", store=False)
+        self.assertEqual((result["at"], result["stored"]), ("13:25", False))

@@ -1024,6 +1024,19 @@ def run_collect(*, days: int | None = None) -> dict[str, Any]:
         return {"error": str(exc)}
 
 
+def in_quiet_hours(now: datetime) -> bool:
+    """交易日盤中（08:45～13:35）：這段時間不抓公告，不跟盤中報價搶。now 是台北時間。"""
+    return is_trading_day(now.date()) and QUIET_START <= now.hour * 60 + now.minute <= QUIET_END
+
+
+def collect_on_request(now: datetime | None = None, *, days: int | None = None, force: bool = False) -> dict[str, Any]:
+    """有人來戳「馬上抓一次」（上櫃鏡像推完會戳，也可以手動）。交易日盤中不抓，回 {"status": "quiet", "reason"}；force＝照抓。
+    2026-12-05 複查：GitHub 的排程常常晚到，早上 07:35 那一次如果拖到開盤後才跑，一戳就在盤中抓、沒拿到新鏡像還會連戳好幾次。"""
+    if not force and in_quiet_hours(now or _now()):
+        return {"status": "quiet", "reason": "交易日盤中（08:45～13:35）不抓公告，收盤後會自己補抓"}
+    return {"status": "ok", "result": run_collect(days=days)}
+
+
 def collect_due(now: datetime, last: datetime | None) -> bool:
     """背景排程這一輪（每 POLL_SECONDS 秒問一次）要不要抓。last＝上一次開始抓的時間。
     交易日 17:20～22:00（公告時段）每一輪都抓；交易日 08:45～13:35（盤中）不抓；其他時間離上一次滿一小時才抓。"""

@@ -587,5 +587,32 @@ class BacktestTests(unittest.TestCase):
         self.assertEqual(pl.run_backtest({"1001": flat("1001")}, [], None, side="long"), {"trades": [], "picks": {}})
 
 
+class MarginCountTests(unittest.TestCase):
+    """融資融券表到齊了沒，拆成「數」跟「判斷」兩步：尾盤預告是一批一批看的，要把每一批數到的加起來再判斷（2026-12-05）。"""
+
+    def one(self, code: str, margin_days: tuple[str, ...]) -> sm.StockSeries:
+        s = short_base()[0]
+        s.code = code
+        s.margin = {d: 100 for d in margin_days}
+        s.short = {d: 10 for d in margin_days}
+        return s
+
+    def test_counts_the_stocks_with_a_row_the_day_before_and_how_many_of_them_have_one_that_day(self) -> None:
+        until, before = short_base()[0].dates[-1], short_base()[0].dates[-2]
+        series = {"A": self.one("A", (before, until)), "B": self.one("B", (before,)), "C": self.one("C", ()), "D": self.one("D", (until,))}
+        self.assertEqual(pl.margin_counts(series, until), (2, 1))          # 前一天有的：A、B；其中那天也有的：A
+        self.assertIs(pl.margin_arrived(series, until), False)
+
+    def test_the_day_can_be_followed_by_a_later_bar(self) -> None:
+        # 尾盤預告的日K 後面多接了今天那一根：要看的還是 until（前一個交易日）那天
+        dates = short_base()[0].dates
+        series = {"A": self.one("A", (dates[-3], dates[-2])), "B": self.one("B", (dates[-3],))}
+        self.assertEqual(pl.margin_counts(series, dates[-2]), (2, 1))
+        self.assertEqual(pl.margin_counts(series, "2000-01-01"), (0, 0))   # 沒有那一天的日K：不算
+
+    def test_enough_means_at_least_the_set_share_and_never_with_nothing_to_compare(self) -> None:
+        self.assertEqual([pl.margin_enough(10, 9), pl.margin_enough(10, 8), pl.margin_enough(0, 0)], [True, False, False])
+
+
 if __name__ == "__main__":
     unittest.main()

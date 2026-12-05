@@ -381,3 +381,52 @@ class CollectScheduleTests(unittest.TestCase):
                 module._loop()
         # 週六 09:00 啟動先抓一次，之後每 15 分鐘醒來一次、滿一小時才再抓：10:00、11:00
         self.assertEqual([t.strftime("%H:%M") for t in collected], ["09:00", "10:00", "11:00"])
+
+
+class CollectOnRequestTests(unittest.TestCase):
+    """有人來戳「馬上抓一次」（上櫃鏡像推完會戳）。2026-12-05 複查：GitHub 的排程常常晚到，早上 07:35 那一次如果拖到開盤後才跑，
+    一戳就在盤中抓、還會連戳好幾次——盤中一律不抓，除非明講要（force）。"""
+
+    def at(self, text: str) -> datetime:
+        return datetime.fromisoformat(text + "+08:00")
+
+    def poke(self, now: str, **kwargs):
+        with patch.object(module, "run_collect", return_value={"notices": 1}) as run:
+            got = module.collect_on_request(self.at(now), **kwargs)
+        return got, run
+
+    def test_a_poke_while_the_market_is_open_does_not_collect(self) -> None:
+        for clock in ("08:45:00", "09:30:00", "13:10:00", "13:35:00"):
+            got, run = self.poke(f"2026-12-07T{clock}")                    # 週一
+            run.assert_not_called()
+            self.assertEqual(got["status"], "quiet", clock)
+            self.assertIn("盤中", got["reason"])
+
+    def test_a_poke_outside_the_session_collects(self) -> None:
+        for now in ("2026-12-07T07:40:00", "2026-12-07T13:36:00", "2026-12-07T21:50:00", "2026-12-05T10:10:00", "2027-01-01T10:00:00"):
+            got, run = self.poke(now)
+            run.assert_called_once_with(days=None)
+            self.assertEqual(got, {"status": "ok", "result": {"notices": 1}}, now)
+
+    def test_force_collects_even_while_the_market_is_open(self) -> None:
+        got, run = self.poke("2026-12-07T09:30:00", force=True, days=30)
+        run.assert_called_once_with(days=30)
+        self.assertEqual(got["status"], "ok")
+
+    def test_the_route_passes_days_and_force_through(self) -> None:
+        from fastapi.testclient import TestClient
+
+        import persistent_app
+
+        calls: list[dict] = []
+
+        def fake(**kwargs):
+            calls.append(kwargs)
+            return {"status": "quiet", "reason": "x"}
+
+        with patch.object(persistent_app, "jail_collect_on_request", side_effect=fake):
+            client = TestClient(persistent_app.app)
+            self.assertEqual(client.post("/api/hub/jail/collect").json(), {"status": "quiet", "reason": "x"})
+            client.post("/api/hub/jail/collect?days=30&force=1")
+        self.assertEqual(calls, [{"days": None, "force": False}, {"days": 30, "force": True}])
+

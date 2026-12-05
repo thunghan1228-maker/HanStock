@@ -174,17 +174,31 @@ def short_ratio_at(s: StockSeries, i: int) -> float | None:
     return ratio
 
 
-def margin_arrived(series: dict[str, StockSeries], until: str) -> bool:
-    """until 那天的融資融券資料到齊了沒（到齊了，做空名單的「券資比 30% 以下」才算真的篩過）。
-    看前一個交易日有資料的股票裡，今天也有資料的比例；前一天完全沒有資料就當還沒到。"""
+def margin_counts(series: dict[str, StockSeries], until: str) -> tuple[int, int]:
+    """(前一根日K 那天有融資融券資料的股票有幾檔, 其中 until 那天也有的有幾檔)。
+    2026-12-05 拆出來：尾盤預告是一批一批看的，要把每一批數到的加起來再判斷；它的日K 後面還多接了今天那一根，
+    所以從後面往回找 until 那一根（收盤名單的最後一根就是 until，不會多找）。"""
     had = have = 0
     for s in series.values():
         i = len(s.dates) - 1
+        while i >= 0 and s.dates[i] > until:
+            i -= 1
         if i < 1 or s.dates[i] != until or not _margin_row(s, s.dates[i - 1]):
             continue
         had += 1
         have += _margin_row(s, until)
+    return had, have
+
+
+def margin_enough(had: int, have: int) -> bool:
+    """數出來的夠不夠算「到齊了」；前一天完全沒有資料可以比就當還沒到。"""
     return had > 0 and have >= had * MARGIN_ARRIVED_SHARE
+
+
+def margin_arrived(series: dict[str, StockSeries], until: str) -> bool:
+    """until 那天的融資融券資料到齊了沒（到齊了，做空名單的「券資比 30% 以下」才算真的篩過）。
+    看前一個交易日有資料的股票裡，今天也有資料的比例；前一天完全沒有資料就當還沒到。"""
+    return margin_enough(*margin_counts(series, until))
 
 
 def short_signal(s: StockSeries, i: int, market: dict[str, bool] | None) -> dict[str, Any] | None:
