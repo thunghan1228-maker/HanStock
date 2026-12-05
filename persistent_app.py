@@ -56,7 +56,7 @@ from turnover_rank import turnover_rank as turnover_rank_payload, turnover_watch
 from daytrade_rank import collector_status as daytrade_collector_status, daytrade_rank as daytrade_rank_payload, run_collect as run_daytrade_collect, start_daytrade_collector
 from margin_maintenance import collector_status as margin_maintenance_status, payload as margin_maintenance_payload, start_margin_maintenance_collector
 from stock_futures_rank import collector_status as stock_futures_status, payload as stock_futures_payload, run_collect as run_stock_futures_collect, start_stock_futures_collector
-from disposition_jail import build_payload as jail_payload, collector_status as jail_status, run_collect as jail_run_collect
+from disposition_jail import build_payload as jail_payload, collect_on_request as jail_collect_on_request, collector_status as jail_status
 from disposition_jail import start_jail_collector, stock_detail as jail_stock_detail
 from revenue_rank import build_payload as revenue_payload, collector_status as revenue_status, run_collect as revenue_run_collect
 from revenue_rank import start_revenue_collector, stock_detail as revenue_stock_detail
@@ -2063,9 +2063,10 @@ def get_jail_status() -> dict[str, Any]:
 
 
 @app.post("/api/hub/jail/collect")
-def post_jail_collect(days: int | None = Query(None, ge=1, le=400)) -> dict[str, Any]:
-    """馬上抓一次（上櫃鏡像推完會戳這裡）；days＝往回抓幾天（不給：第一次 150 天、之後 10 天）。"""
-    return {"status": "ok", "result": jail_run_collect(days=days)}
+def post_jail_collect(days: int | None = Query(None, ge=1, le=400), force: bool = Query(False)) -> dict[str, Any]:
+    """馬上抓一次（上櫃鏡像推完會戳這裡）；days＝往回抓幾天（不給：第一次 150 天、之後 10 天）。
+    交易日盤中（08:45～13:35）不抓、回 status="quiet"（2026-12-05：鏡像的排程晚到開盤後才戳的時候，不能在盤中抓）；真的要抓就 force=1。"""
+    return jail_collect_on_request(days=days, force=force)
 
 
 @app.get("/api/hub/revenue")
