@@ -439,7 +439,8 @@ def _compare(previewed: list[dict[str, Any]], final: list[dict[str, Any]]) -> di
 
 def preview_view(payload: Any, preview: Any, now: datetime) -> dict[str, Any] | None:
     """名單那包資料（payload）回應時要帶的預告；沒有要帶的回 None。
-    - 預告那天的正式名單還沒出來（名單還是前一天的、或還在等加權指數）：整份預告（state="ahead"），外加這幾檔的注意／處置／當沖標示。
+    - 預告那天的正式名單還沒出來（名單還是前一天的、或還在等加權指數）：整份預告（state="ahead"），外加這幾檔的注意／處置／當沖標示；
+      做空和做空候選裡確定不能當沖的拿掉，放在 short.removed／short.altRemoved（2026-12-05 使用者）。
       過了那份名單本來該定案的時間（下一個平日 08:30）就不再拿出來。
     - 正式名單出來了（同一天）：只給對照（state="settled"）：預告的幾檔後來在不在正式名單上、大盤燈號有沒有翻邊。
     - 正式名單比預告新：不帶。"""
@@ -456,10 +457,11 @@ def preview_view(payload: Any, preview: Any, now: datetime) -> dict[str, Any] | 
         final_long = payload.get("long") if isinstance(payload.get("long"), dict) else {}
         final_short = payload.get("short") if isinstance(payload.get("short"), dict) else {}
         final_market = payload.get("market") if isinstance(payload.get("market"), dict) else {}
+        gone = {r["code"] for r in _rows(final_short.get("removed"))}          # 正式名單因為不能當沖拿掉的：不算「後來沒選到」
         return {"state": "settled", "date": day, "at": preview.get("at") or AT_TEXT,
                 "marketSame": final_market.get("above") == preview["market"].get("above"),
                 "long": _compare(_rows(long_side.get("picks")), _rows(final_long.get("picks"))),
-                "short": _compare(_rows(short_side.get("picks")), _rows(final_short.get("picks")))}
+                "short": _compare([r for r in _rows(short_side.get("picks")) if r["code"] not in gone], _rows(final_short.get("picks")))}
     try:
         if PL._taipei(now) >= PL.freeze_time(day):
             return None
@@ -471,7 +473,12 @@ def preview_view(payload: Any, preview: Any, now: datetime) -> dict[str, Any] | 
     except Exception:  # noqa: BLE001  標示算不出來不能害預告出不來
         logger.exception("尾盤預告：注意／處置／當沖的標示算不出來")
         flags = {"status": "error"}
-    return {"state": "ahead", **preview, "flags": flags}
+    short = dict(short_side)
+    if flags.get("status") == "ok":                    # 2026-12-05 使用者：做空裡確定不能當沖的拿掉（預告的做空、離月線很近時的候選都是）
+        for key, out in (("picks", "removed"), ("alt", "altRemoved")):
+            if isinstance(short.get(key), list):
+                short[key], short[out] = pick_list_flags.drop_blocked(short[key], flags)
+    return {"state": "ahead", **preview, "short": short, "flags": flags}
 
 
 def notice_view(payload: Any, now: datetime) -> dict[str, Any] | None:

@@ -767,6 +767,39 @@ class ViewTests(unittest.TestCase):
             got = module.preview_view(final_list(YDAY), stored(), self.AFTERNOON)
         self.assertEqual((got["state"], got["flags"]), ("ahead", {"status": "error"}))
 
+    # ---- 2026-12-05 使用者：做空名單裡「不能當沖／處置中」的直接拿掉——預告也一樣 ----
+    BLOCKED = {"status": "ok", "tradeDay": "2026-04-27", "notice": {},
+               "stocks": {"2222": {"dayTrade": {"value": "no", "why": "disposition", "infoDate": DAY}},
+                          "1002": {"dayTrade": {"value": "onlybuy", "why": "shortSuspended", "infoDate": DAY}},
+                          "1003": {"dayTrade": {"value": None, "why": "stale", "infoDate": YDAY, "broker": "no"}}}}
+
+    def test_the_preview_takes_blocked_shorts_off_too(self) -> None:
+        preview = stored(above=False, long=(), short=("1001", "2222", "1003"))
+        with patch.object(module.pick_list_flags, "build", return_value=self.BLOCKED):
+            got = module.preview_view(final_list(YDAY), preview, self.AFTERNOON)
+        self.assertEqual([(r["code"], r["rank"]) for r in got["short"]["picks"]], [("1001", 1), ("1003", 2)])      # 1003 還不確定：照列
+        self.assertEqual(got["short"]["removed"], [{"code": "2222", "name": "空", "rank": 2, "reason": "disposition"}])
+        self.assertEqual(codes(preview["short"]["picks"]), ["1001", "2222", "1003"])                               # 存著的那份不動
+
+    def test_the_candidates_close_to_the_line_are_cleaned_the_same_way(self) -> None:
+        with patch.object(module.pick_list_flags, "build", return_value=self.BLOCKED):
+            got = module.preview_view(final_list(YDAY), stored(long=("1001",), alt=("1002", "1003")), self.AFTERNOON)
+        self.assertEqual((codes(got["short"]["alt"]), got["short"]["removed"]), (["1003"], []))
+        self.assertEqual(got["short"]["altRemoved"], [{"code": "1002", "name": "乙", "rank": 1, "reason": "shortSuspended"}])
+        self.assertEqual(codes(got["long"]["picks"]), ["1001"])                                                     # 做多不動
+
+    def test_nothing_is_taken_off_the_preview_when_the_labels_are_unreadable(self) -> None:
+        with patch.object(module.pick_list_flags, "build", side_effect=RuntimeError("boom")):
+            got = module.preview_view(final_list(YDAY), stored(above=False, long=(), short=("2222",)), self.AFTERNOON)
+        self.assertEqual(codes(got["short"]["picks"]), ["2222"])
+        self.assertNotIn("removed", got["short"])
+
+    def test_the_comparison_leaves_out_what_the_final_list_took_off(self) -> None:
+        final = final_list(DAY, above=False, short=("1001",))
+        final["short"]["removed"] = [{"code": "2222", "name": "空", "rank": 2, "reason": "disposition"}]
+        got = self.view(final, stored(above=False, long=(), short=("1001", "2222")), datetime.fromisoformat(f"{DAY}T17:00:00+08:00"))
+        self.assertEqual({k: codes(v) for k, v in got["short"].items()}, {"previewed": ["1001"], "kept": ["1001"], "dropped": [], "added": []})
+
     def test_while_todays_list_is_still_waiting_for_the_index_the_preview_stays(self) -> None:
         self.assertEqual(self.view(final_list(DAY, status="pending"), stored())["state"], "ahead")
 

@@ -152,6 +152,62 @@ class SettleTests(LogTestCase):
         r = self.only_row("short")
         self.assertEqual((r["status"], r["reason"], r["entry"], r["exit"], r["ret"], r["days"]), ("closed", "close", 100.0, 97.0, 2.77, 1))
 
+    # ---- 2026-12-05 使用者：做空名單裡「不能當沖／處置中」的直接拿掉；實盤成績也不算它 ----
+    SHORT_DAY = (100.0, 101.0, 96.0, 97.0)                                     # 隔天：開 100、收 97，當沖會賺
+
+    def record_short(self) -> None:
+        s0 = after_signal(code="1001")[0]
+        l0 = after_signal(code="2002")[0]
+        pl.record(DAY, {"long": [pick(l0, 1)], "short": [pick(s0, 1, side="short")]}, {}, EVENING)
+
+    def test_short_row_that_could_not_be_day_traded_is_marked_not_done(self) -> None:
+        self.record_short()
+        asked = []
+
+        def blocked(list_date: str, code: str) -> str | None:
+            asked.append((list_date, code))
+            return "disposition"
+
+        bars = {"1001": after_signal(self.SHORT_DAY, code="1001")[0], "2002": after_signal(FLAT, code="2002")[0]}
+        self.assertEqual(pl.settle(bars, blocked=blocked), 2)
+        r = self.only_row("short")
+        self.assertEqual((r["status"], r["reason"], r["entryDate"], r["entry"], r["exitDate"], r["exit"], r["ret"], r["days"]),
+                         ("skipped", "noDayTrade", "2026-01-06", None, None, None, None, None))
+        self.assertEqual(asked, [(DAY, "1001")])                                 # 做多的不用問
+        self.assertEqual(self.only_row("long")["status"], "open")
+        self.assertEqual(pl.summarize(pl.log_rows())["trades"], 0)               # 不算成績
+
+    def test_short_row_is_only_judged_once_its_day_is_in(self) -> None:
+        self.record_short()
+        asked = []
+        self.assertEqual(pl.settle({"1001": after_signal(code="1001")[0]}, blocked=lambda d, c: asked.append(c)), 0)
+        self.assertEqual((asked, self.only_row("short")["status"]), ([], "pending"))
+
+    def test_tradable_short_is_settled_as_before(self) -> None:
+        self.record_short()
+        pl.settle({"1001": after_signal(self.SHORT_DAY, code="1001")[0]}, blocked=lambda d, c: None)
+        r = self.only_row("short")
+        self.assertEqual((r["status"], r["reason"], r["ret"]), ("closed", "close", 2.77))
+
+    def test_a_failing_check_does_not_stop_the_settlement(self) -> None:
+        self.record_short()
+
+        def boom(_d: str, _c: str) -> str | None:
+            raise RuntimeError("database is locked")
+
+        with self.assertLogs(pl.logger, level="ERROR"):
+            self.assertEqual(pl.settle({"1001": after_signal(self.SHORT_DAY, code="1001")[0]}, blocked=boom), 1)
+        self.assertEqual(self.only_row("short")["status"], "closed")             # 查不到就照原本的算（跟改版前一樣）
+
+    def test_by_default_the_check_reads_the_announcements(self) -> None:
+        self.record_short()
+        disposition_jail.save_punishes([{"code": "1001", "start": "2026-01-06", "end": "2026-01-16", "market": "TSE", "name": "甲", "announce": DAY,
+                                         "condition": "", "measure": "", "days": 9, "minutes": 5, "content": ""}])
+        with patch.object(pick_list_flags, "peek_trading_eligibility", lambda _c: None), patch.object(pick_list_flags, "get_disposition_map", dict), \
+                patch.object(pick_list_flags, "get_upcoming_map", dict):
+            pl.settle({"1001": after_signal(self.SHORT_DAY, code="1001")[0]})
+        self.assertEqual(self.only_row("short")["reason"], "noDayTrade")
+
     def test_limit_up_open_is_marked_as_not_bought(self) -> None:
         s0 = after_signal(code="1001")[0]
         pl.record(DAY, {"long": [pick(s0, 1)]}, {}, EVENING)
@@ -582,6 +638,22 @@ class RouteTests(LogTestCase):
         got = client.get("/api/hub/pick-lists").json()
         self.assertEqual({k: v for k, v in got.items() if k != "flags"}, {"status": "ok", "asOf": LIST_DAY})
         self.assertEqual(got["flags"], {"status": "ok", "tradeDay": pick_list_flags.trade_day(LIST_DAY), "notice": {}, "stocks": {}})
+
+    def test_route_takes_the_blocked_short_picks_off_the_list(self) -> None:
+        # 2026-12-05 使用者：做空名單裡「不能當沖／處置中」的直接拿掉。快取裡那份不動（標示是回應的時候才查的）
+        day = pick_list_flags.trade_day(LIST_DAY)
+        sm._save_cache("pickLists", "k", {"status": "ok", "asOf": LIST_DAY, "short": {"picks": [{"code": "2317", "name": "鴻海", "rank": 1},
+                                                                                                 {"code": "2330", "name": "台積電", "rank": 2}]}})
+        disposition_jail.save_punishes([{"code": "2317", "start": day, "end": day, "market": "TSE", "name": "鴻海", "announce": LIST_DAY, "condition": "",
+                                         "measure": "", "days": 1, "minutes": 5, "content": ""}])
+        got = TestClient(persistent_app.app).get("/api/hub/pick-lists").json()
+        self.assertEqual(got["short"]["picks"], [{"code": "2330", "name": "台積電", "rank": 1}])
+        self.assertEqual(got["short"]["removed"], [{"code": "2317", "name": "鴻海", "rank": 1, "reason": "disposition"}])
+        self.assertEqual(len(sm.cached("pickLists")["short"]["picks"]), 2)
+
+    def test_short_rules_say_what_is_left_out_and_what_the_backtest_does_not_know(self) -> None:
+        self.assertTrue(any("不能現股當沖" in r and "不列" in r for r in pl.SHORT_RULES))
+        self.assertTrue(any("沒有排除" in r and "沒做" in r for r in pl.SHORT_BACKTEST_RULES))
 
     def test_route_marks_the_listed_stocks_when_it_answers(self) -> None:
         # 2026-12-04 使用者：注意股、處置股要在名單上標出來，做空名單要標能不能現股當沖。標示是回應的時候才查的，不存進名單的快取

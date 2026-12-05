@@ -20,7 +20,7 @@ from bisect import bisect_left
 from contextlib import contextmanager
 from datetime import date, datetime, time, timedelta
 from time import monotonic
-from typing import Any
+from typing import Any, Callable
 
 from database import get_connection
 from stock_models import COST_PCT, DAYTRADE_COST_PCT, LIMIT_UP_GAP_PCT, TW_TZ, StockSeries
@@ -445,13 +445,29 @@ def _day_row(db: Any, list_date: str, side: str) -> Any:
     return db.execute("SELECT picks, ratio_checked FROM pick_list_days WHERE list_date = ? AND side = ?", (list_date, side)).fetchone()
 
 
-def settle(series: dict[str, StockSeries], days: list[str] | None = None) -> int:
+def _cannot_day_trade(blocked: Callable[[str, str], str | None], list_date: str, code: str) -> bool:
+    try:
+        return bool(blocked(list_date, code))
+    except Exception:  # noqa: BLE001  查不到就照原本的算（跟 2026-12-05 改版前一樣）
+        logger.exception("實盤結算：查 %s（%s 的做空名單）能不能現股當沖的時候出錯，照原本的算", code, list_date)
+        return False
+
+
+def settle(series: dict[str, StockSeries], days: list[str] | None = None, *,
+           blocked: Callable[[str, str], str | None] | None = None) -> int:
     """用最新的日K 把還沒結束的紀錄（等開盤的、還抱著的）重算一次；已經結束或沒買到的不再動。回更新了幾筆。
-    days＝市場的交易日（舊到新）：選到之後過了 GIVE_UP_DAYS 個交易日這檔都還沒有新的日K（停牌），就記成沒買到。"""
+    days＝市場的交易日（舊到新）：選到之後過了 GIVE_UP_DAYS 個交易日這檔都還沒有新的日K（停牌），就記成沒買到。
+    blocked(名單日期, 代號)＝做空那一檔在名單要用的那天是不是確定不能現股當沖先賣（回原因，不是回 None）：是的話記成沒做
+    （reason "noDayTrade"，不算成績）。2026-12-05 使用者：做空名單裡「不能當沖／處置中」的直接拿掉。
+    沒給就用 pick_list_flags.blocked_on（看處置公告和券商的資料）。全部查完才開始寫，查的時候不會佔著寫入。"""
+    if blocked is None:
+        import pick_list_flags  # 用到才載入
+
+        blocked = pick_list_flags.blocked_on
     with get_connection() as connection:
         _log_schema(connection)
         waiting = connection.execute("SELECT list_date, side, stock_code, status FROM pick_list_log WHERE status IN ('pending', 'open')").fetchall()
-        updated = 0
+        updates = []
         for row in waiting:
             list_date, side, code = row["list_date"], row["side"], row["stock_code"]
             s = series.get(code)
@@ -465,11 +481,14 @@ def settle(series: dict[str, StockSeries], days: list[str] | None = None) -> int
                              "reason": "noBar", "days": None}
                 else:
                     continue
-            connection.execute(
-                "UPDATE pick_list_log SET status = ?, entry_date = ?, entry = ?, exit_date = ?, exit = ?, ret = ?, reason = ?, held_days = ?"
-                " WHERE list_date = ? AND side = ? AND stock_code = ?", (*_trade_columns(trade), list_date, side, code))
-            updated += 1
-    return updated
+            elif side == "short" and row["status"] == "pending" and _cannot_day_trade(blocked, list_date, code):
+                trade = {"status": "skipped", "entryDate": trade["entryDate"], "entry": None, "exitDate": None, "exit": None, "ret": None,
+                         "reason": "noDayTrade", "days": None}
+            updates.append((*_trade_columns(trade), list_date, side, code))
+        connection.executemany(
+            "UPDATE pick_list_log SET status = ?, entry_date = ?, entry = ?, exit_date = ?, exit = ?, ret = ?, reason = ?, held_days = ?"
+            " WHERE list_date = ? AND side = ? AND stock_code = ?", updates)
+    return len(updates)
 
 
 def _log_row(row: Any) -> dict[str, Any]:
@@ -523,11 +542,14 @@ SHORT_RULES = [
     "券資比 30% 以下（太高容易被軋空）",
     "門檻：股價 10 元以上、20 日均成交值 5,000 萬以上",
     "排序：成交值最大的排前面（好券、好回補），每天最多 5 檔",
+    "當沖：確定不能現股當沖先賣的不列（處置中、暫停交易、暫停融券、券商標示不能當沖或只能先買後賣），拿掉就少幾檔、不補下一名；"
+    "還不確定的照列，標「當沖？」",
 ]
 SHORT_BACKTEST_RULES = [
     "選到的隔天開盤價放空（開盤就跌停空不到，不算）",
     "當天最高價碰到 +5% 停損，不然收盤回補（現股當沖，不留倉）",
     "已扣手續費（2.8 折）和當沖證交稅，一來一回約 0.23%；沒有算滑價",
+    "回測和三年成績沒有排除不能當沖的股票（查不到過去每一天能不能當沖）；實盤成績裡，因為不能當沖被拿掉的記成「沒做」，不算成績",
 ]
 SHORT_ENTRY_TIP = [
     "進場點照你自己的 5 分 K 規則：跌破 5 分 K 的 20MA、而且 20MA 往下彎再空",
