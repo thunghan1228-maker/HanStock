@@ -211,12 +211,12 @@ MODELS: list[dict[str, Any]] = [
         "rules": [
             "一百日指數移動平均線（EMA100）向上傾斜：5 根的變化超過 0.10 個 ATR（20 日平均真實波幅）",
             "價格連續 3 天以上收在均線上方（多頭確認）",
-            "關鍵點＝前面 60 根 K 棒裡、現價上方最近的一個確認過的波段高點（左右各 5 根都沒有更高），當天收盤第一次站上它（前一天收盤還在它下面）",
+            "關鍵點＝前面 60 根 K 棒裡、現價上方最近的一個波段高點：從那個高點回落超過 2 個 ATR 才算確認的一波（小抖動不算），而且至少離現價 1 個 ATR（太近的跳過）；當天收盤第一次站上它（前一天收盤還在它下面）",
             "收盤 ≥ 10 元、20 日平均成交值 ≥ 3000 萬；不看大盤",
         ],
         "backtestRules": [
             "訊號隔天開盤買（開盤就漲停 9.5% 以上買不到，跳過）",
-            "出場（任一個先到）：收盤跌破進場時突破的關鍵點再多 0.25 個 ATR（停損，假突破就出場）、收盤跌破均線超過 0.25 個 ATR、均線斜率轉平（5 根變化掉到 0.05 個 ATR 以下）；沒有固定持有天數",
+            "出場（任一個先到）：收盤跌破停損線（進場時突破的關鍵點再少 0.75 個 ATR；持有中跟著現價下方最近的波段低點往上移，只上不下）、收盤跌破均線超過 0.25 個 ATR、均線斜率轉平（5 根變化掉到 0.05 個 ATR 以下）；沒有固定持有天數",
             "同一檔持有中不重複買；每筆 10 萬元，已扣手續費（買賣各 0.1425% × 2.8 折）＋證交稅 0.3%",
             "報酬率的本金＝最大資金需求；還沒出場的算「持有中」，照最新收盤算",
         ],
@@ -227,12 +227,12 @@ MODELS: list[dict[str, Any]] = [
         "rules": [
             "一百日指數移動平均線（EMA100）向下傾斜：5 根的變化低於 −0.10 個 ATR",
             "價格連續 3 天以上收在均線下方（空頭確認）",
-            "關鍵點＝前面 60 根 K 棒裡、現價下方最近的一個確認過的波段低點，當天收盤第一次跌破它（前一天收盤還在它上面）",
+            "關鍵點＝前面 60 根 K 棒裡、現價下方最近的一個波段低點：從那個低點反彈超過 2 個 ATR 才算確認的一波，而且至少離現價 1 個 ATR；當天收盤第一次跌破它（前一天收盤還在它上面）",
             "收盤 ≥ 10 元、20 日平均成交值 ≥ 3000 萬；不看大盤",
         ],
         "backtestRules": [
             "訊號隔天開盤空（開盤就跌停 9.5% 以上空不到，跳過）",
-            "出場（任一個先到）：收盤站回進場時跌破的關鍵點再多 0.25 個 ATR（停損，假跌破就回補）、收盤站上均線超過 0.25 個 ATR、均線斜率轉平；沒有固定持有天數",
+            "出場（任一個先到）：收盤站上停損線（進場時跌破的關鍵點再多 0.75 個 ATR；持有中跟著現價上方最近的波段高點往下移，只下不上）、收盤站上均線超過 0.25 個 ATR、均線斜率轉平；沒有固定持有天數",
             "這是粗略的回測：沒有扣融券費用、借券費，也沒看這檔能不能融券，下單前要確認",
             "每筆 10 萬元，扣手續費＋證交稅 0.3%；報酬率的本金＝最大資金需求",
         ],
@@ -1348,7 +1348,7 @@ def _mrl_cond(kind: str) -> Callable[[StockSeries, int], dict[str, Any] | None]:
         out = {"mrl": "long" if kind == "LE" else "short", "key": round(key, 2) if key else None, "ema": round(r["ema"][i], 2),
                "slope": round(r["slope"][i], 2), "outAt": round(out_at, 2)}
         if (kind == "SE" and min_resistance.PARAMS["stopKeyShort"]) or (kind == "LE" and min_resistance.PARAMS["stopKeyLong"]):
-            out["stopAt"] = round(r["stopAt"][i], 2) if r["stopAt"][i] else out["key"]   # 停損：收盤站回（空）／跌破（多）進場時的關鍵點再多 0.25 個 ATR（2026-12-06 使用者）
+            out["stopAt"] = round(r["stopAt"][i], 2) if r["stopAt"][i] else out["key"]   # 停損：收盤站回（空）／跌破（多）進場時的關鍵點再多 stopBuf（0.75）個 ATR（2026-12-06 使用者）
         return out
     return cond
 
@@ -1491,7 +1491,7 @@ def mrl_week_review(series: dict[str, StockSeries], names: dict[str, str], until
                 buf = min_resistance.EXIT_BUF_ATR * (r["atr"][i] or 0)
                 broke = (s.close[i] < r["ema"][i] - buf) if long_side else (s.close[i] > r["ema"][i] + buf)
                 sb = min_resistance.PARAMS["stopBuf"] * (r["atr"][i] or 0)
-                stop_px = (r["stop"][i - 1] + (-sb if long_side else sb)) if i > 0 and r["stop"][i - 1] else None   # 停損價（進場時的關鍵點 ∓ 0.25 個 ATR）：空單收盤站上它、多單收盤跌破它＝假突破／假跌破
+                stop_px = (r["stop"][i - 1] + (-sb if long_side else sb)) if i > 0 and r["stop"][i - 1] else None   # 停損價（停損基準 ∓ stopBuf 個 ATR）：空單收盤站上它、多單收盤跌破它＝假突破／假跌破
                 stopped = stop_px is not None and bool(min_resistance.PARAMS["stopKeyLong" if long_side else "stopKeyShort"]) and (s.close[i] < stop_px if long_side else s.close[i] > stop_px)
                 row = {**base, "why": "stop" if stopped else "break" if broke else "flat", "status": "closed", "ret": None, "fwd": None}
                 if stopped:
