@@ -292,13 +292,13 @@ def test_swing_point_needs_a_two_atr_reversal():
     closes = [100 + i * 0.4 for i in range(110)]
     top = closes[-1]
     closes += [top - 0.5, top - 1.0, top - 0.8, top - 0.6, top - 1.0, top - 0.7]   # 只回 1 塊左右（ATR 大約 3）
-    zz = mr.analyze(*_ohlc(closes), params={"keyGap": 0})
-    pivot = mr.analyze(*_ohlc(closes), params={"swing": "pivot", "keyGap": 0})
+    zz = mr.analyze(*_ohlc(closes), params={"keyGap": 0, "upFallback": 0})
+    pivot = mr.analyze(*_ohlc(closes), params={"swing": "pivot", "keyGap": 0, "upFallback": 0})
     assert zz["params"]["swing"] == "zz" and zz["params"]["zzATR"] == 2.0
     assert pivot["keyUp"][-1] is not None and abs(pivot["keyUp"][-1] - top * 1.01) < 1e-9   # 舊算法：左右 5 根就算波段高點
     assert zz["keyUp"][-1] is None                                                           # 新算法：回不到 2 個 ATR，不算
     # 回落超過 2 個 ATR：這個高點就確認了
-    deep = mr.analyze(*_ohlc(closes + [top - 5, top - 7]), params={"keyGap": 0})
+    deep = mr.analyze(*_ohlc(closes + [top - 5, top - 7]), params={"keyGap": 0, "upFallback": 0})
     assert deep["keyUp"][-1] is not None and abs(deep["keyUp"][-1] - top * 1.01) < 1e-9
 
 
@@ -309,6 +309,27 @@ def test_key_level_keeps_at_least_one_atr_away_from_the_close():
     key, atr = r["keyUp"][-1], r["atr"][-1]
     assert key is not None and key - base[-1] >= atr
     near = base + [key - 0.5 * atr]   # 收盤靠到關鍵點下面半個 ATR
-    on = mr.analyze(*_ohlc(near))
-    off = mr.analyze(*_ohlc(near), params={"keyGap": 0})
+    on = mr.analyze(*_ohlc(near), params={"upFallback": 0})
+    off = mr.analyze(*_ohlc(near), params={"keyGap": 0, "upFallback": 0})
     assert off["keyUp"][-1] == key and on["keyUp"][-1] is None
+
+
+def test_new_high_uses_the_prior_high_as_the_breakout_level():
+    """創新高（上方沒有波段高點）：用往回看範圍內的最高價（前高）當突破價，收盤站上就做多（2026-12-06 使用者：空手時上下都要有價位）；
+    創新低不補（不追空，回測追空反而賠）。"""
+    closes = [100 + i * 0.4 for i in range(110)]
+    top = closes[-1]
+    closes += [top - 0.5, top - 1.0, top - 0.8, top - 0.6, top - 1.0, top - 0.7]   # 小整理：回不到 2 個 ATR，沒有波段高點
+    r = mr.analyze(*_ohlc(closes))
+    lb = mr.key_lookback("daily")
+    assert r["params"]["upFallback"] == 1
+    assert r["keyUp"][-1] == max(c * 1.01 for c in closes[-lb:])                   # 前高
+    brk = closes + [top + 3]
+    on = mr.analyze(*_ohlc(brk))
+    off = mr.analyze(*_ohlc(brk), params={"upFallback": 0})
+    assert on["events"] and on["events"][-1] == (len(brk) - 1, "LE")              # 收盤站上前高＝再創新高 → 做多
+    assert not any(k == "LE" for _, k in off["events"])
+    # 創新低：下方沒有波段低點就是沒有，不拿前低當跌破價
+    down = [200 - i * 0.4 for i in range(110)]
+    d = mr.analyze(*_ohlc(down))
+    assert d["keyDn"][-1] is None and d["state"][-1] == "bear"
