@@ -7,6 +7,7 @@
   三、出場：進場後把出場權交給均線——收盤價明確跌破均線（空單：站上），或斜率轉平翻轉，就出場。
   停損（2026-12-06 使用者：「空單的停損改近一點，站回關鍵點」「做多也要防守停損線」，多空一樣）：跌破關鍵點進場後，收盤又站回那個關鍵點（再多 0.75 個 ATR，避免來回洗）＝假跌破，馬上回補，
   不用等遠遠的均線（一年回測空單原本平均 −10%，進場時價格離均線很遠、反彈一次就大賠）。
+  日線停損（2026-12-06 使用者＋回測）改成「最近 15 天（含當天）的最低點（空單＝最高點）」：隔天盤中跌破（站上）就出場，每天跟著移、也當停利；分K 照舊用關鍵點。
   三問濾網（顯示用）：1 斜率是否朝著要操作的方向？2 價格是否已用日線收盤突破關鍵點？3 持有中，收盤有沒有實質跌破均線？
 
 這個檔案只有演算法（純函式、不碰資料庫），後端選股模型（stock_models）、回測、單元測試共用；
@@ -41,7 +42,10 @@ KEY_LOOKBACK = {"daily": 60, "weekly": 52, "monthly": 36, "m1": 240, "m5": 108, 
 
 # 各週期自己的參數：日線 100 根 EMA（影片原版）；分K 都用 20 根 EMA（5 分K 是使用者指定的；1／10／15／30／60 分用 100 根，圖上的歷史根本不夠算——
 # 例如 60 分K 要 100 根＝約 22 個交易日，會一直顯示「資料不足」，停損、關鍵點都畫不出來；2026-12-06 使用者：每個週期都要有）；週線 20 根（約 5 個月，跟日線 100 根差不多長）；月線 12 根（資料只有約 3 年＝36 根）
+# 日線停損＝最近 15 天（含當天）的最低點（空單＝最高點），隔天盤中跌破（站上）就出場、出場價＝停損價（開盤就跳過去＝開盤價）；每天跟著移，也當停利。
+# 2026-12-06 使用者＋回測（日線 850 檔一年，10／15／20／30 天比較）：15 天總獲利 1156 萬 → 1312 萬、本金報酬 30.2% → 35.5%、最大回落 15.1% → 10.8%。分K 不變（關鍵點 ∓ stopBuf 個 ATR，看收盤）。
 TF_PARAMS: dict[str, dict[str, Any]] = {
+    "daily": {"stopDays": 15},
     "m1": {"emaN": 20}, "m5": {"emaN": 20}, "m10": {"emaN": 20}, "m15": {"emaN": 20}, "m30": {"emaN": 20}, "m60": {"emaN": 20},
     "weekly": {"emaN": 20}, "monthly": {"emaN": 12},
 }
@@ -49,6 +53,7 @@ TF_PARAMS: dict[str, dict[str, Any]] = {
 PARAMS = {
     "emaN": EMA_N, "slopeN": SLOPE_N, "atrN": ATR_N, "slopeThr": SLOPE_THR, "slopeExit": SLOPE_EXIT,
     "confirm": CONFIRM_BARS, "pivotL": PIVOT_L, "exitBuf": EXIT_BUF_ATR, "stopKeyShort": STOP_KEY_SHORT, "stopKeyLong": STOP_KEY_LONG, "stopBuf": STOP_BUF_ATR, "keyNear": KEY_NEAR, "trail": TRAIL_STOP, "swing": SWING, "zzATR": ZZ_ATR, "keyGap": KEY_GAP_ATR, "upFallback": UP_FALLBACK,
+    "stopDays": 0,   # >0：停損改「最近 N 天的最低／最高點、盤中破就出場」（日線 15，見 TF_PARAMS）；0：關鍵點 ∓ stopBuf 個 ATR、看收盤
 }
 
 
@@ -82,9 +87,10 @@ def analyze(opens: list[float], highs: list[float], lows: list[float], closes: l
     stop: list[float | None] = [None] * n
     stop_at: list[float | None] = [None] * n
     events: list[tuple[int, str]] = []
+    exit_px: list[float | None] = [None] * n   # 盤中停損出場那一根的出場價（日線 N 天停損；其他出場＝收盤價，這裡是 None）
     EN, SN, AN, L = P["emaN"], P["slopeN"], P["atrN"], P["pivotL"]
     if n < EN:
-        return {"ema": ema, "atr": atr, "slope": slope, "dir": direction, "state": state, "keyUp": key_up, "keyDn": key_dn, "pos": pos, "stop": stop, "stopAt": stop_at, "events": events, "params": P}
+        return {"ema": ema, "atr": atr, "slope": slope, "dir": direction, "state": state, "keyUp": key_up, "keyDn": key_dn, "pos": pos, "stop": stop, "stopAt": stop_at, "events": events, "exitPx": exit_px, "params": P}
     alpha = 2.0 / (EN + 1)
     ema[EN - 1] = _sum(closes[:EN]) / EN
     for i in range(EN, n):
@@ -174,14 +180,26 @@ def analyze(opens: list[float], highs: list[float], lows: list[float], closes: l
             stop_at[i] = entry_key if pos_now else None
             continue
         # 出場（先處理，進場要等下一根）
+        nd = P["stopDays"]
+        if pos_now != 0 and nd and i >= nd:   # 日線：最近 N 天（到昨天）的最低／最高點，今天盤中跌破／站上就出場（先看這個）
+            if pos_now == 1:
+                s_px = min(lows[i - nd:i])
+                px = opens[i] if opens[i] < s_px else s_px if lows[i] < s_px else None
+            else:
+                s_px = max(highs[i - nd:i])
+                px = opens[i] if opens[i] > s_px else s_px if highs[i] > s_px else None
+            if px is not None:
+                events.append((i, "LX" if pos_now == 1 else "SX"))
+                exit_px[i] = px
+                pos_now = 0
         if pos_now == 1:
             buf = P["exitBuf"] * (atr[i] or 0)
-            if closes[i] < ema[i] - buf or slope[i] <= P["slopeExit"] or (P["stopKeyLong"] and entry_key is not None and closes[i] < entry_key - P["stopBuf"] * (atr[i] or 0)):
+            if closes[i] < ema[i] - buf or slope[i] <= P["slopeExit"] or (not nd and P["stopKeyLong"] and entry_key is not None and closes[i] < entry_key - P["stopBuf"] * (atr[i] or 0)):
                 events.append((i, "LX"))
                 pos_now = 0
         elif pos_now == -1:
             buf = P["exitBuf"] * (atr[i] or 0)
-            if closes[i] > ema[i] + buf or slope[i] >= -P["slopeExit"] or (P["stopKeyShort"] and entry_key is not None and closes[i] > entry_key + P["stopBuf"] * (atr[i] or 0)):
+            if closes[i] > ema[i] + buf or slope[i] >= -P["slopeExit"] or (not nd and P["stopKeyShort"] and entry_key is not None and closes[i] > entry_key + P["stopBuf"] * (atr[i] or 0)):
                 events.append((i, "SX"))
                 pos_now = 0
         # 進場：用「前一根為止」的關鍵點（key_up[i-1]），這一根收盤才第一次站上／跌破
@@ -201,9 +219,12 @@ def analyze(opens: list[float], highs: list[float], lows: list[float], closes: l
             elif pos_now == -1 and key_up[i] is not None and key_up[i] > closes[i]:
                 entry_key = min(entry_key, key_up[i])
         pos[i] = pos_now
-        stop[i] = entry_key if pos_now else None
-        stop_at[i] = (entry_key + P["stopBuf"] * (atr[i] or 0) * (1 if pos_now == -1 else -1)) if pos_now and entry_key is not None else None
-    return {"ema": ema, "atr": atr, "slope": slope, "dir": direction, "state": state, "keyUp": key_up, "keyDn": key_dn, "pos": pos, "stop": stop, "stopAt": stop_at, "events": events, "params": P}
+        if pos_now and nd:   # 日線：停損＝最近 N 天（含今天）的最低／最高點＝明天盤中要守的價
+            stop[i] = stop_at[i] = min(lows[max(0, i - nd + 1):i + 1]) if pos_now == 1 else max(highs[max(0, i - nd + 1):i + 1])
+        else:
+            stop[i] = entry_key if pos_now else None
+            stop_at[i] = (entry_key + P["stopBuf"] * (atr[i] or 0) * (1 if pos_now == -1 else -1)) if pos_now and entry_key is not None else None
+    return {"ema": ema, "atr": atr, "slope": slope, "dir": direction, "state": state, "keyUp": key_up, "keyDn": key_dn, "pos": pos, "stop": stop, "stopAt": stop_at, "events": events, "exitPx": exit_px, "params": P}
 
 
 def three_questions(res: dict[str, Any], closes: list[float], i: int | None = None) -> dict[str, Any]:

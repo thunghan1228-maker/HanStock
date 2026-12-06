@@ -216,7 +216,7 @@ MODELS: list[dict[str, Any]] = [
         ],
         "backtestRules": [
             "訊號隔天開盤買（開盤就漲停 9.5% 以上買不到，跳過）",
-            "出場（任一個先到）：收盤跌破停損線（進場時突破的關鍵點再少 0.75 個 ATR；持有中跟著現價下方最近的波段低點往上移，只上不下）、收盤跌破均線超過 0.25 個 ATR、均線斜率轉平（5 根變化掉到 0.05 個 ATR 以下）；沒有固定持有天數",
+            "出場（任一個先到）：盤中跌破最近 15 天（含前一天）的最低點（停損，每天跟著移，也當停利；出場價＝停損價，開盤就跌破＝開盤價）、收盤跌破均線超過 0.25 個 ATR、均線斜率轉平（5 根變化掉到 0.05 個 ATR 以下）；沒有固定持有天數",
             "同一檔持有中不重複買；每筆 10 萬元，已扣手續費（買賣各 0.1425% × 2.8 折）＋證交稅 0.3%",
             "報酬率的本金＝最大資金需求；還沒出場的算「持有中」，照最新收盤算",
         ],
@@ -232,7 +232,7 @@ MODELS: list[dict[str, Any]] = [
         ],
         "backtestRules": [
             "訊號隔天開盤空（開盤就跌停 9.5% 以上空不到，跳過）",
-            "出場（任一個先到）：收盤站上停損線（進場時跌破的關鍵點再多 0.75 個 ATR；持有中跟著現價上方最近的波段高點往下移，只下不上）、收盤站上均線超過 0.25 個 ATR、均線斜率轉平；沒有固定持有天數",
+            "出場（任一個先到）：盤中站上最近 15 天（含前一天）的最高點（停損，每天跟著移，也當停利；出場價＝停損價，開盤就站上＝開盤價）、收盤站上均線超過 0.25 個 ATR、均線斜率轉平；沒有固定持有天數",
             "這是粗略的回測：沒有扣融券費用、借券費，也沒看這檔能不能融券，下單前要確認",
             "每筆 10 萬元，扣手續費＋證交稅 0.3%；報酬率的本金＝最大資金需求",
         ],
@@ -1348,7 +1348,7 @@ def _mrl_cond(kind: str) -> Callable[[StockSeries, int], dict[str, Any] | None]:
         out = {"mrl": "long" if kind == "LE" else "short", "key": round(key, 2) if key else None, "ema": round(r["ema"][i], 2),
                "slope": round(r["slope"][i], 2), "outAt": round(out_at, 2)}
         if (kind == "SE" and min_resistance.PARAMS["stopKeyShort"]) or (kind == "LE" and min_resistance.PARAMS["stopKeyLong"]):
-            out["stopAt"] = round(r["stopAt"][i], 2) if r["stopAt"][i] else out["key"]   # 停損：收盤站回（空）／跌破（多）進場時的關鍵點再多 stopBuf（0.75）個 ATR（2026-12-06 使用者）
+            out["stopAt"] = round(r["stopAt"][i], 2) if r["stopAt"][i] else out["key"]   # 停損：日線＝最近 15 天最低（多）／最高（空）點，盤中破就出場（2026-12-06 使用者）
         return out
     return cond
 
@@ -1376,7 +1376,7 @@ def simulate_mrl(s: StockSeries, signals: list[tuple[int, dict[str, Any]]], *, s
         is_open = x is None
         if x is None:
             x = n - 1
-        exit_px = s.close[x]
+        exit_px = r["exitPx"][x] if not is_open and r["exitPx"][x] is not None else s.close[x]   # 日線 15 天停損是盤中出場：出場價＝停損價（開盤就跳過去＝開盤價）
         gross = (exit_px / entry - 1) if side == "long" else (1 - exit_px / entry)
         trades.append({"code": s.code, "signal": s.dates[i], "entryDate": s.dates[e], "entry": round(entry, 2), "exitDate": s.dates[x], "exit": round(exit_px, 2),
                        "ret": round(gross * 100 - COST_PCT, 2), "reason": "hold" if is_open else "mrlExit", "open": is_open, "side": side, "entryIdx": e, "exitIdx": x})
@@ -1475,7 +1475,7 @@ def mrl_week_review(series: dict[str, StockSeries], names: dict[str, str], until
                         out_kind = "LX" if long_side else "SX"
                         x = next((j for j, k in r["events"][idx + 1:] if k == out_kind and j >= e), None)
                         end = last if x is None else x
-                        px = s.close[end]
+                        px = r["exitPx"][x] if x is not None and r["exitPx"][x] is not None else s.close[end]
                         gross = (px / entry - 1) if long_side else (1 - px / entry)
                         row["ret"] = round(gross * 100 - COST_PCT, 2)
                         now_gross = (s.close[last] / entry - 1) if long_side else (1 - s.close[last] / entry)
@@ -1490,23 +1490,28 @@ def mrl_week_review(series: dict[str, StockSeries], names: dict[str, str], until
                 prev = next((j for j, k in reversed(r["events"][:idx]) if k == in_kind and j < i), None)
                 buf = min_resistance.EXIT_BUF_ATR * (r["atr"][i] or 0)
                 broke = (s.close[i] < r["ema"][i] - buf) if long_side else (s.close[i] > r["ema"][i] + buf)
-                sb = min_resistance.PARAMS["stopBuf"] * (r["atr"][i] or 0)
-                stop_px = (r["stop"][i - 1] + (-sb if long_side else sb)) if i > 0 and r["stop"][i - 1] else None   # 停損價（停損基準 ∓ stopBuf 個 ATR）：空單收盤站上它、多單收盤跌破它＝假突破／假跌破
-                stopped = stop_px is not None and bool(min_resistance.PARAMS["stopKeyLong" if long_side else "stopKeyShort"]) and (s.close[i] < stop_px if long_side else s.close[i] > stop_px)
+                ex_px = r["exitPx"][i]   # 日線：盤中跌破（站上）最近 15 天最低（最高）點的停損，出場價就是它
+                if ex_px is not None:
+                    stop_px, stopped = (r["stop"][i - 1] if i > 0 else None), True
+                else:
+                    sb = min_resistance.PARAMS["stopBuf"] * (r["atr"][i] or 0)
+                    stop_px = (r["stop"][i - 1] + (-sb if long_side else sb)) if i > 0 and r["stop"][i - 1] and not r["params"]["stopDays"] else None   # 停損價（停損基準 ∓ stopBuf 個 ATR）：空單收盤站上它、多單收盤跌破它＝假突破／假跌破
+                    stopped = stop_px is not None and bool(min_resistance.PARAMS["stopKeyLong" if long_side else "stopKeyShort"]) and (s.close[i] < stop_px if long_side else s.close[i] > stop_px)
+                out_px = ex_px if ex_px is not None else s.close[i]
                 row = {**base, "why": "stop" if stopped else "break" if broke else "flat", "status": "closed", "ret": None, "fwd": None}
                 if stopped:
                     row["stopAt"] = round(stop_px, 2)
                 if prev is not None and prev + 1 <= i:
                     entry = s.open[prev + 1]
                     if entry > 0:
-                        gross = (s.close[i] / entry - 1) if long_side else (1 - s.close[i] / entry)
+                        gross = (out_px / entry - 1) if long_side else (1 - out_px / entry)
                         row["entryDate"], row["entry"] = s.dates[prev + 1], round(entry, 2)
                         row["ret"] = round(gross * 100 - COST_PCT, 2)
                         row["days"] = i - prev
                 else:
                     row["status"] = "early"   # 進場在資料更早以前（資料不夠長），沒辦法算這一筆
-                if i < last and s.close[i]:
-                    aft = (s.close[last] / s.close[i] - 1) * 100
+                if i < last and out_px:
+                    aft = (s.close[last] / out_px - 1) * 100
                     row["fwd"] = round(-aft if long_side else aft, 2)   # 多單出場後跌＝對；空單回補後漲＝對
                     row["status"] = row["status"] if row["status"] == "early" else "closed"
                 rows[kind].append(row)
