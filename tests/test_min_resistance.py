@@ -18,11 +18,14 @@ def _ohlc(closes, spread=0.01):
     return o, h, l, list(closes)
 
 
+_PULLBACK = (3, 5, 6.5, 5, 4, 6, 5, 4.5, 3.5, 4, 5, 4.2, 3.8, 3.5)   # 整理段離頂（底）多遠：最深 6.5，大約 2 個多 ATR
+
+
 def _trend_then_breakout():
     """110 根慢慢往上（均線向上、價格在線上）、整理一段（形成波段高點）、再突破。"""
     closes = [100 + i * 0.4 for i in range(110)]
     top = closes[-1]
-    closes += [top - 1.5, top - 2.5, top - 1.0, top - 2.0, top - 0.5, top - 2.2, top - 1.2, top - 0.8, top - 1.8, top - 1.0, top - 0.6, top - 1.5, top - 1.1, top - 0.9]
+    closes += [top - x for x in _PULLBACK]   # 回檔 ≥ 2 個 ATR：之字波段才會確認前面那個高點
     closes += [top + 3.0, top + 4.0, top + 5.0]   # 收盤突破前面的波段高點
     return closes
 
@@ -72,7 +75,7 @@ def test_long_entry_on_breakout_close_and_exit_under_the_average():
 def test_short_entry_mirrors_long():
     closes = [200 - i * 0.4 for i in range(110)]
     bottom = closes[-1]
-    closes += [bottom + 1.5, bottom + 2.5, bottom + 1.0, bottom + 2.0, bottom + 0.5, bottom + 2.2, bottom + 1.2, bottom + 0.8, bottom + 1.8, bottom + 1.0, bottom + 0.6, bottom + 1.5, bottom + 1.1, bottom + 0.9]
+    closes += [bottom + x for x in _PULLBACK]
     closes += [bottom - 3.0, bottom - 4.0, bottom - 5.0]
     r = mr.analyze(*_ohlc(closes))
     assert [k for _, k in r["events"]][:1] == ["SE"], r["events"]
@@ -116,7 +119,8 @@ def test_model_signal_and_backtest_trade():
 
 
 def test_short_trade_return_formula():
-    s = _series_from([200 - i * 0.4 for i in range(110)] + [160 + (1.5, 2.5, 1.0, 2.0, 0.5, 2.2, 1.2, 0.8, 1.8, 1.0, 0.6, 1.5, 1.1, 0.9)[k] for k in range(14)] + [155, 154, 152, 150, 148, 146, 144, 160, 170, 180, 190])
+    closes, bottom = _short_breakdown()
+    s = _series_from(closes + [bottom - 7, bottom - 9, bottom - 11, bottom - 13, bottom + 5, bottom + 15, bottom + 25, bottom + 35])
     sigs = sm.signals_for(s, sm.CONDITIONS["mrlShort"], 1)
     trades = sm.SIMULATORS["mrlShort"](s, sigs)
     assert trades and trades[0]["side"] == "short"
@@ -169,19 +173,19 @@ def test_week_review_signal_on_the_last_day_is_pending():
 def _short_breakdown():
     closes = [200 - i * 0.4 for i in range(110)]
     bottom = closes[-1]
-    closes += [bottom + 1.5, bottom + 2.5, bottom + 1.0, bottom + 2.0, bottom + 0.5, bottom + 2.2, bottom + 1.2, bottom + 0.8, bottom + 1.8, bottom + 1.0, bottom + 0.6, bottom + 1.5, bottom + 1.1, bottom + 0.9]
+    closes += [bottom + x for x in _PULLBACK]
     closes += [bottom - 3.0, bottom - 4.0, bottom - 5.0]
     return closes, bottom
 
 
 def test_short_stop_covers_when_close_returns_above_the_broken_key_level():
-    """空單停損改近（2026-12-06 使用者）：跌破關鍵點進場後，收盤又站回那個關鍵點再多 0.25 個 ATR＝假跌破，馬上回補，不等遠處的均線。"""
+    """空單停損改近（2026-12-06 使用者）：跌破關鍵點進場後，收盤又站回那個關鍵點再多 0.75 個 ATR＝假跌破，馬上回補，不等遠處的均線。"""
     closes, bottom = _short_breakdown()
     base = mr.analyze(*_ohlc(closes))
     i_se = base["events"][0][0]
     key = base["keyDn"][i_se - 1]
     assert base["events"][0][1] == "SE" and base["stop"][i_se] == key
-    assert base["stopAt"][i_se] > key   # 觸發價＝關鍵點 ＋ 0.25 個 ATR
+    assert base["stopAt"][i_se] > key   # 觸發價＝關鍵點 ＋ 0.75 個 ATR
     atr = base["atr"][i_se]
     # 剛站回關鍵點、還沒超過緩衝：不補
     inside = mr.analyze(*_ohlc(closes + [key + 0.1 * atr]))
@@ -212,27 +216,28 @@ def test_week_review_marks_the_stopped_short_cover():
     assert snap["liveCols"][-1] == "stop"
 
 
-def test_five_minute_uses_ema20_and_other_timeframes_keep_ema100():
-    """2026-12-06 使用者：5 分K 的均線改 20 根 EMA，日線（和其他週期）照舊 100 根。"""
+def test_ema_length_per_timeframe():
+    """日線 100 根 EMA；分K 都用 20 根（圖上的歷史不夠算 100 根）、週線 20 根、月線 12 根（2026-12-06 使用者：每個週期都要有）。"""
     closes = [100 + i * 0.05 for i in range(150)]
-    m5 = mr.analyze(*_ohlc(closes), tf="m5")
     daily = mr.analyze(*_ohlc(closes), tf="daily")
-    assert m5["params"]["emaN"] == 20 and m5["ema"][18] is None and m5["ema"][19] is not None
     assert daily["params"]["emaN"] == 100 and daily["ema"][98] is None and daily["ema"][99] is not None
-    for tf in ("m1", "m10", "m15", "m30", "m60", "weekly", "monthly"):
-        assert mr.analyze(*_ohlc(closes), tf=tf)["params"]["emaN"] == 100, tf
+    for tf in ("m1", "m5", "m10", "m15", "m30", "m60", "weekly"):
+        r = mr.analyze(*_ohlc(closes), tf=tf)
+        assert r["params"]["emaN"] == 20 and r["ema"][18] is None and r["ema"][19] is not None, tf
+    assert mr.analyze(*_ohlc(closes), tf="monthly")["params"]["emaN"] == 12
     short = mr.analyze(*_ohlc(closes[:60]), tf="m5")
     assert short["state"][-1] != "na" and mr.status_text(mr.analyze(*_ohlc(closes[:10]), tf="m5")) == "資料不足（要 20 根以上）"
     assert mr.status_text(mr.analyze(*_ohlc(closes[:50]), tf="daily")) == "資料不足（要 100 根以上）"
 
 
+
 def test_long_stop_exits_when_close_falls_back_below_the_broken_key_level():
-    """做多也有防守停損線（2026-12-06 使用者）：突破關鍵點進場後，收盤又跌回關鍵點再少 0.25 個 ATR＝假突破，馬上出場，不等均線。"""
+    """做多也有防守停損線（2026-12-06 使用者）：突破關鍵點進場後，收盤又跌回關鍵點再少 0.75 個 ATR＝假突破，馬上出場，不等均線。"""
     closes = _trend_then_breakout()
     base = mr.analyze(*_ohlc(closes))
     i_le = base["events"][0][0]
     key = base["keyUp"][i_le - 1]
-    assert base["events"][0][1] == "LE" and base["stop"][i_le] == key and base["stopAt"][i_le] < key   # 觸發價＝關鍵點 − 0.25 個 ATR
+    assert base["events"][0][1] == "LE" and base["stop"][i_le] == key and base["stopAt"][i_le] < key   # 觸發價＝關鍵點 − 0.75 個 ATR
     atr = base["atr"][i_le]
     # 還沒跌破緩衝：不出場
     inside = mr.analyze(*_ohlc(closes + [key - 0.1 * atr]))
@@ -261,3 +266,49 @@ def test_key_level_is_the_nearest_swing_level_to_the_close():
     r = mr.analyze(*_ohlc(long_case))
     q = mr.three_questions(r, long_case)
     assert r["pos"][-1] == 1 and q["side"] == "long" and q["q2"] is True
+
+
+def test_stop_trails_up_to_the_nearest_swing_low_while_holding_a_long():
+    """持有中停損跟著最近的波段低點往上走、不會往回退（2026-12-06 使用者：日線停損離現價太遠）。"""
+    base = _trend_then_breakout()
+    closes = list(base)
+    for _ in range(6):   # 突破之後一路往上、中間回檔：每一輪漲 6 根、跌 6 根（回檔 ≥ 2 個 ATR 才算一波；每次回檔的最低點都比前一次高）
+        closes += [closes[-1] + 3 * k for k in range(1, 7)]
+        closes += [closes[-1] - 1.5 * k for k in range(1, 7)]
+    on = mr.analyze(*_ohlc(closes))
+    off = mr.analyze(*_ohlc(closes), params={"trail": 0})
+    i_le = on["events"][0][0]
+    assert on["events"][0][1] == "LE" and on["stop"][i_le] == off["stop"][i_le]
+    held = [i for i in range(i_le, len(closes)) if on["pos"][i] == 1 and off["pos"][i] == 1]
+    assert held and max(on["stop"][i] for i in held) > off["stop"][held[0]]         # 有往上跟
+    stops = [on["stop"][i] for i in held]
+    assert all(b >= a for a, b in zip(stops, stops[1:]))                            # 只往上、不退
+    assert all(on["stop"][i] < closes[i] for i in held)                             # 一直在現價下面
+    assert all(off["stop"][i] == off["stop"][held[0]] for i in held)                # 關掉就固定在進場時
+
+
+def test_swing_point_needs_a_two_atr_reversal():
+    """波段點改成之字波段（2026-12-06 回測挑出來的）：從高點回落不到 2 個 ATR 的小抖動不算一波，關鍵點不會被它取代。"""
+    closes = [100 + i * 0.4 for i in range(110)]
+    top = closes[-1]
+    closes += [top - 0.5, top - 1.0, top - 0.8, top - 0.6, top - 1.0, top - 0.7]   # 只回 1 塊左右（ATR 大約 3）
+    zz = mr.analyze(*_ohlc(closes), params={"keyGap": 0})
+    pivot = mr.analyze(*_ohlc(closes), params={"swing": "pivot", "keyGap": 0})
+    assert zz["params"]["swing"] == "zz" and zz["params"]["zzATR"] == 2.0
+    assert pivot["keyUp"][-1] is not None and abs(pivot["keyUp"][-1] - top * 1.01) < 1e-9   # 舊算法：左右 5 根就算波段高點
+    assert zz["keyUp"][-1] is None                                                           # 新算法：回不到 2 個 ATR，不算
+    # 回落超過 2 個 ATR：這個高點就確認了
+    deep = mr.analyze(*_ohlc(closes + [top - 5, top - 7]), params={"keyGap": 0})
+    assert deep["keyUp"][-1] is not None and abs(deep["keyUp"][-1] - top * 1.01) < 1e-9
+
+
+def test_key_level_keeps_at_least_one_atr_away_from_the_close():
+    """關鍵點至少離收盤 1 個 ATR（2026-12-06 使用者：2355 5 分K 的關鍵點貼著現價、不合理）：太近的跳過。"""
+    base = _trend_then_breakout()[:124]   # 整理段、還沒突破
+    r = mr.analyze(*_ohlc(base))
+    key, atr = r["keyUp"][-1], r["atr"][-1]
+    assert key is not None and key - base[-1] >= atr
+    near = base + [key - 0.5 * atr]   # 收盤靠到關鍵點下面半個 ATR
+    on = mr.analyze(*_ohlc(near))
+    off = mr.analyze(*_ohlc(near), params={"keyGap": 0})
+    assert off["keyUp"][-1] == key and on["keyUp"][-1] is None

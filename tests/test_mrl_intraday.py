@@ -31,7 +31,7 @@ def _trend_closes(n: int) -> list[float]:
     """慢慢往上、整理一段、再突破（跟 test_min_resistance 同一種形狀，拉長到 5 分K 的量）。"""
     closes = [100 + i * 0.05 for i in range(n - 20)]
     top = closes[-1]
-    closes += [top - 0.4, top - 0.6, top - 0.2, top - 0.5, top - 0.1, top - 0.55, top - 0.3, top - 0.2, top - 0.45, top - 0.25, top - 0.15, top - 0.4, top - 0.3, top - 0.2]
+    closes += [top - x for x in (0.4, 0.7, 0.9, 0.7, 0.6, 0.85, 0.7, 0.65, 0.5, 0.6, 0.7, 0.6, 0.55, 0.5)]   # 回檔 ≥ 2 個 ATR（之字波段才會確認前面那個高點），而且離關鍵點至少 1 個 ATR
     closes += [top + 0.6, top + 0.9, top + 1.2, top + 1.4, top + 1.5, top + 1.6]
     return closes[:n] if len(closes) >= n else closes
 

@@ -3,15 +3,16 @@
 方法（影片的三層＋四條鐵律）：
   一、方向：看一百日指數移動平均線（EMA100）的斜率。向上傾斜且價格穩穩在線上＝多頭；向下傾斜且價格壓在線下＝空頭；走平＝盤整，什麼都不做。
   二、進場：只有「關鍵點」被收盤價明確突破才進場。多頭的關鍵點＝現價上方最近的一個波段高點（區間上緣）；空頭的關鍵點＝現價下方最近的一個波段低點。
+     波段點用之字波段：從高點回落 ≥ 2 個 ATR 才確認那個高點是一波（低點反之），關鍵點至少離現價 1 個 ATR（2026-12-06 回測 75 種組合挑出來的）。
   三、出場：進場後把出場權交給均線——收盤價明確跌破均線（空單：站上），或斜率轉平翻轉，就出場。
-  停損（2026-12-06 使用者：「空單的停損改近一點，站回關鍵點」「做多也要防守停損線」，多空一樣）：跌破關鍵點進場後，收盤又站回那個關鍵點（再多 0.25 個 ATR，避免來回洗）＝假跌破，馬上回補，
+  停損（2026-12-06 使用者：「空單的停損改近一點，站回關鍵點」「做多也要防守停損線」，多空一樣）：跌破關鍵點進場後，收盤又站回那個關鍵點（再多 0.75 個 ATR，避免來回洗）＝假跌破，馬上回補，
   不用等遠遠的均線（一年回測空單原本平均 −10%，進場時價格離均線很遠、反彈一次就大賠）。
   三問濾網（顯示用）：1 斜率是否朝著要操作的方向？2 價格是否已用日線收盤突破關鍵點？3 持有中，收盤有沒有實質跌破均線？
 
 這個檔案只有演算法（純函式、不碰資料庫），後端選股模型（stock_models）、回測、單元測試共用；
 前端 K 線圖用的是同一套演算法的 JS 版（tw-groups build/client_body.html 的 mrlAnalyze），兩邊用同一組測試向量對照，結果必須一樣。
 日線、5 分K 共用同一套（用 K 棒根數算，不用天數）。
-5 分K 的均線改用 20 根 EMA（2026-12-06 使用者：「五分鐘的弄二十 EMA，不要弄一百；日線的周期是一百 EMA」），其他週期（日、週、月、1／10／15／30／60 分）照舊 100 根；見 TF_PARAMS。
+5 分K 的均線改用 20 根 EMA（2026-12-06 使用者：「五分鐘的弄二十 EMA，不要弄一百；日線的周期是一百 EMA」）；其他分K、週線、月線也用比較短的均線，不然圖上的歷史不夠算；只有日線是 100 根；見 TF_PARAMS。
 """
 
 from __future__ import annotations
@@ -27,16 +28,25 @@ CONFIRM_BARS = 3     # 價格要連續幾根收在均線同一邊，才算多頭
 PIVOT_L = 5          # 波段高低點：左右各 5 根都沒有更高（低）
 EXIT_BUF_ATR = 0.25  # 收盤跌破均線要超過 0.25 個 ATR 才算「明確」
 STOP_KEY_SHORT = 1   # 空單：收盤站回進場時被跌破的關鍵點＝停損回補（1 開、0 關）
-STOP_KEY_LONG = 1    # 多單：收盤跌回進場時被突破的關鍵點（再少 0.25 個 ATR）＝停損出場（2026-12-06 使用者：做多也要防守停損線，跟空單一樣）
+STOP_KEY_LONG = 1    # 多單：收盤跌回進場時被突破的關鍵點（再少 STOP_BUF_ATR 個 ATR）＝停損出場（2026-12-06 使用者：做多也要防守停損線，跟空單一樣）
 KEY_NEAR = 1         # 關鍵點取「現價上方最近的波段高點／下方最近的波段低點」（1），不是回看範圍內最極端的那個（0）——2026-12-06 使用者：轉多頭後還要等到最高的波段點，已經漲一大段了
-STOP_BUF_ATR = 0.25  # 停損要收盤站回關鍵點「再多 0.25 個 ATR」才算（2026-12-06 使用者：避免 5 分K 空了又補、補了又空來回洗）
+TRAIL_STOP = 1       # 持有中停損跟著走：多單停損往上跟到「現價下方最近的波段低點」、空單往下跟到「現價上方最近的波段高點」，只往有利的方向移、不會往回退（2026-12-06 使用者：日線停損離現價太遠）
+SWING = "zz"         # 波段點怎麼找："zz"＝之字波段（回落／反彈 ≥ ZZ_ATR 個 ATR 才算一波），"pivot"＝左右各 PIVOT_L 根
+ZZ_ATR = 2.0         # 之字波段：回落／反彈至少 2 個 ATR 才算一個波段點
+KEY_GAP_ATR = 1.0    # 關鍵點至少離現價 1 個 ATR（太近的不算，2355 那種貼著收盤價的關鍵點就會跳過）
+STOP_BUF_ATR = 0.75  # 停損要收盤站回（跌破）關鍵點再多 0.75 個 ATR 才算（2026-12-06：0.25 → 0.75，回測 75 種組合挑出來的；避免來回洗）
 KEY_LOOKBACK = {"daily": 60, "weekly": 52, "monthly": 36, "m1": 240, "m5": 108, "m10": 80, "m15": 60, "m30": 60, "m60": 60}   # 關鍵點往回看幾根（日線約 3 個月、5 分K 約 2 個交易日）
 
-TF_PARAMS: dict[str, dict[str, Any]] = {"m5": {"emaN": 20}}   # 各週期自己的參數（只有 5 分K 的均線改 20 根 EMA），沒列的週期用 PARAMS
+# 各週期自己的參數：日線 100 根 EMA（影片原版）；分K 都用 20 根 EMA（5 分K 是使用者指定的；1／10／15／30／60 分用 100 根，圖上的歷史根本不夠算——
+# 例如 60 分K 要 100 根＝約 22 個交易日，會一直顯示「資料不足」，停損、關鍵點都畫不出來；2026-12-06 使用者：每個週期都要有）；週線 20 根（約 5 個月，跟日線 100 根差不多長）；月線 12 根（資料只有約 3 年＝36 根）
+TF_PARAMS: dict[str, dict[str, Any]] = {
+    "m1": {"emaN": 20}, "m5": {"emaN": 20}, "m10": {"emaN": 20}, "m15": {"emaN": 20}, "m30": {"emaN": 20}, "m60": {"emaN": 20},
+    "weekly": {"emaN": 20}, "monthly": {"emaN": 12},
+}
 
 PARAMS = {
     "emaN": EMA_N, "slopeN": SLOPE_N, "atrN": ATR_N, "slopeThr": SLOPE_THR, "slopeExit": SLOPE_EXIT,
-    "confirm": CONFIRM_BARS, "pivotL": PIVOT_L, "exitBuf": EXIT_BUF_ATR, "stopKeyShort": STOP_KEY_SHORT, "stopKeyLong": STOP_KEY_LONG, "stopBuf": STOP_BUF_ATR, "keyNear": KEY_NEAR,
+    "confirm": CONFIRM_BARS, "pivotL": PIVOT_L, "exitBuf": EXIT_BUF_ATR, "stopKeyShort": STOP_KEY_SHORT, "stopKeyLong": STOP_KEY_LONG, "stopBuf": STOP_BUF_ATR, "keyNear": KEY_NEAR, "trail": TRAIL_STOP, "swing": SWING, "zzATR": ZZ_ATR, "keyGap": KEY_GAP_ATR,
 }
 
 
@@ -55,7 +65,7 @@ def key_lookback(tf: str) -> int:
 def analyze(opens: list[float], highs: list[float], lows: list[float], closes: list[float], tf: str = "daily", params: dict[str, Any] | None = None) -> dict[str, Any]:
     """回傳每一根的：ema、atr、slope（單位 ATR）、dir（+1／0／−1）、state、keyUp／keyDn（關鍵點，只用「前一根為止」已確認的高低點）、
     pos（持有中：+1 多單／−1 空單／0）、stop（持有中的停損基準＝進場時被突破／跌破的關鍵點；沒持有是 None）、
-    stopAt（停損真正的觸發價＝停損基準 ± stopBuf 個 ATR：空單收盤站上它才回補）以及事件列表 events＝[(i, 'LE'|'LX'|'SE'|'SX')]（多單進／出、空單進／出，都在 i 這一根收盤確認）。
+    stopAt（停損真正的觸發價＝停損基準 ± stopBuf 個 ATR：空單收盤站上它才回補；停損基準持有中會跟著最近的波段低（高）點往有利的方向移）以及事件列表 events＝[(i, 'LE'|'LX'|'SE'|'SX')]（多單進／出、空單進／出，都在 i 這一根收盤確認）。
     沒有足夠 K 棒的欄位是 None。"""
     P = {**PARAMS, **TF_PARAMS.get(tf, {}), **(params or {})}
     n = len(closes)
@@ -104,28 +114,51 @@ def analyze(opens: list[float], highs: list[float], lows: list[float], closes: l
             state[i] = "bear" if below[i] >= P["confirm"] else "wait"
         else:
             state[i] = "flat"
-    # 波段高低點：j 的前 L 根都比它低（高）、後 L 根不高於（不低於）它；要到 j+L 那根收盤才確認
-    piv_hi: list[int] = []
-    piv_lo: list[int] = []
+    # 波段高低點（2026-12-06 使用者：關鍵點要是「前一波」的高低點，不能貼著現價；回測 75 種組合挑出來的）：
+    #   swing="zz"（預設）＝之字波段：從最高點回落 ≥ zzATR 個 ATR 才確認那個高點是一個波段高點（低點反之），跟網站「高低點價位」同一種概念；
+    #   swing="pivot"＝舊的：左右各 L 根都沒有更高（低），第 j+L 根收盤才確認。
     lookback = key_lookback(tf)
-    # 逐根往前掃：pos_now 是持有方向
     pos_now = 0
-    entry_key: float | None = None   # 進場時被突破／跌破的關鍵點（停損價）
-    hi_known: list[int] = []
-    lo_known: list[int] = []
+    entry_key: float | None = None   # 進場時被突破／跌破的關鍵點（停損基準，持有中會跟著最近的波段點走）
+    sw_hi: list[tuple[int, float]] = []   # (極值那根, 價位)；確認了才放進來
+    sw_lo: list[tuple[int, float]] = []
+    zt, hi_i, lo_i, ext = 0, 0, 0, 0
     for i in range(n):
-        j = i - L   # 這一根收盤才確認 j 是不是波段點
-        if j - L >= 0:
-            if highs[j] > max(highs[j - L:j]) and highs[j] >= max(highs[j + 1:j + L + 1]):
-                hi_known.append(j)
-            if lows[j] < min(lows[j - L:j]) and lows[j] <= min(lows[j + 1:j + L + 1]):
-                lo_known.append(j)
-        # 關鍵點（供畫圖／三問）：到這一根為止已確認、而且在往回看範圍內的最高波段高點、最低波段低點
-        hs = [highs[k] for k in hi_known if k >= i - lookback]
-        ls = [lows[k] for k in lo_known if k >= i - lookback]
-        if P["keyNear"]:   # 現價上方最近的波段高點、下方最近的波段低點（用這一根收盤當現價）
-            above = [h for h in hs if h > closes[i]]
-            below = [x for x in ls if x < closes[i]]
+        if P["swing"] == "pivot":
+            j = i - L
+            if j - L >= 0:
+                if highs[j] > max(highs[j - L:j]) and highs[j] >= max(highs[j + 1:j + L + 1]):
+                    sw_hi.append((j, highs[j]))
+                if lows[j] < min(lows[j - L:j]) and lows[j] <= min(lows[j + 1:j + L + 1]):
+                    sw_lo.append((j, lows[j]))
+        elif i >= 1:
+            th = P["zzATR"] * atr[i] if atr[i] else None
+            if zt == 0:
+                if highs[i] > highs[hi_i]:
+                    hi_i = i
+                if lows[i] < lows[lo_i]:
+                    lo_i = i
+                if th is not None and hi_i > lo_i and highs[hi_i] - lows[lo_i] >= th:
+                    sw_lo.append((lo_i, lows[lo_i])); zt = 1; ext = hi_i
+                elif th is not None and lo_i > hi_i and highs[hi_i] - lows[lo_i] >= th:
+                    sw_hi.append((hi_i, highs[hi_i])); zt = -1; ext = lo_i
+            elif zt > 0:
+                if highs[i] >= highs[ext]:
+                    ext = i
+                elif th is not None and highs[ext] - lows[i] >= th:
+                    sw_hi.append((ext, highs[ext])); zt = -1; ext = i
+            else:
+                if lows[i] <= lows[ext]:
+                    ext = i
+                elif th is not None and highs[i] - lows[ext] >= th:
+                    sw_lo.append((ext, lows[ext])); zt = 1; ext = i
+        # 關鍵點：到這一根為止已確認、在往回看範圍內的波段點裡，離這一根收盤最近、而且至少隔 keyGap 個 ATR 的那一個（不會貼著現價）
+        gap = P["keyGap"] * (atr[i] or 0)
+        hs = [v for (k, v) in sw_hi if k >= i - lookback]
+        ls = [v for (k, v) in sw_lo if k >= i - lookback]
+        if P["keyNear"]:
+            above = [h for h in hs if h > closes[i] + gap]
+            below = [x for x in ls if x < closes[i] - gap]
             key_up[i] = min(above) if above else None
             key_dn[i] = max(below) if below else None
         else:
@@ -158,6 +191,11 @@ def analyze(opens: list[float], highs: list[float], lows: list[float], closes: l
                 events.append((i, "SE"))
                 pos_now = -1
                 entry_key = kd
+        if P["trail"] and entry_key is not None:   # 停損跟著最近的波段點走（只往有利的方向）
+            if pos_now == 1 and key_dn[i] is not None and key_dn[i] < closes[i]:
+                entry_key = max(entry_key, key_dn[i])
+            elif pos_now == -1 and key_up[i] is not None and key_up[i] > closes[i]:
+                entry_key = min(entry_key, key_up[i])
         pos[i] = pos_now
         stop[i] = entry_key if pos_now else None
         stop_at[i] = (entry_key + P["stopBuf"] * (atr[i] or 0) * (1 if pos_now == -1 else -1)) if pos_now and entry_key is not None else None
