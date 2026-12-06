@@ -226,7 +226,7 @@ def test_week_review_marks_the_stopped_short_cover():
     entry = s.open[i_se + 1]
     assert row["why"] == "stop" and row["stopAt"] == round(hi15, 2) and row["ret"] == round((1 - hi15 / entry) * 100 - sm.COST_PCT, 2)
     snap = sm.mrl_snapshot({"9999": s}, {"9999": "測試"}, s.dates[-1])
-    assert snap["liveCols"][-1] == "stop"
+    assert snap["liveCols"][8] == "stop" and snap["liveCols"][9:] == ["emaBack", "above", "below"]
 
 def test_ema_length_per_timeframe():
     """日線 100 根 EMA；分K 都用 20 根（圖上的歷史不夠算 100 根）、週線 20 根、月線 12 根（2026-12-06 使用者：每個週期都要有）。"""
@@ -382,3 +382,23 @@ def test_position_size_is_smaller_when_the_stop_is_far():
     assert mr.size_tenths(223, 238, False) == (10, 6.7)       # 空單：要漲 6.7% 才碰到
     assert mr.size_tenths(100, 75, False)[0] == 10 and mr.size_tenths(100, 160, False)[0] == 2
     assert mr.size_tenths(None, 10)[0] == 10
+
+
+def test_snapshot_gives_what_the_page_needs_to_spot_a_daily_trend_flip_intraday():
+    """日線趨勢剛翻轉的盤中提醒（2026-12-06 使用者）：live 多給 4 根前的 EMA、到昨天為止連續收在均線上／下幾根，前端拿即時價算今天收盤會不會翻成偏多／偏空。"""
+    closes = _trend_then_breakout()
+    s = _series_from(closes)
+    snap = sm.mrl_snapshot({"9999": s}, {"9999": "測試"}, s.dates[-1])
+    row = dict(zip(snap["liveCols"], snap["live"]["9999"]))
+    r = mr.analyze(s.open, s.high, s.low, s.close)
+    i = len(closes) - 1
+    assert row["emaBack"] == round(r["ema"][i - mr.SLOPE_N + 1], 3)
+    # 今天收盤＝昨收的話，用這些欄位算出來的斜率要跟演算法算明天那一根一樣
+    alpha = 2 / (mr.EMA_N + 1)
+    ema_t = r["ema"][i] + alpha * (closes[i] - r["ema"][i])
+    r2 = mr.analyze(s.open + [closes[i]], s.high + [closes[i]], s.low + [closes[i]], s.close + [closes[i]])
+    assert abs((ema_t - r["ema"][i - mr.SLOPE_N + 1]) - (r2["ema"][i + 1] - r2["ema"][i + 1 - mr.SLOPE_N])) < 1e-9
+    k = 0
+    while r["ema"][i - k] is not None and closes[i - k] > r["ema"][i - k]:
+        k += 1
+    assert row["above"] == k and row["below"] == 0

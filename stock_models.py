@@ -1396,6 +1396,14 @@ def _simulate_mrl_short(s: StockSeries, signals: list[tuple[int, dict[str, Any]]
     return simulate_mrl(s, signals, side="short")
 
 
+def _mrl_run(closes: list[float], ema: list[float | None], i: int, side: int) -> int:
+    """到第 i 根為止，連續幾根收盤在均線上面（side=1）／下面（side=−1）。"""
+    k = 0
+    while i - k >= 0 and ema[i - k] is not None and ((closes[i - k] > ema[i - k]) if side == 1 else (closes[i - k] < ema[i - k])):
+        k += 1
+    return k
+
+
 def mrl_snapshot(series: dict[str, StockSeries], names: dict[str, str], until: str) -> dict[str, Any]:
     """最新一天的最小阻力線總覽：各狀態有幾檔、多頭確認／空頭確認名單、今天出場的，以及盤中即時比對用的每檔關鍵點／均線（前端拿即時報價去比）。"""
     counts = {"bull": 0, "bear": 0, "flat": 0, "wait": 0, "longPos": 0, "shortPos": 0}
@@ -1436,11 +1444,14 @@ def mrl_snapshot(series: dict[str, StockSeries], names: dict[str, str], until: s
         live[code] = [pos, {"bull": "b", "bear": "d"}.get(st, "x"), round(s.close[i], 2),
                       round(r["keyUp"][i], 2) if r["keyUp"][i] else None, round(r["keyDn"][i], 2) if r["keyDn"][i] else None,
                       round(r["ema"][i], 2), round(r["atr"][i], 3) if r["atr"][i] else None, round(r["slope"][i], 2),
-                      round(r["stopAt"][i], 2) if r["stopAt"][i] and ((pos == -1 and min_resistance.PARAMS["stopKeyShort"]) or (pos == 1 and min_resistance.PARAMS["stopKeyLong"])) else None]
+                      round(r["stopAt"][i], 2) if r["stopAt"][i] and ((pos == -1 and min_resistance.PARAMS["stopKeyShort"]) or (pos == 1 and min_resistance.PARAMS["stopKeyLong"])) else None,
+                      # 盤中算「今天收盤會不會翻成偏多／偏空」用（2026-12-06 使用者：日線也要趨勢剛翻轉提醒）：今天的斜率＝(今天 EMA − 4 根前 EMA) ÷ ATR、到昨天為止連續收在均線上／下幾根
+                      round(r["ema"][i - min_resistance.SLOPE_N + 1], 3) if i - min_resistance.SLOPE_N + 1 >= 0 and r["ema"][i - min_resistance.SLOPE_N + 1] is not None else None,
+                      _mrl_run(s.close, r["ema"], i, 1), _mrl_run(s.close, r["ema"], i, -1)]
     return {"asOf": until, "params": min_resistance.PARAMS, "counts": counts,
             "bull": sorted(bull, key=lambda x: -(x["pct"] or 0)), "bear": sorted(bear, key=lambda x: (x["pct"] or 0)),
             "exitLong": sorted(exit_long, key=lambda x: (x["pct"] or 0)), "exitShort": sorted(exit_short, key=lambda x: -(x["pct"] or 0)), "live": live,
-            "liveCols": ["pos", "state", "prevClose", "keyUp", "keyDn", "ema", "atr", "slope", "stop"]}
+            "liveCols": ["pos", "state", "prevClose", "keyUp", "keyDn", "ema", "atr", "slope", "stop", "emaBack", "above", "below"]}
 
 
 MRL_WEEK_DAYS = 5
