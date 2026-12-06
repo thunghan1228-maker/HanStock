@@ -373,3 +373,12 @@ def test_daily_stop_is_the_15_day_low_hit_intraday():
     assert t["exitIdx"] == len(c) and t["exit"] == round(lo15, 2) and t["ret"] == round((lo15 / t["entry"] - 1) * 100 - sm.COST_PCT, 2)
     # 5 分K 不變：還是關鍵點停損
     assert mr.analyze(*_ohlc(closes), tf="m5")["params"]["stopDays"] == 0
+
+
+def test_position_size_is_smaller_when_the_stop_is_far():
+    """建議買平常的幾成＝1 成 ÷ 停損距離（最多 10 成）：停損越遠買越少，被停損時大約只賠平常一筆的 1 成（2026-12-06 使用者）。"""
+    assert mr.size_tenths(73.6, 48.3, True) == (3, 34.4)      # 敬鵬：要跌 34.4% 才碰到停損 → 只買 3 成
+    assert mr.size_tenths(100, 92, True) == (10, 8.0)         # 停損近（跌 8%）→ 照平常的量
+    assert mr.size_tenths(223, 238, False) == (10, 6.7)       # 空單：要漲 6.7% 才碰到
+    assert mr.size_tenths(100, 75, False)[0] == 10 and mr.size_tenths(100, 160, False)[0] == 2
+    assert mr.size_tenths(None, 10)[0] == 10

@@ -25,7 +25,8 @@ TW_TZ = timezone(timedelta(hours=8))
 BAR_MS = 5 * 60 * 1000
 KEEP_BARS = 320          # 每檔留幾根（EMA20 ＋ 斜率 ＋ 關鍵點往回看 108 根，320 根綽綽有餘）
 HISTORY_BARS = 300       # 第一次看到這檔時，從資料庫補幾根昨天以前的 5 分K
-KIND_NAMES = {"TB": "趨勢剛轉成偏多（等收盤突破關鍵點）", "TS": "趨勢剛轉成偏空（等收盤跌破關鍵點）", "LE": "多單進場（突破關鍵點）", "SE": "空單進場（跌破關鍵點）", "LX": "多單出場（跌破關鍵點停損／破線／斜率轉平）", "SX": "空單回補（站回關鍵點／站上均線／斜率轉平）"}
+KIND_NAMES = {"KU": "空手時收盤突破上方關鍵點（趨勢還不是偏多，先注意）", "KD": "空手時收盤跌破下方關鍵點（趨勢還不是偏空，先注意）",
+              "TB": "趨勢剛轉成偏多（等收盤突破關鍵點）", "TS": "趨勢剛轉成偏空（等收盤跌破關鍵點）", "LE": "多單進場（突破關鍵點）", "SE": "空單進場（跌破關鍵點）", "LX": "多單出場（跌破關鍵點停損／破線／斜率轉平）", "SX": "空單回補（站回關鍵點／站上均線／斜率轉平）"}
 _table_ready = False
 _lock = threading.RLock()
 
@@ -138,6 +139,15 @@ class MrlIntradayMonitor:
                     key_level = trig   # 停損出場／回補：key 欄放停損觸發價，前端顯示「站回／跌破 xx」
             out.append({"tradeDate": trade_date, "code": code, "name": name, "groupName": group, "kind": kind, "barTs": ts + BAR_MS, "price": lst[-1]["close"],
                         "ema": round(res["ema"][i], 3) if res["ema"][i] is not None else None, "key": round(key_level, 3) if key_level else None})
+        # 空手時收盤突破上方關鍵點／跌破下方關鍵點，不管現在偏多、偏空還是盤整都要提醒（2026-12-06 使用者）；剛好也是進場（LE／SE）的就不重複
+        if n >= 2 and res["pos"][n - 2] == 0:
+            kinds_now = {k for i, k in res["events"] if i == n - 1}
+            c0, c1 = lst[-2]["close"], lst[-1]["close"]
+            ku, kd = res["keyUp"][n - 2], res["keyDn"][n - 2]
+            for kind, lvl, hit, dup in (("KU", ku, ku is not None and c1 > ku and c0 <= ku, "LE"), ("KD", kd, kd is not None and c1 < kd and c0 >= kd, "SE")):
+                if hit and dup not in kinds_now:
+                    out.append({"tradeDate": trade_date, "code": code, "name": name, "groupName": group, "kind": kind, "barTs": ts + BAR_MS, "price": c1,
+                                "ema": round(res["ema"][n - 1], 3) if res["ema"][n - 1] is not None else None, "key": round(lvl, 3)})
         # 趨勢剛轉成多頭確認／空頭確認（2026-12-06 使用者：轉折突然跑出來，要有警示）：最新這一根的狀態跟前一根不一樣、而且新狀態是多頭／空頭
         if n >= 2:
             ps, cs = res["state"][n - 2], res["state"][n - 1]
