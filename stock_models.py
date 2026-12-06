@@ -217,7 +217,8 @@ MODELS: list[dict[str, Any]] = [
         "backtestRules": [
             "訊號隔天開盤買（開盤就漲停 9.5% 以上買不到，跳過）",
             "出場（任一個先到）：盤中跌破最近 15 天（含前一天）的最低點（停損，每天跟著移，也當停利；出場價＝停損價，開盤就跌破＝開盤價）、收盤跌破均線超過 0.25 個 ATR、均線斜率轉平（5 根變化掉到 0.05 個 ATR 以下）；沒有固定持有天數",
-            "同一檔持有中不重複買；每筆 10 萬元，已扣手續費（買賣各 0.1425% × 2.8 折）＋證交稅 0.3%",
+            "部位：停損越遠買越少——建議買平常的幾成＝1 成 ÷ 停損距離（最多 10 成；平常一筆＝10 萬），被停損時大約只賠平常一筆的 1 成",
+            "同一檔持有中不重複買；已扣手續費（買賣各 0.1425% × 2.8 折）＋證交稅 0.3%",
             "報酬率的本金＝最大資金需求；還沒出場的算「持有中」，照最新收盤算",
         ],
     },
@@ -234,7 +235,7 @@ MODELS: list[dict[str, Any]] = [
             "訊號隔天開盤空（開盤就跌停 9.5% 以上空不到，跳過）",
             "出場（任一個先到）：盤中站上最近 15 天（含前一天）的最高點（停損，每天跟著移，也當停利；出場價＝停損價，開盤就站上＝開盤價）、收盤站上均線超過 0.25 個 ATR、均線斜率轉平；沒有固定持有天數",
             "這是粗略的回測：沒有扣融券費用、借券費，也沒看這檔能不能融券，下單前要確認",
-            "每筆 10 萬元，扣手續費＋證交稅 0.3%；報酬率的本金＝最大資金需求",
+            "部位：停損越遠買越少（跟多方一樣，被停損時大約只賠平常一筆的 1 成）；扣手續費＋證交稅 0.3%；報酬率的本金＝最大資金需求",
         ],
     },
 ]
@@ -1349,6 +1350,7 @@ def _mrl_cond(kind: str) -> Callable[[StockSeries, int], dict[str, Any] | None]:
                "slope": round(r["slope"][i], 2), "outAt": round(out_at, 2)}
         if (kind == "SE" and min_resistance.PARAMS["stopKeyShort"]) or (kind == "LE" and min_resistance.PARAMS["stopKeyLong"]):
             out["stopAt"] = round(r["stopAt"][i], 2) if r["stopAt"][i] else out["key"]   # 停損：日線＝最近 15 天最低（多）／最高（空）點，盤中破就出場（2026-12-06 使用者）
+        out["size"], out["stopDist"] = min_resistance.size_tenths(s.close[i], r["stopAt"][i], kind == "LE")   # 建議買平常的幾成（停損越遠買越少）、停損要跌（漲）幾 % 才碰到
         return out
     return cond
 
@@ -1378,8 +1380,10 @@ def simulate_mrl(s: StockSeries, signals: list[tuple[int, dict[str, Any]]], *, s
             x = n - 1
         exit_px = r["exitPx"][x] if not is_open and r["exitPx"][x] is not None else s.close[x]   # 日線 15 天停損是盤中出場：出場價＝停損價（開盤就跳過去＝開盤價）
         gross = (exit_px / entry - 1) if side == "long" else (1 - exit_px / entry)
+        tenths, _dist = min_resistance.size_tenths(entry, r["stopAt"][i], side == "long")   # 停損越遠買越少（建議買平常的幾成）
         trades.append({"code": s.code, "signal": s.dates[i], "entryDate": s.dates[e], "entry": round(entry, 2), "exitDate": s.dates[x], "exit": round(exit_px, 2),
-                       "ret": round(gross * 100 - COST_PCT, 2), "reason": "hold" if is_open else "mrlExit", "open": is_open, "side": side, "entryIdx": e, "exitIdx": x})
+                       "ret": round(gross * 100 - COST_PCT, 2), "reason": "hold" if is_open else "mrlExit", "open": is_open, "side": side, "entryIdx": e, "exitIdx": x,
+                       "size": tenths / 10})
         busy_until = x
     return trades
 
@@ -1413,10 +1417,15 @@ def mrl_snapshot(series: dict[str, StockSeries], names: dict[str, str], until: s
             continue
         pct = round((s.close[i] / s.close[i - 1] - 1) * 100, 2) if s.close[i - 1] else None
         item = {"code": code, "name": names.get(code, ""), "close": round(s.close[i], 2), "pct": pct}
+        nd = r["params"]["stopDays"] or 15
         if st == "bull" and pos == 0:
-            bull.append({**item, "key": round(r["keyUp"][i], 2) if r["keyUp"][i] else None})
+            ku = r["keyUp"][i]
+            sz = min_resistance.size_tenths(ku, min(s.low[max(0, i - nd + 1):i + 1]), True) if ku else (None, None)   # 突破進場的話：建議買幾成（停損＝最近 15 天最低點）
+            bull.append({**item, "key": round(ku, 2) if ku else None, "size": sz[0], "stopDist": sz[1]})
         elif st == "bear" and pos == 0:
-            bear.append({**item, "key": round(r["keyDn"][i], 2) if r["keyDn"][i] else None})
+            kd = r["keyDn"][i]
+            sz = min_resistance.size_tenths(kd, max(s.high[max(0, i - nd + 1):i + 1]), False) if kd else (None, None)
+            bear.append({**item, "key": round(kd, 2) if kd else None, "size": sz[0], "stopDist": sz[1]})
         ev = r["ev"].get(i)
         if ev == "LX":
             exit_long.append(item)
@@ -1688,6 +1697,7 @@ def summarize(trades: list[dict[str, Any]], series: dict[str, StockSeries], days
     losses = [t["ret"] for t in closed if t["ret"] <= 0]
     day_pos = {d: k for k, d in enumerate(days)}
     held = [0] * len(days)
+    held_w = [0.0] * len(days)        # 當天抱著的部位合計（幾個「10 萬」）
     pnl_day = [0.0] * len(days)       # 當天收盤的累計損益（已實現＋未實現）
     realized_on = [0.0] * len(days)
     for t in trades:
@@ -1696,11 +1706,13 @@ def summarize(trades: list[dict[str, Any]], series: dict[str, StockSeries], days
             k = day_pos.get(s.dates[j])
             if k is None:
                 continue
+            w = t.get("size", 1.0)   # 部位大小（最小阻力線：停損越遠買越少；其他模型都是 1＝每筆 10 萬）
             held[k] += 1
+            held_w[k] += w
             if j == t["exitIdx"] and not t["open"]:
-                realized_on[k] += POSITION_NTD * t["ret"] / 100          # 出場那天：已實現（含手續費、稅）
+                realized_on[k] += POSITION_NTD * w * t["ret"] / 100          # 出場那天：已實現（含手續費、稅）
             else:
-                pnl_day[k] += POSITION_NTD * (s.close[j] / t["entry"] - 1) * (-1 if t.get("side") == "short" else 1)   # 持有中：照當天收盤的未實現（空單賺跌）
+                pnl_day[k] += POSITION_NTD * w * (s.close[j] / t["entry"] - 1) * (-1 if t.get("side") == "short" else 1)   # 持有中：照當天收盤的未實現（空單賺跌）
     # 每天收盤的累計損益＝之前已實現的合計＋當天還抱著的未實現
     curve = []
     acc = 0.0
@@ -1708,7 +1720,7 @@ def summarize(trades: list[dict[str, Any]], series: dict[str, StockSeries], days
         acc += realized_on[k]
         curve.append(acc + pnl_day[k])
     max_conc = max(held) if held else 0
-    capital = max_conc * POSITION_NTD
+    capital = round(max(held_w) * POSITION_NTD) if held_w else 0
     total = curve[-1] if curve else 0.0
     mdd = 0.0
     if capital > 0:

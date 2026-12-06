@@ -65,6 +65,19 @@ def _sum(values: list[float]) -> float:
     return total
 
 
+SIZE_RISK = 0.10   # 部位大小：停損越遠買越少，被停損時大約只賠「平常一筆」的 1 成（2026-12-06 使用者＋回測：本金報酬幾乎一樣，最慘一筆從賠 1.4 筆變 0.3 筆）
+
+
+def size_tenths(price: float | None, stop: float | None, long_side: bool = True) -> tuple[int, float | None]:
+    """建議買平常的幾成（1～10）＝1 成 ÷ 停損距離（最多 10 成），和停損距離（%）。停損距離＝現價跌（空單：漲）多少 % 會碰到停損。"""
+    if not price or stop is None or price <= 0:
+        return 10, None
+    dist = (price - stop) / price if long_side else (stop - price) / price
+    if dist <= 0:
+        return 10, round(dist * 100, 1)
+    return max(1, min(10, int(min(1.0, SIZE_RISK / dist) * 10 + 0.5))), round(dist * 100, 1)   # 四捨五入（跟 JS 的 Math.round 一樣，不用 Python 的銀行家進位）
+
+
 def key_lookback(tf: str) -> int:
     return KEY_LOOKBACK.get(tf, 60)
 
