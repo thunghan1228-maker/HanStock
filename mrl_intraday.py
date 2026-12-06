@@ -131,8 +131,8 @@ class MrlIntradayMonitor:
                 continue
             key = (res["keyUp"] if kind == "LE" else res["keyDn"] if kind == "SE" else None)
             key_level = key[i - 1] if key and i else None
-            if kind == "SX" and i and res["stop"][i - 1] and lst[-1]["close"] > res["stop"][i - 1]:
-                key_level = res["stop"][i - 1]   # 站回關鍵點（停損）回補：key 欄放停損價，前端顯示「站回 xx」
+            if kind == "SX" and i and res["stop"][i - 1] and lst[-1]["close"] > res["stop"][i - 1] + res["params"]["stopBuf"] * (res["atr"][i] or 0):
+                key_level = res["stop"][i - 1] + res["params"]["stopBuf"] * (res["atr"][i] or 0)   # 站回關鍵點（停損）回補：key 欄放停損觸發價，前端顯示「站回 xx」
             out.append({"tradeDate": trade_date, "code": code, "name": name, "groupName": group, "kind": kind, "barTs": ts + BAR_MS, "price": lst[-1]["close"],
                         "ema": round(res["ema"][i], 3) if res["ema"][i] is not None else None, "key": round(key_level, 3) if key_level else None})
         if out and persist:

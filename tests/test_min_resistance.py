@@ -35,7 +35,7 @@ def test_matches_shared_fixture():
         e = c["expect"]
         assert [list(x) for x in r["events"]] == e["events"], c["name"]
         assert r["state"] == e["state"] and r["pos"] == e["pos"] and r["dir"] == e["dir"], c["name"]
-        assert r["keyUp"] == e["keyUp"] and r["keyDn"] == e["keyDn"] and r["stop"] == e["stop"], c["name"]
+        assert r["keyUp"] == e["keyUp"] and r["keyDn"] == e["keyDn"] and r["stop"] == e["stop"] and r["stopAt"] == e["stopAt"], c["name"]
         assert [r["ema"][i] for i in range(0, len(c["close"]), 10)] == e["emaEvery10"], c["name"]
 
 
@@ -175,16 +175,22 @@ def _short_breakdown():
 
 
 def test_short_stop_covers_when_close_returns_above_the_broken_key_level():
-    """空單停損改近（2026-12-06 使用者）：跌破關鍵點進場後，收盤又站回那個關鍵點＝假跌破，馬上回補，不等遠處的均線。"""
+    """空單停損改近（2026-12-06 使用者）：跌破關鍵點進場後，收盤又站回那個關鍵點再多 0.25 個 ATR＝假跌破，馬上回補，不等遠處的均線。"""
     closes, bottom = _short_breakdown()
     base = mr.analyze(*_ohlc(closes))
     i_se = base["events"][0][0]
     key = base["keyDn"][i_se - 1]
     assert base["events"][0][1] == "SE" and base["stop"][i_se] == key
-    bounce = closes + [key + 0.5]   # 收盤站回被跌破的關鍵點，但離均線還很遠
+    assert base["stopAt"][i_se] > key   # 觸發價＝關鍵點 ＋ 0.25 個 ATR
+    atr = base["atr"][i_se]
+    # 剛站回關鍵點、還沒超過緩衝：不補
+    inside = mr.analyze(*_ohlc(closes + [key + 0.1 * atr]))
+    assert [k for _, k in inside["events"]] == ["SE"] and inside["pos"][-1] == -1
+    # 站回關鍵點再多超過緩衝（離均線還很遠）：補
+    bounce = closes + [key + 1.5 * atr]
     r = mr.analyze(*_ohlc(bounce))
     assert [k for _, k in r["events"]][:2] == ["SE", "SX"] and r["events"][1][0] == len(bounce) - 1
-    assert r["stop"][-1] is None and r["pos"][-1] == 0
+    assert r["stop"][-1] is None and r["stopAt"][-1] is None and r["pos"][-1] == 0
     # 關掉停損：同一串價格要等均線才回補（這裡還沒到，所以還在空單中）
     off = mr.analyze(*_ohlc(bounce), params={"stopKeyShort": 0})
     assert [k for _, k in off["events"]] == ["SE"] and off["pos"][-1] == -1 and off["stop"][-1] == key
@@ -196,11 +202,12 @@ def test_short_stop_covers_when_close_returns_above_the_broken_key_level():
 def test_week_review_marks_the_stopped_short_cover():
     closes, bottom = _short_breakdown()
     base = mr.analyze(*_ohlc(closes))
-    key = base["keyDn"][base["events"][0][0] - 1]
-    s = _series_from(closes + [key + 0.5])
+    i_se = base["events"][0][0]
+    key = base["keyDn"][i_se - 1]
+    s = _series_from(closes + [key + 1.5 * base["atr"][i_se]])
     wk = sm.mrl_week_review({"9999": s}, {"9999": "測試"}, s.dates[-1], s.dates)
     row = wk["kinds"]["SX"]["rows"][0]
-    assert row["why"] == "stop" and row["stopAt"] == round(key, 2) and row["entry"] is not None and row["ret"] < 0
+    assert row["why"] == "stop" and row["stopAt"] > round(key, 2) and row["entry"] is not None and row["ret"] < 0
     snap = sm.mrl_snapshot({"9999": s}, {"9999": "測試"}, s.dates[-1])
     assert snap["liveCols"][-1] == "stop"
 

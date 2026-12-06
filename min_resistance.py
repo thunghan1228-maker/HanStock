@@ -4,7 +4,7 @@
   一、方向：看一百日指數移動平均線（EMA100）的斜率。向上傾斜且價格穩穩在線上＝多頭；向下傾斜且價格壓在線下＝空頭；走平＝盤整，什麼都不做。
   二、進場：只有「關鍵點」被收盤價明確突破才進場。多頭的關鍵點＝最近一段時間的波段高點（區間上緣）；空頭的關鍵點＝波段低點。
   三、出場：進場後把出場權交給均線——收盤價明確跌破均線（空單：站上），或斜率轉平翻轉，就出場。
-  空單另外加一道近的停損（2026-12-06 使用者：「空單的停損改近一點，站回關鍵點」）：跌破關鍵點進場後，收盤又站回那個關鍵點＝假跌破，馬上回補，
+  空單另外加一道近的停損（2026-12-06 使用者：「空單的停損改近一點，站回關鍵點」）：跌破關鍵點進場後，收盤又站回那個關鍵點（再多 0.25 個 ATR，避免來回洗）＝假跌破，馬上回補，
   不用等遠遠的均線（一年回測空單原本平均 −10%，進場時價格離均線很遠、反彈一次就大賠）。
   三問濾網（顯示用）：1 斜率是否朝著要操作的方向？2 價格是否已用日線收盤突破關鍵點？3 持有中，收盤有沒有實質跌破均線？
 
@@ -28,13 +28,14 @@ PIVOT_L = 5          # 波段高低點：左右各 5 根都沒有更高（低）
 EXIT_BUF_ATR = 0.25  # 收盤跌破均線要超過 0.25 個 ATR 才算「明確」
 STOP_KEY_SHORT = 1   # 空單：收盤站回進場時被跌破的關鍵點＝停損回補（1 開、0 關）
 STOP_KEY_LONG = 0    # 多單：收盤跌回進場時被突破的關鍵點＝停損出場（目前不用，出場權留給均線）
+STOP_BUF_ATR = 0.25  # 停損要收盤站回關鍵點「再多 0.25 個 ATR」才算（2026-12-06 使用者：避免 5 分K 空了又補、補了又空來回洗）
 KEY_LOOKBACK = {"daily": 60, "weekly": 52, "monthly": 36, "m1": 240, "m5": 108, "m10": 80, "m15": 60, "m30": 60, "m60": 60}   # 關鍵點往回看幾根（日線約 3 個月、5 分K 約 2 個交易日）
 
 TF_PARAMS: dict[str, dict[str, Any]] = {"m5": {"emaN": 20}}   # 各週期自己的參數（只有 5 分K 的均線改 20 根 EMA），沒列的週期用 PARAMS
 
 PARAMS = {
     "emaN": EMA_N, "slopeN": SLOPE_N, "atrN": ATR_N, "slopeThr": SLOPE_THR, "slopeExit": SLOPE_EXIT,
-    "confirm": CONFIRM_BARS, "pivotL": PIVOT_L, "exitBuf": EXIT_BUF_ATR, "stopKeyShort": STOP_KEY_SHORT, "stopKeyLong": STOP_KEY_LONG,
+    "confirm": CONFIRM_BARS, "pivotL": PIVOT_L, "exitBuf": EXIT_BUF_ATR, "stopKeyShort": STOP_KEY_SHORT, "stopKeyLong": STOP_KEY_LONG, "stopBuf": STOP_BUF_ATR,
 }
 
 
@@ -52,7 +53,8 @@ def key_lookback(tf: str) -> int:
 
 def analyze(opens: list[float], highs: list[float], lows: list[float], closes: list[float], tf: str = "daily", params: dict[str, Any] | None = None) -> dict[str, Any]:
     """回傳每一根的：ema、atr、slope（單位 ATR）、dir（+1／0／−1）、state、keyUp／keyDn（關鍵點，只用「前一根為止」已確認的高低點）、
-    pos（持有中：+1 多單／−1 空單／0）、stop（持有中的停損價＝進場時被突破／跌破的關鍵點；沒持有是 None）以及事件列表 events＝[(i, 'LE'|'LX'|'SE'|'SX')]（多單進／出、空單進／出，都在 i 這一根收盤確認）。
+    pos（持有中：+1 多單／−1 空單／0）、stop（持有中的停損基準＝進場時被突破／跌破的關鍵點；沒持有是 None）、
+    stopAt（停損真正的觸發價＝停損基準 ± stopBuf 個 ATR：空單收盤站上它才回補）以及事件列表 events＝[(i, 'LE'|'LX'|'SE'|'SX')]（多單進／出、空單進／出，都在 i 這一根收盤確認）。
     沒有足夠 K 棒的欄位是 None。"""
     P = {**PARAMS, **TF_PARAMS.get(tf, {}), **(params or {})}
     n = len(closes)
@@ -65,10 +67,11 @@ def analyze(opens: list[float], highs: list[float], lows: list[float], closes: l
     key_dn: list[float | None] = [None] * n
     pos = [0] * n
     stop: list[float | None] = [None] * n
+    stop_at: list[float | None] = [None] * n
     events: list[tuple[int, str]] = []
     EN, SN, AN, L = P["emaN"], P["slopeN"], P["atrN"], P["pivotL"]
     if n < EN:
-        return {"ema": ema, "atr": atr, "slope": slope, "dir": direction, "state": state, "keyUp": key_up, "keyDn": key_dn, "pos": pos, "stop": stop, "events": events, "params": P}
+        return {"ema": ema, "atr": atr, "slope": slope, "dir": direction, "state": state, "keyUp": key_up, "keyDn": key_dn, "pos": pos, "stop": stop, "stopAt": stop_at, "events": events, "params": P}
     alpha = 2.0 / (EN + 1)
     ema[EN - 1] = _sum(closes[:EN]) / EN
     for i in range(EN, n):
@@ -124,16 +127,17 @@ def analyze(opens: list[float], highs: list[float], lows: list[float], closes: l
         if ema[i] is None or slope[i] is None:
             pos[i] = pos_now
             stop[i] = entry_key if pos_now else None
+            stop_at[i] = entry_key if pos_now else None
             continue
         # 出場（先處理，進場要等下一根）
         if pos_now == 1:
             buf = P["exitBuf"] * (atr[i] or 0)
-            if closes[i] < ema[i] - buf or slope[i] <= P["slopeExit"] or (P["stopKeyLong"] and entry_key is not None and closes[i] < entry_key):
+            if closes[i] < ema[i] - buf or slope[i] <= P["slopeExit"] or (P["stopKeyLong"] and entry_key is not None and closes[i] < entry_key - P["stopBuf"] * (atr[i] or 0)):
                 events.append((i, "LX"))
                 pos_now = 0
         elif pos_now == -1:
             buf = P["exitBuf"] * (atr[i] or 0)
-            if closes[i] > ema[i] + buf or slope[i] >= -P["slopeExit"] or (P["stopKeyShort"] and entry_key is not None and closes[i] > entry_key):
+            if closes[i] > ema[i] + buf or slope[i] >= -P["slopeExit"] or (P["stopKeyShort"] and entry_key is not None and closes[i] > entry_key + P["stopBuf"] * (atr[i] or 0)):
                 events.append((i, "SX"))
                 pos_now = 0
         # 進場：用「前一根為止」的關鍵點（key_up[i-1]），這一根收盤才第一次站上／跌破
@@ -149,7 +153,8 @@ def analyze(opens: list[float], highs: list[float], lows: list[float], closes: l
                 entry_key = kd
         pos[i] = pos_now
         stop[i] = entry_key if pos_now else None
-    return {"ema": ema, "atr": atr, "slope": slope, "dir": direction, "state": state, "keyUp": key_up, "keyDn": key_dn, "pos": pos, "stop": stop, "events": events, "params": P}
+        stop_at[i] = (entry_key + P["stopBuf"] * (atr[i] or 0) * (1 if pos_now == -1 else -1)) if pos_now and entry_key is not None else None
+    return {"ema": ema, "atr": atr, "slope": slope, "dir": direction, "state": state, "keyUp": key_up, "keyDn": key_dn, "pos": pos, "stop": stop, "stopAt": stop_at, "events": events, "params": P}
 
 
 def three_questions(res: dict[str, Any], closes: list[float], i: int | None = None) -> dict[str, Any]:
