@@ -35,6 +35,8 @@ SWING = "zz"         # 波段點怎麼找："zz"＝之字波段（回落／反�
 ZZ_ATR = 2.0         # 之字波段：回落／反彈至少 2 個 ATR 才算一個波段點
 KEY_GAP_ATR = 1.0    # 關鍵點至少離現價 1 個 ATR（太近的不算，2355 那種貼著收盤價的關鍵點就會跳過）
 STOP_BUF_ATR = 0.75  # 停損要收盤站回（跌破）關鍵點再多 0.75 個 ATR 才算（2026-12-06：0.25 → 0.75，回測 75 種組合挑出來的；避免來回洗）
+UP_FALLBACK = 1      # 上方找不到波段高點（創新高）時，用往回看範圍內的最高價（前高）當突破價：收盤站上前高＝再創新高就做多；下方找不到波段低點（創新低）不補，不追空
+                     # （2026-12-06 使用者：空手時上下都要有價位；回測：補前高做多日線總報酬 7920 → 9263、5 分K −128 → +82，補前低追空反而變差）
 KEY_LOOKBACK = {"daily": 60, "weekly": 52, "monthly": 36, "m1": 240, "m5": 108, "m10": 80, "m15": 60, "m30": 60, "m60": 60}   # 關鍵點往回看幾根（日線約 3 個月、5 分K 約 2 個交易日）
 
 # 各週期自己的參數：日線 100 根 EMA（影片原版）；分K 都用 20 根 EMA（5 分K 是使用者指定的；1／10／15／30／60 分用 100 根，圖上的歷史根本不夠算——
@@ -46,7 +48,7 @@ TF_PARAMS: dict[str, dict[str, Any]] = {
 
 PARAMS = {
     "emaN": EMA_N, "slopeN": SLOPE_N, "atrN": ATR_N, "slopeThr": SLOPE_THR, "slopeExit": SLOPE_EXIT,
-    "confirm": CONFIRM_BARS, "pivotL": PIVOT_L, "exitBuf": EXIT_BUF_ATR, "stopKeyShort": STOP_KEY_SHORT, "stopKeyLong": STOP_KEY_LONG, "stopBuf": STOP_BUF_ATR, "keyNear": KEY_NEAR, "trail": TRAIL_STOP, "swing": SWING, "zzATR": ZZ_ATR, "keyGap": KEY_GAP_ATR,
+    "confirm": CONFIRM_BARS, "pivotL": PIVOT_L, "exitBuf": EXIT_BUF_ATR, "stopKeyShort": STOP_KEY_SHORT, "stopKeyLong": STOP_KEY_LONG, "stopBuf": STOP_BUF_ATR, "keyNear": KEY_NEAR, "trail": TRAIL_STOP, "swing": SWING, "zzATR": ZZ_ATR, "keyGap": KEY_GAP_ATR, "upFallback": UP_FALLBACK,
 }
 
 
@@ -164,6 +166,8 @@ def analyze(opens: list[float], highs: list[float], lows: list[float], closes: l
         else:
             key_up[i] = max(hs) if hs else None
             key_dn[i] = min(ls) if ls else None
+        if P["upFallback"] and key_up[i] is None and i >= 1:   # 創新高：上方沒有波段高點 → 前高
+            key_up[i] = max(highs[max(0, i - lookback + 1):i + 1])
         if ema[i] is None or slope[i] is None:
             pos[i] = pos_now
             stop[i] = entry_key if pos_now else None
