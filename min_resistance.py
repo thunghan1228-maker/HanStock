@@ -11,6 +11,7 @@
 這個檔案只有演算法（純函式、不碰資料庫），後端選股模型（stock_models）、回測、單元測試共用；
 前端 K 線圖用的是同一套演算法的 JS 版（tw-groups build/client_body.html 的 mrlAnalyze），兩邊用同一組測試向量對照，結果必須一樣。
 日線、5 分K 共用同一套（用 K 棒根數算，不用天數）。
+5 分K 的均線改用 20 根 EMA（2026-12-06 使用者：「五分鐘的弄二十 EMA，不要弄一百；日線的周期是一百 EMA」），其他週期（日、週、月、1／10／15／30／60 分）照舊 100 根；見 TF_PARAMS。
 """
 
 from __future__ import annotations
@@ -28,6 +29,8 @@ EXIT_BUF_ATR = 0.25  # 收盤跌破均線要超過 0.25 個 ATR 才算「明確�
 STOP_KEY_SHORT = 1   # 空單：收盤站回進場時被跌破的關鍵點＝停損回補（1 開、0 關）
 STOP_KEY_LONG = 0    # 多單：收盤跌回進場時被突破的關鍵點＝停損出場（目前不用，出場權留給均線）
 KEY_LOOKBACK = {"daily": 60, "weekly": 52, "monthly": 36, "m1": 240, "m5": 108, "m10": 80, "m15": 60, "m30": 60, "m60": 60}   # 關鍵點往回看幾根（日線約 3 個月、5 分K 約 2 個交易日）
+
+TF_PARAMS: dict[str, dict[str, Any]] = {"m5": {"emaN": 20}}   # 各週期自己的參數（只有 5 分K 的均線改 20 根 EMA），沒列的週期用 PARAMS
 
 PARAMS = {
     "emaN": EMA_N, "slopeN": SLOPE_N, "atrN": ATR_N, "slopeThr": SLOPE_THR, "slopeExit": SLOPE_EXIT,
@@ -51,7 +54,7 @@ def analyze(opens: list[float], highs: list[float], lows: list[float], closes: l
     """回傳每一根的：ema、atr、slope（單位 ATR）、dir（+1／0／−1）、state、keyUp／keyDn（關鍵點，只用「前一根為止」已確認的高低點）、
     pos（持有中：+1 多單／−1 空單／0）、stop（持有中的停損價＝進場時被突破／跌破的關鍵點；沒持有是 None）以及事件列表 events＝[(i, 'LE'|'LX'|'SE'|'SX')]（多單進／出、空單進／出，都在 i 這一根收盤確認）。
     沒有足夠 K 棒的欄位是 None。"""
-    P = {**PARAMS, **(params or {})}
+    P = {**PARAMS, **TF_PARAMS.get(tf, {}), **(params or {})}
     n = len(closes)
     ema: list[float | None] = [None] * n
     atr: list[float | None] = [None] * n
@@ -178,7 +181,7 @@ def status_text(res: dict[str, Any], i: int | None = None) -> str:
     i = n - 1 if i is None else i
     st, pos = res["state"][i], res["pos"][i]
     if st == "na":
-        return "資料不足（要 100 根以上）"
+        return f"資料不足（要 {res.get('params', PARAMS)['emaN']} 根以上）"
     if pos == 1:
         return "多單持有中（出場權在均線）"
     if pos == -1:
