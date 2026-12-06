@@ -1,7 +1,7 @@
-"""最小阻力線・5 分K 盤中即時偵測（2026-12-06 使用者：Trading Mind 影片的方法，5 分K 的一百根 EMA 也要用，盤中有訊號要跳出來）。
+"""最小阻力線・5 分K 盤中即時偵測（2026-12-06 使用者：Trading Mind 影片的方法，5 分K 也要用，盤中有訊號要跳出來；5 分K 的均線是 20 根 EMA，日線才是 100 根）。
 
 演算法在 min_resistance.py（日線、5 分K 共用，用 K 棒根數算）。這裡只做「盤中一根 5 分K 收完就跑一次」：
-  - 每檔記最近 KEEP_BARS 根 5 分K（第一次看到這檔時，用 bars_5m 本機資料庫裡昨天以前＋今天已經存的補起來，所以不用等 100 根）
+  - 每檔記最近 KEEP_BARS 根 5 分K（第一次看到這檔時，用 bars_5m 本機資料庫裡昨天以前＋今天已經存的補起來，所以不用等 20 根）
   - 每根收完（只認完整收盤）跑一次 analyze，最新那根有進場／出場事件才記一筆
   - 事件存進自己的表 mrl_5m_signals（不放進 intraday_signals：那張表是訊號中心各分頁的來源，新種類會混進去）；前端 /api/hub/mrl-signals 讀
 
@@ -23,7 +23,7 @@ from stock_bars_5m_store import load_stock_bars_5m_before, load_stock_bars_5m_on
 logger = logging.getLogger("hanstock.mrl_intraday")
 TW_TZ = timezone(timedelta(hours=8))
 BAR_MS = 5 * 60 * 1000
-KEEP_BARS = 320          # 每檔留幾根（EMA100 ＋ 斜率 ＋ 關鍵點往回看 108 根，320 根綽綽有餘）
+KEEP_BARS = 320          # 每檔留幾根（EMA20 ＋ 斜率 ＋ 關鍵點往回看 108 根，320 根綽綽有餘）
 HISTORY_BARS = 300       # 第一次看到這檔時，從資料庫補幾根昨天以前的 5 分K
 KIND_NAMES = {"LE": "多單進場（突破關鍵點）", "SE": "空單進場（跌破關鍵點）", "LX": "多單出場（破線／斜率轉平）", "SX": "空單回補（站回關鍵點／站上均線／斜率轉平）"}
 _table_ready = False

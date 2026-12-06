@@ -203,3 +203,17 @@ def test_week_review_marks_the_stopped_short_cover():
     assert row["why"] == "stop" and row["stopAt"] == round(key, 2) and row["entry"] is not None and row["ret"] < 0
     snap = sm.mrl_snapshot({"9999": s}, {"9999": "測試"}, s.dates[-1])
     assert snap["liveCols"][-1] == "stop"
+
+
+def test_five_minute_uses_ema20_and_other_timeframes_keep_ema100():
+    """2026-12-06 使用者：5 分K 的均線改 20 根 EMA，日線（和其他週期）照舊 100 根。"""
+    closes = [100 + i * 0.05 for i in range(150)]
+    m5 = mr.analyze(*_ohlc(closes), tf="m5")
+    daily = mr.analyze(*_ohlc(closes), tf="daily")
+    assert m5["params"]["emaN"] == 20 and m5["ema"][18] is None and m5["ema"][19] is not None
+    assert daily["params"]["emaN"] == 100 and daily["ema"][98] is None and daily["ema"][99] is not None
+    for tf in ("m1", "m10", "m15", "m30", "m60", "weekly", "monthly"):
+        assert mr.analyze(*_ohlc(closes), tf=tf)["params"]["emaN"] == 100, tf
+    short = mr.analyze(*_ohlc(closes[:60]), tf="m5")
+    assert short["state"][-1] != "na" and mr.status_text(mr.analyze(*_ohlc(closes[:10]), tf="m5")) == "資料不足（要 20 根以上）"
+    assert mr.status_text(mr.analyze(*_ohlc(closes[:50]), tf="daily")) == "資料不足（要 100 根以上）"
