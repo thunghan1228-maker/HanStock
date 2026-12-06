@@ -35,7 +35,7 @@ def test_matches_shared_fixture():
         e = c["expect"]
         assert [list(x) for x in r["events"]] == e["events"], c["name"]
         assert r["state"] == e["state"] and r["pos"] == e["pos"] and r["dir"] == e["dir"], c["name"]
-        assert r["keyUp"] == e["keyUp"] and r["keyDn"] == e["keyDn"], c["name"]
+        assert r["keyUp"] == e["keyUp"] and r["keyDn"] == e["keyDn"] and r["stop"] == e["stop"], c["name"]
         assert [r["ema"][i] for i in range(0, len(c["close"]), 10)] == e["emaEvery10"], c["name"]
 
 
@@ -133,3 +133,73 @@ def test_snapshot_lists_only_liquid_stocks_in_trend_states():
     assert snap["asOf"] == s.dates[-1] and "liveCols" in snap
     assert snap["counts"]["longPos"] == 1
     assert "9999" in snap["live"] and snap["live"]["9999"][0] == 1
+
+
+def test_week_review_lists_the_four_signal_kinds_with_their_outcomes():
+    """上週回顧：進場／出場各自帶「這一筆交易的報酬」和「訊號後往對的方向走了幾 %」。"""
+    base = _trend_then_breakout()
+    closes = base + [base[-1] + 6 + k for k in range(5)] + [base[-1] - 20 - 3 * k for k in range(12)]
+    s = _series_from(closes)
+    r = sm._mrl(s)
+    assert [k for _, k in r["events"]][:2] == ["LE", "LX"], r["events"]
+    i_le, i_lx = r["events"][0][0], r["events"][1][0]
+    wk = sm.mrl_week_review({"9999": s}, {"9999": "測試"}, s.dates[-1], s.dates, span=len(s.dates) - i_le + 1)   # 「上週」放寬到從進場前一天起，才看得到進場
+    le = wk["kinds"]["LE"]["rows"][0]
+    assert le["date"] == s.dates[i_le] and le["status"] == "exited" and le["exitDate"] == s.dates[i_lx]
+    assert le["entry"] == round(s.open[i_le + 1], 2) and le["ret"] == round((s.close[i_lx] / s.open[i_le + 1] - 1) * 100 - sm.COST_PCT, 2)
+    lx = wk["kinds"]["LX"]["rows"][0]
+    assert lx["date"] == s.dates[i_lx] and lx["ret"] == le["ret"] and lx["why"] in ("break", "flat")
+    assert lx["fwd"] == round(-(s.close[-1] / s.close[i_lx] - 1) * 100, 2)   # 多單出場後又跌＝出場是對的（fwd 為正）
+    assert wk["kinds"]["LE"]["tradeN"] == 1 and wk["kinds"]["LX"]["tradeN"] == 1
+    assert wk["kinds"]["SE"]["n"] == 0 and wk["kinds"]["SX"]["n"] == 0
+    # 只看最近 5 天：進場在更早，不列
+    recent = sm.mrl_week_review({"9999": s}, {"9999": "測試"}, s.dates[-1], s.dates)
+    assert recent["days"] == s.dates[-5:] and recent["kinds"]["LE"]["n"] == 0
+
+
+def test_week_review_signal_on_the_last_day_is_pending():
+    base = _trend_then_breakout()
+    s = _series_from(base[:125])   # 最後一根就是突破那根
+    assert sm._mrl(s)["events"][-1][0] == len(s.dates) - 1
+    wk = sm.mrl_week_review({"9999": s}, {"9999": "測試"}, s.dates[-1], s.dates)
+    row = wk["kinds"]["LE"]["rows"][0]
+    assert row["status"] == "pending" and row["ret"] is None and row["fwd"] is None
+
+
+def _short_breakdown():
+    closes = [200 - i * 0.4 for i in range(110)]
+    bottom = closes[-1]
+    closes += [bottom + 1.5, bottom + 2.5, bottom + 1.0, bottom + 2.0, bottom + 0.5, bottom + 2.2, bottom + 1.2, bottom + 0.8, bottom + 1.8, bottom + 1.0, bottom + 0.6, bottom + 1.5, bottom + 1.1, bottom + 0.9]
+    closes += [bottom - 3.0, bottom - 4.0, bottom - 5.0]
+    return closes, bottom
+
+
+def test_short_stop_covers_when_close_returns_above_the_broken_key_level():
+    """空單停損改近（2026-12-06 使用者）：跌破關鍵點進場後，收盤又站回那個關鍵點＝假跌破，馬上回補，不等遠處的均線。"""
+    closes, bottom = _short_breakdown()
+    base = mr.analyze(*_ohlc(closes))
+    i_se = base["events"][0][0]
+    key = base["keyDn"][i_se - 1]
+    assert base["events"][0][1] == "SE" and base["stop"][i_se] == key
+    bounce = closes + [key + 0.5]   # 收盤站回被跌破的關鍵點，但離均線還很遠
+    r = mr.analyze(*_ohlc(bounce))
+    assert [k for _, k in r["events"]][:2] == ["SE", "SX"] and r["events"][1][0] == len(bounce) - 1
+    assert r["stop"][-1] is None and r["pos"][-1] == 0
+    # 關掉停損：同一串價格要等均線才回補（這裡還沒到，所以還在空單中）
+    off = mr.analyze(*_ohlc(bounce), params={"stopKeyShort": 0})
+    assert [k for _, k in off["events"]] == ["SE"] and off["pos"][-1] == -1 and off["stop"][-1] == key
+    # 沒站回關鍵點的小反彈不算
+    small = mr.analyze(*_ohlc(closes + [key - 1.0]))
+    assert [k for _, k in small["events"]] == ["SE"] and small["pos"][-1] == -1
+
+
+def test_week_review_marks_the_stopped_short_cover():
+    closes, bottom = _short_breakdown()
+    base = mr.analyze(*_ohlc(closes))
+    key = base["keyDn"][base["events"][0][0] - 1]
+    s = _series_from(closes + [key + 0.5])
+    wk = sm.mrl_week_review({"9999": s}, {"9999": "測試"}, s.dates[-1], s.dates)
+    row = wk["kinds"]["SX"]["rows"][0]
+    assert row["why"] == "stop" and row["stopAt"] == round(key, 2) and row["entry"] is not None and row["ret"] < 0
+    snap = sm.mrl_snapshot({"9999": s}, {"9999": "測試"}, s.dates[-1])
+    assert snap["liveCols"][-1] == "stop"
