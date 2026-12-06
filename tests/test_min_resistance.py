@@ -148,7 +148,7 @@ def test_week_review_lists_the_four_signal_kinds_with_their_outcomes():
     assert le["date"] == s.dates[i_le] and le["status"] == "exited" and le["exitDate"] == s.dates[i_lx]
     assert le["entry"] == round(s.open[i_le + 1], 2) and le["ret"] == round((s.close[i_lx] / s.open[i_le + 1] - 1) * 100 - sm.COST_PCT, 2)
     lx = wk["kinds"]["LX"]["rows"][0]
-    assert lx["date"] == s.dates[i_lx] and lx["ret"] == le["ret"] and lx["why"] in ("break", "flat")
+    assert lx["date"] == s.dates[i_lx] and lx["ret"] == le["ret"] and lx["why"] in ("break", "flat", "stop")
     assert lx["fwd"] == round(-(s.close[-1] / s.close[i_lx] - 1) * 100, 2)   # 多單出場後又跌＝出場是對的（fwd 為正）
     assert wk["kinds"]["LE"]["tradeN"] == 1 and wk["kinds"]["LX"]["tradeN"] == 1
     assert wk["kinds"]["SE"]["n"] == 0 and wk["kinds"]["SX"]["n"] == 0
@@ -224,3 +224,23 @@ def test_five_minute_uses_ema20_and_other_timeframes_keep_ema100():
     short = mr.analyze(*_ohlc(closes[:60]), tf="m5")
     assert short["state"][-1] != "na" and mr.status_text(mr.analyze(*_ohlc(closes[:10]), tf="m5")) == "資料不足（要 20 根以上）"
     assert mr.status_text(mr.analyze(*_ohlc(closes[:50]), tf="daily")) == "資料不足（要 100 根以上）"
+
+
+def test_long_stop_exits_when_close_falls_back_below_the_broken_key_level():
+    """做多也有防守停損線（2026-12-06 使用者）：突破關鍵點進場後，收盤又跌回關鍵點再少 0.25 個 ATR＝假突破，馬上出場，不等均線。"""
+    closes = _trend_then_breakout()
+    base = mr.analyze(*_ohlc(closes))
+    i_le = base["events"][0][0]
+    key = base["keyUp"][i_le - 1]
+    assert base["events"][0][1] == "LE" and base["stop"][i_le] == key and base["stopAt"][i_le] < key   # 觸發價＝關鍵點 − 0.25 個 ATR
+    atr = base["atr"][i_le]
+    # 還沒跌破緩衝：不出場
+    inside = mr.analyze(*_ohlc(closes + [key - 0.1 * atr]))
+    assert [k for _, k in inside["events"]] == ["LE"] and inside["pos"][-1] == 1
+    # 跌回關鍵點再少超過緩衝（離均線還很遠）：出場
+    broken = closes + [key - 1.5 * atr]
+    r = mr.analyze(*_ohlc(broken))
+    assert [k for _, k in r["events"]][:2] == ["LE", "LX"] and r["events"][1][0] == len(broken) - 1 and r["stop"][-1] is None
+    # 關掉多單停損：同一串價格要等均線才出場（這裡還沒到）
+    off = mr.analyze(*_ohlc(broken), params={"stopKeyLong": 0})
+    assert [k for _, k in off["events"]] == ["LE"] and off["pos"][-1] == 1
