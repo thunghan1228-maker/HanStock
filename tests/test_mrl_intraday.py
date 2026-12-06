@@ -74,6 +74,23 @@ class MrlIntradayTests(unittest.TestCase):
             mon.on_bar_completed("2330", bars[-1])
         self.assertEqual(len(mi.load_signals(bars and first["tradeDate"])), before)
 
+    def test_emits_trend_flip_once_when_the_state_turns_bull(self):
+        """趨勢剛轉成多頭確認（2026-12-06 使用者：轉折要有警示）：只在狀態變成多頭的那一根提醒一次，在進場之前。"""
+        bars = self._bars("2330")
+        mon = mi.MrlIntradayMonitor()
+        emitted = []
+        with patch.object(mi, "_group_and_name", return_value=("", "測試股")):
+            for b in bars:
+                emitted += mon.on_bar_completed("2330", b, persist=False)
+        kinds = [e["kind"] for e in emitted]
+        self.assertEqual(kinds.count("TB"), 1, kinds)
+        tb = next(e for e in emitted if e["kind"] == "TB")
+        le = next(e for e in emitted if e["kind"] == "LE")
+        self.assertLessEqual(tb["barTs"], le["barTs"])   # 轉多頭確認不會晚於進場（同一根也可以）
+        self.assertEqual(tb["barTs"] % BAR_MS, 0)
+        self.assertTrue(tb["key"] is None or tb["key"] > 0)
+        self.assertIn("TB", mi.KIND_NAMES)
+
     def test_warm_start_uses_stored_bars_so_no_100_bar_wait(self):
         bars = self._bars("2454")
         cut = len(bars) - 25                      # 前面都已經存在資料庫，監控是「重開機」後才開始收新的
