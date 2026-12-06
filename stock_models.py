@@ -24,6 +24,7 @@ from bisect import bisect_left
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable
 
+import min_resistance
 from database import get_connection, initialize_database
 from fundamentals_daily import BIG_HOLDER_LEVELS, _schema as _fundamentals_schema
 
@@ -32,6 +33,7 @@ TW_TZ = timezone(timedelta(hours=8))
 
 BACKTEST_DAYS = 250            # 回測一年
 WARMUP_DAYS = 70               # 60 日均線、20 日新高要先有的交易日
+MRL_EXTRA_DAYS = 65            # 實際多讀幾天日K（暖身 70＋65＝135）：最小阻力線的 100 日均線要 100 根才開始算（2026-12-06）；資料庫不夠長也沒關係，只是回測前面幾天沒有最小阻力線訊號
 HOLD_DAYS = 10
 POSITION_NTD = 100_000
 FEE_DISCOUNT = 0.28            # 2026-11-28 使用者：手續費 0.1425% 打 2.8 折
@@ -55,6 +57,7 @@ CATEGORIES = [
     {"key": "growth", "name": "營收成長"},
     {"key": "combo", "name": "綜合"},
     {"key": "short", "name": "短線"},
+    {"key": "trend", "name": "趨勢（最小阻力線）"},
 ]
 MODELS: list[dict[str, Any]] = [
     {
@@ -200,6 +203,38 @@ MODELS: list[dict[str, Any]] = [
             "盤中先後順序不知道：當天碰到停損價就當作停損",
             "每筆 10 萬元；成本：手續費買賣各 0.1425% × 2.8 折＋當沖證交稅減半 0.15%",
             "不是每檔都能現股當沖先賣（要在可先賣後買的名單上），下單前要確認",
+        ],
+    },
+    {
+        "key": "mrlLong", "cat": "trend", "name": "最小阻力線多", "ref": 13, "side": "long",
+        "idea": "2026-12-06 使用者（Trading Mind 影片）：只看日線一百日指數均線的斜率定方向，多頭確認後，等收盤突破「關鍵點」（區間上緣的波段高點）才進場，進場後出場權完全交給均線。",
+        "rules": [
+            "一百日指數移動平均線（EMA100）向上傾斜：5 根的變化超過 0.10 個 ATR（20 日平均真實波幅）",
+            "價格連續 3 天以上收在均線上方（多頭確認）",
+            "關鍵點＝前面 60 根 K 棒裡確認過的最高波段高點（左右各 5 根都沒有更高），當天收盤第一次站上它（前一天收盤還在它下面）",
+            "收盤 ≥ 10 元、20 日平均成交值 ≥ 3000 萬；不看大盤",
+        ],
+        "backtestRules": [
+            "訊號隔天開盤買（開盤就漲停 9.5% 以上買不到，跳過）",
+            "出場：收盤跌破均線超過 0.25 個 ATR，或均線斜率轉平（5 根變化掉到 0.05 個 ATR 以下）；沒有固定持有天數、沒有停損價",
+            "同一檔持有中不重複買；每筆 10 萬元，已扣手續費（買賣各 0.1425% × 2.8 折）＋證交稅 0.3%",
+            "報酬率的本金＝最大資金需求；還沒出場的算「持有中」，照最新收盤算",
+        ],
+    },
+    {
+        "key": "mrlShort", "cat": "trend", "name": "最小阻力線空", "ref": 14, "side": "short",
+        "idea": "最小阻力線的空方：均線向下、價格壓在線下，等收盤跌破關鍵點（區間下緣的波段低點）才放空，進場後出場權交給均線。",
+        "rules": [
+            "一百日指數移動平均線（EMA100）向下傾斜：5 根的變化低於 −0.10 個 ATR",
+            "價格連續 3 天以上收在均線下方（空頭確認）",
+            "關鍵點＝前面 60 根 K 棒裡確認過的最低波段低點，當天收盤第一次跌破它（前一天收盤還在它上面）",
+            "收盤 ≥ 10 元、20 日平均成交值 ≥ 3000 萬；不看大盤",
+        ],
+        "backtestRules": [
+            "訊號隔天開盤空（開盤就跌停 9.5% 以上空不到，跳過）",
+            "出場：收盤站上均線超過 0.25 個 ATR，或均線斜率轉平；沒有固定持有天數、沒有停損價",
+            "這是粗略的回測：沒有扣融券費用、借券費，也沒看這檔能不能融券，下單前要確認",
+            "每筆 10 萬元，扣手續費＋證交稅 0.3%；報酬率的本金＝最大資金需求",
         ],
     },
 ]
@@ -1291,11 +1326,116 @@ def level_signals(s: StockSeries, cond: Callable[[StockSeries, int], dict[str, A
     return out
 
 
+# ------------------------------------------------------------------ 最小阻力線（2026-12-06 使用者：Trading Mind 影片的方法；演算法在 min_resistance.py）
+
+def _mrl(s: StockSeries) -> dict[str, Any]:
+    r = getattr(s, "_mrl", None)
+    if r is None:
+        r = min_resistance.analyze(s.open, s.high, s.low, s.close, "daily")
+        r["ev"] = {i: k for i, k in r["events"]}
+        s._mrl = r   # type: ignore[attr-defined]
+    return r
+
+
+def _mrl_cond(kind: str) -> Callable[[StockSeries, int], dict[str, Any] | None]:
+    def cond(s: StockSeries, i: int) -> dict[str, Any] | None:
+        r = _mrl(s)
+        if r["ev"].get(i) != kind or i < 1 or not s.basic_ok(i):
+            return None
+        key = (r["keyUp"] if kind == "LE" else r["keyDn"])[i - 1]
+        buf = min_resistance.EXIT_BUF_ATR * (r["atr"][i] or 0)
+        out_at = r["ema"][i] - buf if kind == "LE" else r["ema"][i] + buf
+        return {"mrl": "long" if kind == "LE" else "short", "key": round(key, 2) if key else None, "ema": round(r["ema"][i], 2),
+                "slope": round(r["slope"][i], 2), "outAt": round(out_at, 2)}
+    return cond
+
+
+def simulate_mrl(s: StockSeries, signals: list[tuple[int, dict[str, Any]]], *, side: str = "long", **_ignored: Any) -> list[dict[str, Any]]:
+    """最小阻力線：訊號隔天開盤進；出場＝演算法的出場事件（收盤明確跌破／站上均線，或斜率轉平）那天收盤；沒出場就是持有中。"""
+    r = _mrl(s)
+    exit_kind = "LX" if side == "long" else "SX"
+    exits = sorted(i for i, k in r["events"] if k == exit_kind)
+    trades = []
+    busy_until = -1
+    n = len(s.dates)
+    for i, why in signals:
+        if i <= busy_until or i + 1 >= n:
+            continue
+        e = i + 1
+        entry = s.open[e]
+        if entry <= 0:
+            continue
+        if side == "long" and entry >= s.close[i] * (1 + LIMIT_UP_GAP_PCT / 100):
+            continue
+        if side == "short" and entry <= s.close[i] * (1 - LIMIT_UP_GAP_PCT / 100):
+            continue
+        x = next((j for j in exits if j >= e), None)
+        is_open = x is None
+        if x is None:
+            x = n - 1
+        exit_px = s.close[x]
+        gross = (exit_px / entry - 1) if side == "long" else (1 - exit_px / entry)
+        trades.append({"code": s.code, "signal": s.dates[i], "entryDate": s.dates[e], "entry": round(entry, 2), "exitDate": s.dates[x], "exit": round(exit_px, 2),
+                       "ret": round(gross * 100 - COST_PCT, 2), "reason": "hold" if is_open else "mrlExit", "open": is_open, "side": side, "entryIdx": e, "exitIdx": x})
+        busy_until = x
+    return trades
+
+
+def _simulate_mrl_long(s: StockSeries, signals: list[tuple[int, dict[str, Any]]], **kw: Any) -> list[dict[str, Any]]:
+    return simulate_mrl(s, signals, side="long")
+
+
+def _simulate_mrl_short(s: StockSeries, signals: list[tuple[int, dict[str, Any]]], **kw: Any) -> list[dict[str, Any]]:
+    return simulate_mrl(s, signals, side="short")
+
+
+def mrl_snapshot(series: dict[str, StockSeries], names: dict[str, str], until: str) -> dict[str, Any]:
+    """最新一天的最小阻力線總覽：各狀態有幾檔、多頭確認／空頭確認名單、今天出場的，以及盤中即時比對用的每檔關鍵點／均線（前端拿即時報價去比）。"""
+    counts = {"bull": 0, "bear": 0, "flat": 0, "wait": 0, "longPos": 0, "shortPos": 0}
+    bull, bear, exit_long, exit_short = [], [], [], []
+    live: dict[str, list[Any]] = {}
+    for code, s in series.items():
+        i = len(s.dates) - 1
+        if i < 1 or s.dates[i] != until:
+            continue
+        r = _mrl(s)
+        st = r["state"][i]
+        if st == "na":
+            continue
+        counts[st] += 1
+        pos = r["pos"][i]
+        counts["longPos"] += 1 if pos == 1 else 0
+        counts["shortPos"] += 1 if pos == -1 else 0
+        if not s.basic_ok(i):
+            continue
+        pct = round((s.close[i] / s.close[i - 1] - 1) * 100, 2) if s.close[i - 1] else None
+        item = {"code": code, "name": names.get(code, ""), "close": round(s.close[i], 2), "pct": pct}
+        if st == "bull" and pos == 0:
+            bull.append({**item, "key": round(r["keyUp"][i], 2) if r["keyUp"][i] else None})
+        elif st == "bear" and pos == 0:
+            bear.append({**item, "key": round(r["keyDn"][i], 2) if r["keyDn"][i] else None})
+        ev = r["ev"].get(i)
+        if ev == "LX":
+            exit_long.append(item)
+        elif ev == "SX":
+            exit_short.append(item)
+        if pos != 0 or st in ("bull", "bear"):
+            # [持有方向, 狀態(b 多頭／d 空頭／x 其他), 昨收, 關鍵點(多), 關鍵點(空), 百日線, ATR, 斜率]；盤中拿即時價比：站上／跌破關鍵點、跌破／站上百日線
+            live[code] = [pos, {"bull": "b", "bear": "d"}.get(st, "x"), round(s.close[i], 2),
+                          round(r["keyUp"][i], 2) if r["keyUp"][i] else None, round(r["keyDn"][i], 2) if r["keyDn"][i] else None,
+                          round(r["ema"][i], 2), round(r["atr"][i], 3) if r["atr"][i] else None, round(r["slope"][i], 2)]
+    return {"asOf": until, "params": min_resistance.PARAMS, "counts": counts,
+            "bull": sorted(bull, key=lambda x: -(x["pct"] or 0)), "bear": sorted(bear, key=lambda x: (x["pct"] or 0)),
+            "exitLong": sorted(exit_long, key=lambda x: (x["pct"] or 0)), "exitShort": sorted(exit_short, key=lambda x: -(x["pct"] or 0)), "live": live,
+            "liveCols": ["pos", "state", "prevClose", "keyUp", "keyDn", "ema", "atr", "slope"]}
+
+
 CONDITIONS: dict[str, Callable[[StockSeries, int], dict[str, Any] | None]] = {
     "bigInst": cond_big_inst, "kiloBull": cond_kilo_bull, "mainVsRetail": cond_main_vs_retail, "whaleHot": cond_whale_hot,
     "trustGrowth": cond_trust_growth, "bigInstFire": cond_big_inst_fire, "instThenRetail": cond_inst_then_retail,
     "instFirst": cond_inst_first, "revBoom": cond_rev_boom, "multiCombo": cond_multi_combo,
     "groupPullback": cond_group_pullback, "dtShort": cond_dt_short,
+    "mrlLong": _mrl_cond("LE"), "mrlShort": _mrl_cond("SE"),
 }
 
 
@@ -1437,7 +1577,7 @@ def simulate_dt_short(s: StockSeries, signals: list[tuple[int, dict[str, Any]]],
     return trades
 
 
-SIMULATORS: dict[str, Callable[..., list[dict[str, Any]]]] = {"groupPullback": simulate_pullback, "dtShort": simulate_dt_short}
+SIMULATORS: dict[str, Callable[..., list[dict[str, Any]]]] = {"groupPullback": simulate_pullback, "dtShort": simulate_dt_short, "mrlLong": _simulate_mrl_long, "mrlShort": _simulate_mrl_short}
 ALL_TRADES_KEYS = ("groupPullback", "dtShort")   # 輸出整年每一筆交易的模型（筆數少）
 SIGNALERS: dict[str, Callable[..., list[tuple[int, dict[str, Any]]]]] = {"dtShort": level_signals}
 
@@ -1461,7 +1601,7 @@ def summarize(trades: list[dict[str, Any]], series: dict[str, StockSeries], days
             if j == t["exitIdx"] and not t["open"]:
                 realized_on[k] += POSITION_NTD * t["ret"] / 100          # 出場那天：已實現（含手續費、稅）
             else:
-                pnl_day[k] += POSITION_NTD * (s.close[j] / t["entry"] - 1)   # 持有中：照當天收盤的未實現
+                pnl_day[k] += POSITION_NTD * (s.close[j] / t["entry"] - 1) * (-1 if t.get("side") == "short" else 1)   # 持有中：照當天收盤的未實現（空單賺跌）
     # 每天收盤的累計損益＝之前已實現的合計＋當天還抱著的未實現
     curve = []
     acc = 0.0
@@ -1555,7 +1695,7 @@ def prepare_inputs() -> dict[str, Any]:
     from heilong_backtest import _load_bars, _market_codes
 
     initialize_database()
-    days_all = _trade_dates(BACKTEST_DAYS + WARMUP_DAYS + 5)   # 新到舊
+    days_all = _trade_dates(BACKTEST_DAYS + WARMUP_DAYS + MRL_EXTRA_DAYS + 5)   # 新到舊
     if len(days_all) < WARMUP_DAYS + 20:
         return {"status": "empty", "reason": "日K不夠"}
     days_all = list(reversed(days_all))
@@ -1615,7 +1755,7 @@ def compute(now: datetime | None = None, ctx: dict[str, Any] | None = None) -> d
         for code, s in series.items():
             start = bisect_left(s.dates, bt_days[0])
             sig = signaler(s, cond, max(1, start))
-            if spec["key"] not in ("multiCombo", "groupPullback", "dtShort"):   # 共振只看原本九個
+            if spec["key"] not in ("multiCombo", "groupPullback", "dtShort", "mrlLong", "mrlShort"):   # 共振只看原本九個
                 s.hits[spec["key"]] = {i for i, _ in sig}
             trades.extend(sim(s, sig))
             for i, why in sig:
@@ -1667,7 +1807,7 @@ def compute(now: datetime | None = None, ctx: dict[str, Any] | None = None) -> d
                            "why": {**base, "ma5": round(s.ma5[i], 2), "gapMa5": round((s.close[i] / s.ma5[i] - 1) * 100, 1),
                                    "waitAt": round(s.ma5[i] * 1.02, 2)}})
     by_key["groupPullback"]["candidates"] = sorted(candidates, key=lambda c: (c["why"]["group"], c["why"]["gapMa5"], c["code"]))
-    for key in ("groupPullback", "dtShort"):
+    for key in ("groupPullback", "dtShort", "mrlLong", "mrlShort"):
         spec = next(m for m in MODELS if m["key"] == key)
         by_key[key]["backtestRules"] = spec["backtestRules"]
         if spec.get("side"):
@@ -1681,6 +1821,7 @@ def compute(now: datetime | None = None, ctx: dict[str, Any] | None = None) -> d
         "backtest": {"from": bt_days[0], "to": until, "days": len(bt_days), "holdDays": HOLD_DAYS, "position": POSITION_NTD, "costPct": COST_PCT},
         "commonRules": COMMON_RULES, "backtestRules": BACKTEST_RULES, "categories": CATEGORIES, "models": models_out,
         "index": index_out,
+        "mrl": mrl_snapshot(series, names, until),
         "coverage": {"stocks": len(series), "instDays": len(inst_cov), "instFrom": inst_cov[0] if inst_cov else None,
                      "tdccWeeks": len({w[0] for v in tdcc.values() for w in v}), "revenueStocks": len(revenue),
                      "perStock": per_stock_progress(),

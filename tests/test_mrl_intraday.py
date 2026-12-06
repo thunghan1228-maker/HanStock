@@ -1,0 +1,100 @@
+"""最小阻力線 5 分K 盤中即時偵測（mrl_intraday.py）。"""
+from __future__ import annotations
+
+import tempfile
+import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
+from unittest.mock import patch
+
+import database
+import mrl_intraday as mi
+from database import initialize_database
+from otc_index import TW_TZ
+from stock_bars_5m_store import save_stock_bars_5m
+
+BAR_MS = 300_000
+
+
+def _day_starts(first: datetime, days: int, bars_per_day: int = 54) -> list[int]:
+    """連續幾個交易日、每天 54 根 5 分K（09:00～13:25 起算）的 bar-start 毫秒。"""
+    out, d = [], first
+    while len(out) < days * bars_per_day:
+        if d.weekday() < 5:
+            start = d.replace(hour=9, minute=0, second=0, microsecond=0)
+            out += [int((start + timedelta(minutes=5 * k)).timestamp() * 1000) for k in range(bars_per_day)]
+        d += timedelta(days=1)
+    return out
+
+
+def _trend_closes(n: int) -> list[float]:
+    """慢慢往上、整理一段、再突破（跟 test_min_resistance 同一種形狀，拉長到 5 分K 的量）。"""
+    closes = [100 + i * 0.05 for i in range(n - 20)]
+    top = closes[-1]
+    closes += [top - 0.4, top - 0.6, top - 0.2, top - 0.5, top - 0.1, top - 0.55, top - 0.3, top - 0.2, top - 0.45, top - 0.25, top - 0.15, top - 0.4, top - 0.3, top - 0.2]
+    closes += [top + 0.6, top + 0.9, top + 1.2, top + 1.4, top + 1.5, top + 1.6]
+    return closes[:n] if len(closes) >= n else closes
+
+
+class MrlIntradayTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.db_patch = patch.object(database, "DATABASE_PATH", Path(self.temp_dir.name) / "test.db")
+        self.db_patch.start()
+        initialize_database()
+        mi._table_ready = False
+
+    def tearDown(self):
+        self.db_patch.stop()
+        self.temp_dir.cleanup()
+
+    def _bars(self, code: str):
+        closes = _trend_closes(300)
+        starts = _day_starts(datetime(2026, 11, 2, tzinfo=TW_TZ), 6)[: len(closes)]
+        return [{"ts": ts, "open": c, "high": c * 1.001, "low": c * 0.999, "close": c, "volume": 100} for ts, c in zip(starts, closes)]
+
+    def test_emits_entry_only_on_the_bar_that_breaks_out_and_saves_it(self):
+        bars = self._bars("2330")
+        mon = mi.MrlIntradayMonitor()
+        emitted = []
+        with patch.object(mi, "_group_and_name", return_value=("測試族群", "測試股")):
+            for b in bars:
+                emitted += mon.on_bar_completed("2330", b)
+        kinds = [e["kind"] for e in emitted]
+        self.assertIn("LE", kinds)
+        first = next(e for e in emitted if e["kind"] == "LE")
+        self.assertEqual(first["code"], "2330")
+        self.assertEqual(first["barTs"] % BAR_MS, 0)
+        self.assertLess(first["key"], first["price"])   # 收盤站上關鍵點
+        saved = mi.load_signals(first["tradeDate"])
+        self.assertTrue(any(s["kind"] == "LE" and s["code"] == "2330" and s["label"].startswith("多單進場") for s in saved))
+        # 同一根重送不會多存
+        before = len(mi.load_signals(first["tradeDate"]))
+        with patch.object(mi, "_group_and_name", return_value=("", "x")):
+            mon.on_bar_completed("2330", bars[-1])
+        self.assertEqual(len(mi.load_signals(bars and first["tradeDate"])), before)
+
+    def test_warm_start_uses_stored_bars_so_no_100_bar_wait(self):
+        bars = self._bars("2454")
+        cut = len(bars) - 25                      # 前面都已經存在資料庫，監控是「重開機」後才開始收新的
+        save_stock_bars_5m("2454", [{"ts": b["ts"], "open": b["open"], "high": b["high"], "low": b["low"], "close": b["close"], "volume": b["volume"]} for b in bars[:cut]])
+        mon = mi.MrlIntradayMonitor()
+        emitted = []
+        with patch.object(mi, "_group_and_name", return_value=("", "x")):
+            for b in bars[cut:]:
+                emitted += mon.on_bar_completed("2454", b)
+        self.assertIn("LE", [e["kind"] for e in emitted])
+
+    def test_flat_market_emits_nothing(self):
+        mon = mi.MrlIntradayMonitor()
+        starts = _day_starts(datetime(2026, 11, 2, tzinfo=TW_TZ), 6)[:300]
+        out = []
+        with patch.object(mi, "_group_and_name", return_value=("", "x")):
+            for k, ts in enumerate(starts):
+                c = 100 + (0.2 if k % 2 else -0.2)
+                out += mon.on_bar_completed("1101", {"ts": ts, "open": c, "high": c + 0.1, "low": c - 0.1, "close": c, "volume": 1})
+        self.assertEqual(out, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

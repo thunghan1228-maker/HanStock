@@ -180,7 +180,7 @@ class ComputeTuningTests(unittest.TestCase):
         sm.compute(ctx=ctx)                        # 共振要先有其他模型的訊號
         out = tuning.compute_tuning(ctx)
         self.assertEqual(out["status"], "ok")
-        self.assertEqual([m["key"] for m in out["exits"]], [m["key"] for m in sm.MODELS])
+        self.assertEqual([m["key"] for m in out["exits"]], [m["key"] for m in sm.MODELS if not m["key"].startswith("mrl")])   # 最小阻力線有自己的出場規則，不在這個比較裡
         big = next(m for m in out["exits"] if m["key"] == "bigInst")
         inst = next(m for m in out["exits"] if m["key"] == "instThenRetail")
         self.assertGreater(big["window"]["from"], inst["window"]["from"])     # 用到集保的只比有集保的那段

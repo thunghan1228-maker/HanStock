@@ -567,6 +567,22 @@ def get_intraday_signals(
     }
 
 
+@app.get("/api/hub/mrl-signals")
+def get_mrl_signals(trade_date: str | None = Query(None), limit: int = Query(2000, ge=1, le=20000)) -> dict[str, Any]:
+    """最小阻力線 5 分K 盤中即時訊號（mrl_intraday.py）：多單進場 LE、空單進場 SE、多單出場 LX、空單回補 SX，新的在前。只讀已存的資料。"""
+    if trade_date:
+        try:
+            datetime.strptime(trade_date, "%Y-%m-%d")
+        except ValueError as exc:
+            from fastapi import HTTPException
+            raise HTTPException(status_code=422, detail="trade_date 必須是 YYYY-MM-DD") from exc
+    date = trade_date or datetime.now(TW_TZ).strftime("%Y-%m-%d")
+    from mrl_intraday import load_signals
+
+    signals = load_signals(date, limit=limit)
+    return {"status": "ok", "tradeDate": date, "count": len(signals), "signals": signals}
+
+
 @app.get("/api/hub/intraday-signals/dates")
 def get_intraday_signal_dates(limit: int = Query(10, ge=1, le=60)) -> dict[str, Any]:
     """有保存訊號紀錄的交易日清單，供歷史查詢分頁使用。"""

@@ -1,0 +1,151 @@
+"""最小阻力線・5 分K 盤中即時偵測（2026-12-06 使用者：Trading Mind 影片的方法，5 分K 的一百根 EMA 也要用，盤中有訊號要跳出來）。
+
+演算法在 min_resistance.py（日線、5 分K 共用，用 K 棒根數算）。這裡只做「盤中一根 5 分K 收完就跑一次」：
+  - 每檔記最近 KEEP_BARS 根 5 分K（第一次看到這檔時，用 bars_5m 本機資料庫裡昨天以前＋今天已經存的補起來，所以不用等 100 根）
+  - 每根收完（只認完整收盤）跑一次 analyze，最新那根有進場／出場事件才記一筆
+  - 事件存進自己的表 mrl_5m_signals（不放進 intraday_signals：那張表是訊號中心各分頁的來源，新種類會混進去）；前端 /api/hub/mrl-signals 讀
+
+不新增任何永豐訂閱，也不打任何歷史流量：只用 market_data_hub 已經湊好的 5 分K（跟 intraday_kline_signals 同一個來源）。
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from datetime import datetime, timedelta, timezone
+from typing import Any, Iterable
+
+import min_resistance
+from database import get_connection, initialize_database
+from otc_index import taipei_trade_date
+from stock_bars_5m_store import load_stock_bars_5m_before, load_stock_bars_5m_on
+
+logger = logging.getLogger("hanstock.mrl_intraday")
+TW_TZ = timezone(timedelta(hours=8))
+BAR_MS = 5 * 60 * 1000
+KEEP_BARS = 320          # 每檔留幾根（EMA100 ＋ 斜率 ＋ 關鍵點往回看 108 根，320 根綽綽有餘）
+HISTORY_BARS = 300       # 第一次看到這檔時，從資料庫補幾根昨天以前的 5 分K
+KIND_NAMES = {"LE": "多單進場（突破關鍵點）", "SE": "空單進場（跌破關鍵點）", "LX": "多單出場（破線／斜率轉平）", "SX": "空單回補（站上／斜率轉平）"}
+_table_ready = False
+_lock = threading.RLock()
+
+
+def _schema() -> None:
+    global _table_ready
+    if _table_ready:
+        return
+    initialize_database()
+    with get_connection() as connection:
+        connection.execute(
+            """CREATE TABLE IF NOT EXISTS mrl_5m_signals (
+                trade_date TEXT NOT NULL, code TEXT NOT NULL, kind TEXT NOT NULL, bar_ts INTEGER NOT NULL,
+                price REAL NOT NULL, ema REAL, key_level REAL, name TEXT, group_name TEXT, created_at TEXT,
+                PRIMARY KEY (trade_date, code, kind, bar_ts)
+            )"""
+        )
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_mrl_5m_date ON mrl_5m_signals (trade_date, bar_ts)")
+    _table_ready = True
+
+
+def save_signals(rows: Iterable[dict[str, Any]]) -> int:
+    _schema()
+    now = datetime.now(TW_TZ).isoformat(timespec="seconds")
+    data = [(r["tradeDate"], r["code"], r["kind"], int(r["barTs"]), float(r["price"]), r.get("ema"), r.get("key"), r.get("name", ""), r.get("groupName", ""), now) for r in rows]
+    if not data:
+        return 0
+    with get_connection() as connection:
+        cursor = connection.executemany(
+            "INSERT OR IGNORE INTO mrl_5m_signals (trade_date, code, kind, bar_ts, price, ema, key_level, name, group_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", data)
+        return int(cursor.rowcount or 0)
+
+
+def load_signals(trade_date: str, limit: int = 2000) -> list[dict[str, Any]]:
+    _schema()
+    with get_connection() as connection:
+        rows = connection.execute(
+            "SELECT code, kind, bar_ts, price, ema, key_level, name, group_name FROM mrl_5m_signals WHERE trade_date = ? ORDER BY bar_ts DESC, code LIMIT ?",
+            (str(trade_date)[:10], int(limit))).fetchall()
+    return [{"code": r["code"], "kind": r["kind"], "label": KIND_NAMES.get(r["kind"], r["kind"]), "barTs": int(r["bar_ts"]), "price": r["price"], "ema": r["ema"], "key": r["key_level"],
+             "name": r["name"], "groupName": r["group_name"]} for r in rows]
+
+
+def prune(keep_days: int = 10) -> int:
+    _schema()
+    cutoff = (datetime.now(TW_TZ).date() - timedelta(days=keep_days)).isoformat()
+    with get_connection() as connection:
+        return int(connection.execute("DELETE FROM mrl_5m_signals WHERE trade_date < ?", (cutoff,)).rowcount or 0)
+
+
+def _group_and_name(code: str) -> tuple[str, str]:
+    try:
+        from intraday_kline_signals import _group_and_name as lookup
+        return lookup(code)
+    except Exception:  # noqa: BLE001
+        return "", code
+
+
+class MrlIntradayMonitor:
+    def __init__(self) -> None:
+        self._bars: dict[str, list[dict[str, Any]]] = {}
+        self._day: dict[str, str] = {}
+        self._pruned_day = ""
+
+    def _warm(self, code: str, trade_date: str, ts: int) -> list[dict[str, Any]]:
+        """第一次看到這檔（或換日）：昨天以前的 5 分K＋今天已經存起來、在這根之前的，接成一串。"""
+        try:
+            hist = load_stock_bars_5m_before(code, trade_date, HISTORY_BARS)
+            today = [b for b in load_stock_bars_5m_on(code, trade_date) if int(b["ts"]) < ts]
+        except Exception:  # noqa: BLE001
+            logger.warning("最小阻力線補歷史 5 分K 失敗 code=%s", code, exc_info=True)
+            return []
+        merged: dict[int, dict[str, Any]] = {int(b["ts"]): b for b in hist + today}
+        return [merged[k] for k in sorted(merged)]
+
+    def on_bar_completed(self, code: str, bar: dict[str, Any], *, persist: bool = True) -> list[dict[str, Any]]:
+        """一根完整的 5 分K（bar-start ts）。最新那根有進場／出場事件才回傳（也存進 mrl_5m_signals）。"""
+        code = str(code).strip().upper()
+        ts = int(bar["ts"])
+        trade_date = taipei_trade_date(ts + BAR_MS)
+        if persist and self._pruned_day != trade_date:   # 一天清一次太舊的訊號
+            self._pruned_day = trade_date
+            try:
+                prune()
+            except Exception:  # noqa: BLE001
+                logger.warning("最小阻力線 5 分K 訊號清舊資料失敗", exc_info=True)
+        with _lock:
+            if code not in self._bars:   # 第一次看到這檔（程式剛開）：用資料庫補歷史；之後一直接著算，換日也不用重讀
+                self._bars[code] = self._warm(code, trade_date, ts)
+            self._day[code] = trade_date
+            lst = self._bars[code]
+            while lst and int(lst[-1]["ts"]) >= ts:   # 同一根重送／補算：蓋掉舊的
+                lst.pop()
+            lst.append({"ts": ts, "open": float(bar["open"]), "high": float(bar["high"]), "low": float(bar["low"]), "close": float(bar["close"]), "volume": bar.get("volume") or 0})
+            if len(lst) > KEEP_BARS:
+                del lst[: len(lst) - KEEP_BARS]
+            res = min_resistance.analyze([b["open"] for b in lst], [b["high"] for b in lst], [b["low"] for b in lst], [b["close"] for b in lst], "m5")
+        n = len(lst)
+        out: list[dict[str, Any]] = []
+        group, name = _group_and_name(code)
+        for i, kind in res["events"]:
+            if i != n - 1:
+                continue
+            key = (res["keyUp"] if kind == "LE" else res["keyDn"] if kind == "SE" else None)
+            key_level = key[i - 1] if key and i else None
+            out.append({"tradeDate": trade_date, "code": code, "name": name, "groupName": group, "kind": kind, "barTs": ts + BAR_MS, "price": lst[-1]["close"],
+                        "ema": round(res["ema"][i], 3) if res["ema"][i] is not None else None, "key": round(key_level, 3) if key_level else None})
+        if out and persist:
+            try:
+                save_signals(out)
+            except Exception:  # noqa: BLE001
+                logger.exception("最小阻力線 5 分K 訊號保存失敗 code=%s", code)
+        return out
+
+
+_monitor: MrlIntradayMonitor | None = None
+
+
+def get_mrl_intraday_monitor() -> MrlIntradayMonitor:
+    global _monitor
+    if _monitor is None:
+        _monitor = MrlIntradayMonitor()
+    return _monitor
