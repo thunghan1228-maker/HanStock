@@ -21,6 +21,9 @@ def _ohlc(closes, spread=0.01):
 _PULLBACK = (3, 5, 6.5, 5, 4, 6, 5, 4.5, 3.5, 4, 5, 4.2, 3.8, 3.5)   # 整理段離頂（底）多遠：最深 6.5，大約 2 個多 ATR
 
 
+_KEY_STOP = {"stopDays": 0}   # 分K 用的停損（關鍵點 ∓ stopBuf 個 ATR、看收盤）；日線預設是 15 天最低／最高點
+
+
 def _trend_then_breakout():
     """110 根慢慢往上（均線向上、價格在線上）、整理一段（形成波段高點）、再突破。"""
     closes = [100 + i * 0.4 for i in range(110)]
@@ -181,40 +184,49 @@ def _short_breakdown():
 def test_short_stop_covers_when_close_returns_above_the_broken_key_level():
     """空單停損改近（2026-12-06 使用者）：跌破關鍵點進場後，收盤又站回那個關鍵點再多 0.75 個 ATR＝假跌破，馬上回補，不等遠處的均線。"""
     closes, bottom = _short_breakdown()
-    base = mr.analyze(*_ohlc(closes))
+    base = mr.analyze(*_ohlc(closes), params=_KEY_STOP)
     i_se = base["events"][0][0]
     key = base["keyDn"][i_se - 1]
     assert base["events"][0][1] == "SE" and base["stop"][i_se] == key
     assert base["stopAt"][i_se] > key   # 觸發價＝關鍵點 ＋ 0.75 個 ATR
     atr = base["atr"][i_se]
     # 剛站回關鍵點、還沒超過緩衝：不補
-    inside = mr.analyze(*_ohlc(closes + [key + 0.1 * atr]))
+    inside = mr.analyze(*_ohlc(closes + [key + 0.1 * atr]), params=_KEY_STOP)
     assert [k for _, k in inside["events"]] == ["SE"] and inside["pos"][-1] == -1
     # 站回關鍵點再多超過緩衝（離均線還很遠）：補
     bounce = closes + [key + 1.5 * atr]
-    r = mr.analyze(*_ohlc(bounce))
+    r = mr.analyze(*_ohlc(bounce), params=_KEY_STOP)
     assert [k for _, k in r["events"]][:2] == ["SE", "SX"] and r["events"][1][0] == len(bounce) - 1
     assert r["stop"][-1] is None and r["stopAt"][-1] is None and r["pos"][-1] == 0
     # 關掉停損：同一串價格要等均線才回補（這裡還沒到，所以還在空單中）
-    off = mr.analyze(*_ohlc(bounce), params={"stopKeyShort": 0})
+    off = mr.analyze(*_ohlc(bounce), params={**_KEY_STOP, "stopKeyShort": 0})
     assert [k for _, k in off["events"]] == ["SE"] and off["pos"][-1] == -1 and off["stop"][-1] == key
     # 沒站回關鍵點的小反彈不算
-    small = mr.analyze(*_ohlc(closes + [key - 1.0]))
+    small = mr.analyze(*_ohlc(closes + [key - 1.0]), params=_KEY_STOP)
     assert [k for _, k in small["events"]] == ["SE"] and small["pos"][-1] == -1
 
 
 def test_week_review_marks_the_stopped_short_cover():
+    """日線空單：盤中站上最近 15 天的最高點＝停損回補，出場價＝停損價（不是收盤價）。"""
     closes, bottom = _short_breakdown()
     base = mr.analyze(*_ohlc(closes))
     i_se = base["events"][0][0]
-    key = base["keyDn"][i_se - 1]
-    s = _series_from(closes + [key + 1.5 * base["atr"][i_se]])
+    assert base["events"][0][1] == "SE"
+    hi15 = max(c * 1.01 for c in closes[-15:])
+    assert abs(base["stopAt"][-1] - hi15) < 1e-9                       # 停損＝最近 15 天（含今天）的最高點
+    # 隔天盤中衝過去、收盤又拉回（收在均線下面）：一樣停損，出場價＝停損價
+    o, h, l, c = _ohlc(closes)
+    o.append(closes[-1]); h.append(hi15 + 1); l.append(closes[-1] * 0.99); c.append(closes[-1])
+    r = mr.analyze(o, h, l, c)
+    assert r["events"][-1] == (len(c) - 1, "SX") and abs(r["exitPx"][-1] - hi15) < 1e-9
+    s = _series_from(c)
+    s.high[-1] = h[-1]
     wk = sm.mrl_week_review({"9999": s}, {"9999": "測試"}, s.dates[-1], s.dates)
     row = wk["kinds"]["SX"]["rows"][0]
-    assert row["why"] == "stop" and row["stopAt"] > round(key, 2) and row["entry"] is not None and row["ret"] < 0
+    entry = s.open[i_se + 1]
+    assert row["why"] == "stop" and row["stopAt"] == round(hi15, 2) and row["ret"] == round((1 - hi15 / entry) * 100 - sm.COST_PCT, 2)
     snap = sm.mrl_snapshot({"9999": s}, {"9999": "測試"}, s.dates[-1])
     assert snap["liveCols"][-1] == "stop"
-
 
 def test_ema_length_per_timeframe():
     """日線 100 根 EMA；分K 都用 20 根（圖上的歷史不夠算 100 根）、週線 20 根、月線 12 根（2026-12-06 使用者：每個週期都要有）。"""
@@ -234,20 +246,20 @@ def test_ema_length_per_timeframe():
 def test_long_stop_exits_when_close_falls_back_below_the_broken_key_level():
     """做多也有防守停損線（2026-12-06 使用者）：突破關鍵點進場後，收盤又跌回關鍵點再少 0.75 個 ATR＝假突破，馬上出場，不等均線。"""
     closes = _trend_then_breakout()
-    base = mr.analyze(*_ohlc(closes))
+    base = mr.analyze(*_ohlc(closes), params=_KEY_STOP)
     i_le = base["events"][0][0]
     key = base["keyUp"][i_le - 1]
     assert base["events"][0][1] == "LE" and base["stop"][i_le] == key and base["stopAt"][i_le] < key   # 觸發價＝關鍵點 − 0.75 個 ATR
     atr = base["atr"][i_le]
     # 還沒跌破緩衝：不出場
-    inside = mr.analyze(*_ohlc(closes + [key - 0.1 * atr]))
+    inside = mr.analyze(*_ohlc(closes + [key - 0.1 * atr]), params=_KEY_STOP)
     assert [k for _, k in inside["events"]] == ["LE"] and inside["pos"][-1] == 1
     # 跌回關鍵點再少超過緩衝（離均線還很遠）：出場
     broken = closes + [key - 1.5 * atr]
-    r = mr.analyze(*_ohlc(broken))
+    r = mr.analyze(*_ohlc(broken), params=_KEY_STOP)
     assert [k for _, k in r["events"]][:2] == ["LE", "LX"] and r["events"][1][0] == len(broken) - 1 and r["stop"][-1] is None
     # 關掉多單停損：同一串價格要等均線才出場（這裡還沒到）
-    off = mr.analyze(*_ohlc(broken), params={"stopKeyLong": 0})
+    off = mr.analyze(*_ohlc(broken), params={**_KEY_STOP, "stopKeyLong": 0})
     assert [k for _, k in off["events"]] == ["LE"] and off["pos"][-1] == 1
 
 
@@ -275,8 +287,8 @@ def test_stop_trails_up_to_the_nearest_swing_low_while_holding_a_long():
     for _ in range(6):   # 突破之後一路往上、中間回檔：每一輪漲 6 根、跌 6 根（回檔 ≥ 2 個 ATR 才算一波；每次回檔的最低點都比前一次高）
         closes += [closes[-1] + 3 * k for k in range(1, 7)]
         closes += [closes[-1] - 1.5 * k for k in range(1, 7)]
-    on = mr.analyze(*_ohlc(closes))
-    off = mr.analyze(*_ohlc(closes), params={"trail": 0})
+    on = mr.analyze(*_ohlc(closes), params=_KEY_STOP)
+    off = mr.analyze(*_ohlc(closes), params={**_KEY_STOP, "trail": 0})
     i_le = on["events"][0][0]
     assert on["events"][0][1] == "LE" and on["stop"][i_le] == off["stop"][i_le]
     held = [i for i in range(i_le, len(closes)) if on["pos"][i] == 1 and off["pos"][i] == 1]
@@ -333,3 +345,31 @@ def test_new_high_uses_the_prior_high_as_the_breakout_level():
     down = [200 - i * 0.4 for i in range(110)]
     d = mr.analyze(*_ohlc(down))
     assert d["keyDn"][-1] is None and d["state"][-1] == "bear"
+
+
+def test_daily_stop_is_the_15_day_low_hit_intraday():
+    """日線停損改成最近 15 天（含當天）的最低點（2026-12-06 使用者＋回測）：隔天盤中跌破就出場，出場價＝停損價；開盤就跳空跌破＝開盤價。分K 不變。"""
+    closes = _trend_then_breakout()
+    base = mr.analyze(*_ohlc(closes))
+    i_le = base["events"][0][0]
+    assert base["events"][0][1] == "LE" and base["params"]["stopDays"] == 15
+    lo15 = min(c * 0.99 for c in closes[-15:])
+    assert abs(base["stopAt"][-1] - lo15) < 1e-9 and base["pos"][-1] == 1
+    o, h, l, c = _ohlc(closes)
+    # 盤中跌破、收盤拉回：出場價＝停損價
+    r = mr.analyze(o + [closes[-1]], h + [closes[-1] * 1.01], l + [lo15 - 1], c + [closes[-1]])
+    assert r["events"][-1] == (len(c), "LX") and abs(r["exitPx"][-1] - lo15) < 1e-9
+    # 開盤就跳空跌破：出場價＝開盤價
+    g = mr.analyze(o + [lo15 - 2], h + [lo15 - 1], l + [lo15 - 3], c + [lo15 - 1.5])
+    assert g["events"][-1] == (len(c), "LX") and g["exitPx"][-1] == lo15 - 2
+    # 沒破：照抱
+    k = mr.analyze(o + [closes[-1]], h + [closes[-1] * 1.01], l + [lo15 + 0.1], c + [closes[-1]])
+    assert k["pos"][-1] == 1 and k["exitPx"][-1] is None
+    # 選股模型回測：出場價用停損價
+    s = _series_from(c + [closes[-1]])
+    s.low[-1] = lo15 - 1
+    sigs = sm.signals_for(s, sm.CONDITIONS["mrlLong"], 1)
+    t = sm.SIMULATORS["mrlLong"](s, sigs)[0]
+    assert t["exitIdx"] == len(c) and t["exit"] == round(lo15, 2) and t["ret"] == round((lo15 / t["entry"] - 1) * 100 - sm.COST_PCT, 2)
+    # 5 分K 不變：還是關鍵點停損
+    assert mr.analyze(*_ohlc(closes), tf="m5")["params"]["stopDays"] == 0
