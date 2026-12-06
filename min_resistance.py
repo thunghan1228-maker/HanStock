@@ -2,7 +2,7 @@
 
 方法（影片的三層＋四條鐵律）：
   一、方向：看一百日指數移動平均線（EMA100）的斜率。向上傾斜且價格穩穩在線上＝多頭；向下傾斜且價格壓在線下＝空頭；走平＝盤整，什麼都不做。
-  二、進場：只有「關鍵點」被收盤價明確突破才進場。多頭的關鍵點＝最近一段時間的波段高點（區間上緣）；空頭的關鍵點＝波段低點。
+  二、進場：只有「關鍵點」被收盤價明確突破才進場。多頭的關鍵點＝現價上方最近的一個波段高點（區間上緣）；空頭的關鍵點＝現價下方最近的一個波段低點。
   三、出場：進場後把出場權交給均線——收盤價明確跌破均線（空單：站上），或斜率轉平翻轉，就出場。
   停損（2026-12-06 使用者：「空單的停損改近一點，站回關鍵點」「做多也要防守停損線」，多空一樣）：跌破關鍵點進場後，收盤又站回那個關鍵點（再多 0.25 個 ATR，避免來回洗）＝假跌破，馬上回補，
   不用等遠遠的均線（一年回測空單原本平均 −10%，進場時價格離均線很遠、反彈一次就大賠）。
@@ -28,6 +28,7 @@ PIVOT_L = 5          # 波段高低點：左右各 5 根都沒有更高（低）
 EXIT_BUF_ATR = 0.25  # 收盤跌破均線要超過 0.25 個 ATR 才算「明確」
 STOP_KEY_SHORT = 1   # 空單：收盤站回進場時被跌破的關鍵點＝停損回補（1 開、0 關）
 STOP_KEY_LONG = 1    # 多單：收盤跌回進場時被突破的關鍵點（再少 0.25 個 ATR）＝停損出場（2026-12-06 使用者：做多也要防守停損線，跟空單一樣）
+KEY_NEAR = 1         # 關鍵點取「現價上方最近的波段高點／下方最近的波段低點」（1），不是回看範圍內最極端的那個（0）——2026-12-06 使用者：轉多頭後還要等到最高的波段點，已經漲一大段了
 STOP_BUF_ATR = 0.25  # 停損要收盤站回關鍵點「再多 0.25 個 ATR」才算（2026-12-06 使用者：避免 5 分K 空了又補、補了又空來回洗）
 KEY_LOOKBACK = {"daily": 60, "weekly": 52, "monthly": 36, "m1": 240, "m5": 108, "m10": 80, "m15": 60, "m30": 60, "m60": 60}   # 關鍵點往回看幾根（日線約 3 個月、5 分K 約 2 個交易日）
 
@@ -35,7 +36,7 @@ TF_PARAMS: dict[str, dict[str, Any]] = {"m5": {"emaN": 20}}   # 各週期自己�
 
 PARAMS = {
     "emaN": EMA_N, "slopeN": SLOPE_N, "atrN": ATR_N, "slopeThr": SLOPE_THR, "slopeExit": SLOPE_EXIT,
-    "confirm": CONFIRM_BARS, "pivotL": PIVOT_L, "exitBuf": EXIT_BUF_ATR, "stopKeyShort": STOP_KEY_SHORT, "stopKeyLong": STOP_KEY_LONG, "stopBuf": STOP_BUF_ATR,
+    "confirm": CONFIRM_BARS, "pivotL": PIVOT_L, "exitBuf": EXIT_BUF_ATR, "stopKeyShort": STOP_KEY_SHORT, "stopKeyLong": STOP_KEY_LONG, "stopBuf": STOP_BUF_ATR, "keyNear": KEY_NEAR,
 }
 
 
@@ -122,8 +123,14 @@ def analyze(opens: list[float], highs: list[float], lows: list[float], closes: l
         # 關鍵點（供畫圖／三問）：到這一根為止已確認、而且在往回看範圍內的最高波段高點、最低波段低點
         hs = [highs[k] for k in hi_known if k >= i - lookback]
         ls = [lows[k] for k in lo_known if k >= i - lookback]
-        key_up[i] = max(hs) if hs else None
-        key_dn[i] = min(ls) if ls else None
+        if P["keyNear"]:   # 現價上方最近的波段高點、下方最近的波段低點（用這一根收盤當現價）
+            above = [h for h in hs if h > closes[i]]
+            below = [x for x in ls if x < closes[i]]
+            key_up[i] = min(above) if above else None
+            key_dn[i] = max(below) if below else None
+        else:
+            key_up[i] = max(hs) if hs else None
+            key_dn[i] = min(ls) if ls else None
         if ema[i] is None or slope[i] is None:
             pos[i] = pos_now
             stop[i] = entry_key if pos_now else None
@@ -170,10 +177,10 @@ def three_questions(res: dict[str, Any], closes: list[float], i: int | None = No
     ku, kd = (res["keyUp"][i - 1] if i else None), (res["keyDn"][i - 1] if i else None)
     q1 = res["dir"][i] == (1 if side == "long" else -1)
     if side == "long":
-        q2 = ku is not None and closes[i] > ku
+        q2 = pos == 1 or (ku is not None and closes[i] > ku)   # 已經持有＝已經用收盤突破過了
         q3 = None if pos == 0 else closes[i] >= (res["ema"][i] or 0)
     else:
-        q2 = kd is not None and closes[i] < kd
+        q2 = pos == -1 or (kd is not None and closes[i] < kd)
         q3 = None if pos == 0 else closes[i] <= (res["ema"][i] or 0)
     return {"side": side, "q1": bool(q1), "q2": bool(q2), "q3": q3}
 
