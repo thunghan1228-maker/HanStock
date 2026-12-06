@@ -490,7 +490,7 @@ class RunPreviewTests(DbCase):
                 replayed.append(list(days))
             return real_backtest(series, days, market, **kwargs)
 
-        with patch.object(sm, "BACKTEST_DAYS", 30), patch.object(sm, "WARMUP_DAYS", 40), \
+        with patch.object(sm, "BACKTEST_DAYS", 30), patch.object(sm, "WARMUP_DAYS", 40), patch.object(sm, "MRL_EXTRA_DAYS", 0), \
              patch("heilong_backtest._load_bars", side_effect=load), patch.object(pl, "run_backtest", side_effect=backtest):
             self.assertEqual(self.run_preview()["long"], 3)
         self.assertEqual(set(loaded), {dates[-74]})                      # 30＋40＋5＝75 天含今天 → 今天以前 74 天

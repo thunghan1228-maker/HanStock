@@ -542,6 +542,18 @@ class MarketDataHub:
                 get_intraday_kline_signal_monitor().on_bar_completed(code, completed_bar.to_dict())
         except Exception:  # noqa: BLE001
             logger.exception("五分鐘K訊號偵測失敗 code=%s", code)
+        try:   # 2026-12-06 最小阻力線 5 分K（一百根 EMA 斜率＋關鍵點突破）：有訂逐筆的股票每根收完跑一次，不新增訂閱
+            from mrl_intraday import get_mrl_intraday_monitor
+            from stock_groups import industry_group_codes, tick_scan_codes
+            if code in tick_scan_codes():
+                bar_dict = completed_bar.to_dict()
+                if code not in industry_group_codes():   # 族群股的 5 分K 上面那個偵測會存；新加的（不在族群裡）要自己存，明天的百日線才有歷史
+                    from intraday_kline_signals import flush_pending_bars_5m, queue_bar_5m
+                    queue_bar_5m(code, bar_dict)
+                    flush_pending_bars_5m()
+                get_mrl_intraday_monitor().on_bar_completed(code, bar_dict)
+        except Exception:  # noqa: BLE001
+            logger.exception("最小阻力線 5 分K 偵測失敗 code=%s", code)
         self._broadcast({
             "type": "bar_completed",
             "interval": "5m",

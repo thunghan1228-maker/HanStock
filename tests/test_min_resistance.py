@@ -1,0 +1,135 @@
+"""最小阻力線（min_resistance.py）：演算法行為、跟前端 JS 版共用的測試向量、選股模型的進出場回測。"""
+from __future__ import annotations
+
+import json
+from datetime import date, timedelta
+from pathlib import Path
+
+import min_resistance as mr
+import stock_models as sm
+
+FIXTURE = Path(__file__).parent / "fixtures" / "mrl_cases.json"
+
+
+def _ohlc(closes, spread=0.01):
+    o = [c for c in closes]
+    h = [c * (1 + spread) for c in closes]
+    l = [c * (1 - spread) for c in closes]
+    return o, h, l, list(closes)
+
+
+def _trend_then_breakout():
+    """110 根慢慢往上（均線向上、價格在線上）、整理一段（形成波段高點）、再突破。"""
+    closes = [100 + i * 0.4 for i in range(110)]
+    top = closes[-1]
+    closes += [top - 1.5, top - 2.5, top - 1.0, top - 2.0, top - 0.5, top - 2.2, top - 1.2, top - 0.8, top - 1.8, top - 1.0, top - 0.6, top - 1.5, top - 1.1, top - 0.9]
+    closes += [top + 3.0, top + 4.0, top + 5.0]   # 收盤突破前面的波段高點
+    return closes
+
+
+def test_matches_shared_fixture():
+    """跟前端 JS 版共用的測試向量：結果要完全一樣（前端用 scripts/mrl_parity_check.js 對同一份檔案）。"""
+    fx = json.loads(FIXTURE.read_text(encoding="utf-8"))
+    for c in fx["cases"]:
+        r = mr.analyze(c["open"], c["high"], c["low"], c["close"], c["tf"])
+        e = c["expect"]
+        assert [list(x) for x in r["events"]] == e["events"], c["name"]
+        assert r["state"] == e["state"] and r["pos"] == e["pos"] and r["dir"] == e["dir"], c["name"]
+        assert r["keyUp"] == e["keyUp"] and r["keyDn"] == e["keyDn"], c["name"]
+        assert [r["ema"][i] for i in range(0, len(c["close"]), 10)] == e["emaEvery10"], c["name"]
+
+
+def test_not_enough_bars_means_no_state():
+    o, h, l, c = _ohlc([100.0] * 50)
+    r = mr.analyze(o, h, l, c)
+    assert set(r["state"]) == {"na"} and r["events"] == []
+    assert mr.status_text(r) == "資料不足（要 100 根以上）"
+
+
+def test_flat_market_does_nothing():
+    closes = [100 + (1 if i % 2 else -1) * 0.3 for i in range(300)]
+    r = mr.analyze(*_ohlc(closes))
+    assert r["events"] == []
+    assert {s for s in r["state"][110:]} <= {"flat", "wait"}
+
+
+def test_long_entry_on_breakout_close_and_exit_under_the_average():
+    closes = _trend_then_breakout()
+    r = mr.analyze(*_ohlc(closes))
+    kinds = [k for _, k in r["events"]]
+    assert kinds[:1] == ["LE"], r["events"]
+    i = r["events"][0][0]
+    assert r["state"][i] == "bull" and r["pos"][i] == 1
+    # 進場那根：收盤站上「前一根為止」的關鍵點、前一根收盤還在關鍵點下面
+    ku = r["keyUp"][i - 1]
+    assert closes[i] > ku >= closes[i - 1]
+    # 價格一路崩到均線下面很多：出場
+    tail = closes + [closes[-1] - 8 * k for k in range(1, 12)]
+    r2 = mr.analyze(*_ohlc(tail))
+    assert ("LX" in [k for _, k in r2["events"]]) and r2["pos"][-1] == 0
+
+
+def test_short_entry_mirrors_long():
+    closes = [200 - i * 0.4 for i in range(110)]
+    bottom = closes[-1]
+    closes += [bottom + 1.5, bottom + 2.5, bottom + 1.0, bottom + 2.0, bottom + 0.5, bottom + 2.2, bottom + 1.2, bottom + 0.8, bottom + 1.8, bottom + 1.0, bottom + 0.6, bottom + 1.5, bottom + 1.1, bottom + 0.9]
+    closes += [bottom - 3.0, bottom - 4.0, bottom - 5.0]
+    r = mr.analyze(*_ohlc(closes))
+    assert [k for _, k in r["events"]][:1] == ["SE"], r["events"]
+    q = mr.three_questions(r, closes)
+    assert q["side"] == "short" and q["q1"] is True and q["q2"] is True
+
+
+def test_entry_uses_key_level_known_before_the_bar():
+    """關鍵點只用「前一根為止」已經確認的波段點：突破當天自己的高點不能拿來當關鍵點。"""
+    closes = _trend_then_breakout()
+    r = mr.analyze(*_ohlc(closes))
+    i = r["events"][0][0]
+    assert r["keyUp"][i - 1] is not None and r["keyUp"][i - 1] < closes[i]
+
+
+def _series_from(closes, opens=None):
+    n = len(closes)
+    d, days = date(2025, 1, 6), []
+    while len(days) < n:
+        if d.weekday() < 5:
+            days.append(d.isoformat())
+        d += timedelta(days=1)
+    o = opens or list(closes)
+    bars = [(days[i], o[i], closes[i] * 1.01, closes[i] * 0.99, closes[i], 5000.0) for i in range(n)]
+    return sm.StockSeries("9999", bars, {}, set(days), [], {})
+
+
+def test_model_signal_and_backtest_trade():
+    closes = _trend_then_breakout() + [_trend_then_breakout()[-1] + 6 + k for k in range(5)] + [_trend_then_breakout()[-1] - 20 - 3 * k for k in range(12)]
+    s = _series_from(closes)
+    cond = sm.CONDITIONS["mrlLong"]
+    sigs = sm.signals_for(s, cond, 1)
+    assert len(sigs) == 1
+    i, why = sigs[0]
+    assert why["mrl"] == "long" and why["key"] and why["outAt"] < why["ema"] + 1e-9
+    trades = sm.SIMULATORS["mrlLong"](s, sigs)
+    assert len(trades) == 1
+    t = trades[0]
+    assert t["entryIdx"] == i + 1 and not t["open"] and t["reason"] == "mrlExit" and t["exitIdx"] > t["entryIdx"]
+    assert t["ret"] == round((s.close[t["exitIdx"]] / t["entry"] - 1) * 100 - sm.COST_PCT, 2)
+
+
+def test_short_trade_return_formula():
+    s = _series_from([200 - i * 0.4 for i in range(110)] + [160 + (1.5, 2.5, 1.0, 2.0, 0.5, 2.2, 1.2, 0.8, 1.8, 1.0, 0.6, 1.5, 1.1, 0.9)[k] for k in range(14)] + [155, 154, 152, 150, 148, 146, 144, 160, 170, 180, 190])
+    sigs = sm.signals_for(s, sm.CONDITIONS["mrlShort"], 1)
+    trades = sm.SIMULATORS["mrlShort"](s, sigs)
+    assert trades and trades[0]["side"] == "short"
+    t = trades[0]
+    # 空單：賺跌，報酬＝(1 − 出場價 ÷ 進場價) − 成本；出場價 > 進場價（均線太慢才出場）就是賠
+    assert t["ret"] == round((1 - t["exit"] / t["entry"]) * 100 - sm.COST_PCT, 2)
+    assert t["entryIdx"] > 0 and t["exitIdx"] >= t["entryIdx"]
+
+
+def test_snapshot_lists_only_liquid_stocks_in_trend_states():
+    closes = _trend_then_breakout()
+    s = _series_from(closes)
+    snap = sm.mrl_snapshot({"9999": s}, {"9999": "測試"}, s.dates[-1])
+    assert snap["asOf"] == s.dates[-1] and "liveCols" in snap
+    assert snap["counts"]["longPos"] == 1
+    assert "9999" in snap["live"] and snap["live"]["9999"][0] == 1
