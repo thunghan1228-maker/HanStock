@@ -29,6 +29,7 @@ EXIT_BUF_ATR = 0.25  # 收盤跌破均線要超過 0.25 個 ATR 才算「明確�
 STOP_KEY_SHORT = 1   # 空單：收盤站回進場時被跌破的關鍵點＝停損回補（1 開、0 關）
 STOP_KEY_LONG = 1    # 多單：收盤跌回進場時被突破的關鍵點（再少 0.25 個 ATR）＝停損出場（2026-12-06 使用者：做多也要防守停損線，跟空單一樣）
 KEY_NEAR = 1         # 關鍵點取「現價上方最近的波段高點／下方最近的波段低點」（1），不是回看範圍內最極端的那個（0）——2026-12-06 使用者：轉多頭後還要等到最高的波段點，已經漲一大段了
+TRAIL_STOP = 1       # 持有中停損跟著走：多單停損往上跟到「現價下方最近的波段低點」、空單往下跟到「現價上方最近的波段高點」，只往有利的方向移、不會往回退（2026-12-06 使用者：日線停損離現價太遠）
 STOP_BUF_ATR = 0.25  # 停損要收盤站回關鍵點「再多 0.25 個 ATR」才算（2026-12-06 使用者：避免 5 分K 空了又補、補了又空來回洗）
 KEY_LOOKBACK = {"daily": 60, "weekly": 52, "monthly": 36, "m1": 240, "m5": 108, "m10": 80, "m15": 60, "m30": 60, "m60": 60}   # 關鍵點往回看幾根（日線約 3 個月、5 分K 約 2 個交易日）
 
@@ -36,7 +37,7 @@ TF_PARAMS: dict[str, dict[str, Any]] = {"m5": {"emaN": 20}}   # 各週期自己�
 
 PARAMS = {
     "emaN": EMA_N, "slopeN": SLOPE_N, "atrN": ATR_N, "slopeThr": SLOPE_THR, "slopeExit": SLOPE_EXIT,
-    "confirm": CONFIRM_BARS, "pivotL": PIVOT_L, "exitBuf": EXIT_BUF_ATR, "stopKeyShort": STOP_KEY_SHORT, "stopKeyLong": STOP_KEY_LONG, "stopBuf": STOP_BUF_ATR, "keyNear": KEY_NEAR,
+    "confirm": CONFIRM_BARS, "pivotL": PIVOT_L, "exitBuf": EXIT_BUF_ATR, "stopKeyShort": STOP_KEY_SHORT, "stopKeyLong": STOP_KEY_LONG, "stopBuf": STOP_BUF_ATR, "keyNear": KEY_NEAR, "trail": TRAIL_STOP,
 }
 
 
@@ -55,7 +56,7 @@ def key_lookback(tf: str) -> int:
 def analyze(opens: list[float], highs: list[float], lows: list[float], closes: list[float], tf: str = "daily", params: dict[str, Any] | None = None) -> dict[str, Any]:
     """回傳每一根的：ema、atr、slope（單位 ATR）、dir（+1／0／−1）、state、keyUp／keyDn（關鍵點，只用「前一根為止」已確認的高低點）、
     pos（持有中：+1 多單／−1 空單／0）、stop（持有中的停損基準＝進場時被突破／跌破的關鍵點；沒持有是 None）、
-    stopAt（停損真正的觸發價＝停損基準 ± stopBuf 個 ATR：空單收盤站上它才回補）以及事件列表 events＝[(i, 'LE'|'LX'|'SE'|'SX')]（多單進／出、空單進／出，都在 i 這一根收盤確認）。
+    stopAt（停損真正的觸發價＝停損基準 ± stopBuf 個 ATR：空單收盤站上它才回補；停損基準持有中會跟著最近的波段低（高）點往有利的方向移）以及事件列表 events＝[(i, 'LE'|'LX'|'SE'|'SX')]（多單進／出、空單進／出，都在 i 這一根收盤確認）。
     沒有足夠 K 棒的欄位是 None。"""
     P = {**PARAMS, **TF_PARAMS.get(tf, {}), **(params or {})}
     n = len(closes)
@@ -158,6 +159,11 @@ def analyze(opens: list[float], highs: list[float], lows: list[float], closes: l
                 events.append((i, "SE"))
                 pos_now = -1
                 entry_key = kd
+        if P["trail"] and entry_key is not None:   # 停損跟著最近的波段點走（只往有利的方向）
+            if pos_now == 1 and key_dn[i] is not None and key_dn[i] < closes[i]:
+                entry_key = max(entry_key, key_dn[i])
+            elif pos_now == -1 and key_up[i] is not None and key_up[i] > closes[i]:
+                entry_key = min(entry_key, key_up[i])
         pos[i] = pos_now
         stop[i] = entry_key if pos_now else None
         stop_at[i] = (entry_key + P["stopBuf"] * (atr[i] or 0) * (1 if pos_now == -1 else -1)) if pos_now and entry_key is not None else None

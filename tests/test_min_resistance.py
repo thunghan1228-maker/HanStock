@@ -261,3 +261,22 @@ def test_key_level_is_the_nearest_swing_level_to_the_close():
     r = mr.analyze(*_ohlc(long_case))
     q = mr.three_questions(r, long_case)
     assert r["pos"][-1] == 1 and q["side"] == "long" and q["q2"] is True
+
+
+def test_stop_trails_up_to_the_nearest_swing_low_while_holding_a_long():
+    """持有中停損跟著最近的波段低點往上走、不會往回退（2026-12-06 使用者：日線停損離現價太遠）。"""
+    base = _trend_then_breakout()
+    closes = list(base)
+    for _ in range(6):   # 突破之後一路往上、中間回檔：每一輪漲 6 根、跌 6 根（每次回檔的最低點都比前一次高）
+        closes += [closes[-1] + 2 * k for k in range(1, 7)]
+        closes += [closes[-1] - 1 * k * 0.5 for k in range(1, 7)]
+    on = mr.analyze(*_ohlc(closes))
+    off = mr.analyze(*_ohlc(closes), params={"trail": 0})
+    i_le = on["events"][0][0]
+    assert on["events"][0][1] == "LE" and on["stop"][i_le] == off["stop"][i_le]
+    held = [i for i in range(i_le, len(closes)) if on["pos"][i] == 1 and off["pos"][i] == 1]
+    assert held and max(on["stop"][i] for i in held) > off["stop"][held[0]]         # 有往上跟
+    stops = [on["stop"][i] for i in held]
+    assert all(b >= a for a, b in zip(stops, stops[1:]))                            # 只往上、不退
+    assert all(on["stop"][i] < closes[i] for i in held)                             # 一直在現價下面
+    assert all(off["stop"][i] == off["stop"][held[0]] for i in held)                # 關掉就固定在進場時
