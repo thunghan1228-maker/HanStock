@@ -1430,6 +1430,91 @@ def mrl_snapshot(series: dict[str, StockSeries], names: dict[str, str], until: s
             "liveCols": ["pos", "state", "prevClose", "keyUp", "keyDn", "ema", "atr", "slope"]}
 
 
+MRL_WEEK_DAYS = 5
+MRL_WEEK_ROWS = 300   # 每一種訊號最多列幾檔（依日期新到舊）
+
+
+def mrl_week_review(series: dict[str, StockSeries], names: dict[str, str], until: str, days: list[str], span: int = MRL_WEEK_DAYS) -> dict[str, Any]:
+    """上週（最近 5 個交易日）日線的四種訊號各自回測（2026-12-06 使用者：「回顧上一週的進場做多、出場、進場做空、出場，分別回測，列清單」）。
+
+    LE 多單進場／LX 多單出場／SE 空單進場／SX 空單回補，都是在那天收盤確認。每一檔給：
+      ret ＝ 這一筆交易的報酬（進場＝訊號隔天開盤，出場＝出場訊號那天收盤，扣手續費證交稅；還沒出場的算到最新收盤、未實現）
+      fwd ＝ 訊號後到最新收盤，往「訊號對的方向」走了幾 %（進場：隔天開盤→最新收盤；出場：出場收盤→最新收盤，多單出場後跌＝對）
+    """
+    week = [d for d in days if d <= until][-span:]
+    wset = set(week)
+    rows: dict[str, list[dict[str, Any]]] = {"LE": [], "LX": [], "SE": [], "SX": []}
+    for code, s in series.items():
+        n = len(s.dates)
+        if n < 3 or s.dates[-1] != until:
+            continue
+        r = _mrl(s)
+        last = n - 1
+        for idx, (i, kind) in enumerate(r["events"]):
+            if s.dates[i] not in wset or not s.basic_ok(i):
+                continue
+            long_side = kind in ("LE", "LX")
+            base = {"code": code, "name": names.get(code, ""), "date": s.dates[i], "close": round(s.close[i], 2),
+                    "pct": round((s.close[i] / s.close[i - 1] - 1) * 100, 2) if i > 0 and s.close[i - 1] else None,
+                    "ema": round(r["ema"][i], 2), "slope": round(r["slope"][i], 2)}
+            if kind in ("LE", "SE"):
+                key = (r["keyUp"] if kind == "LE" else r["keyDn"])[i - 1]
+                e = i + 1
+                row = {**base, "key": round(key, 2) if key else None, "status": "pending", "ret": None, "fwd": None}
+                if e <= last:
+                    entry = s.open[e]
+                    gap_skip = entry <= 0 or (long_side and entry >= s.close[i] * (1 + LIMIT_UP_GAP_PCT / 100)) or ((not long_side) and entry <= s.close[i] * (1 - LIMIT_UP_GAP_PCT / 100))
+                    row["entryDate"], row["entry"] = s.dates[e], round(entry, 2)
+                    if gap_skip:
+                        row["status"] = "skip"
+                    else:
+                        out_kind = "LX" if long_side else "SX"
+                        x = next((j for j, k in r["events"][idx + 1:] if k == out_kind and j >= e), None)
+                        end = last if x is None else x
+                        px = s.close[end]
+                        gross = (px / entry - 1) if long_side else (1 - px / entry)
+                        row["ret"] = round(gross * 100 - COST_PCT, 2)
+                        now_gross = (s.close[last] / entry - 1) if long_side else (1 - s.close[last] / entry)
+                        row["fwd"] = round(now_gross * 100, 2)
+                        row["status"] = "hold" if x is None else "exited"
+                        if x is not None:
+                            row["exitDate"], row["exit"] = s.dates[x], round(px, 2)
+                        row["days"] = end - e + 1
+                rows[kind].append(row)
+            else:   # 出場／回補
+                in_kind = "LE" if long_side else "SE"
+                prev = next((j for j, k in reversed(r["events"][:idx]) if k == in_kind and j < i), None)
+                buf = min_resistance.EXIT_BUF_ATR * (r["atr"][i] or 0)
+                broke = (s.close[i] < r["ema"][i] - buf) if long_side else (s.close[i] > r["ema"][i] + buf)
+                row = {**base, "why": "break" if broke else "flat", "status": "closed", "ret": None, "fwd": None}
+                if prev is not None and prev + 1 <= i:
+                    entry = s.open[prev + 1]
+                    if entry > 0:
+                        gross = (s.close[i] / entry - 1) if long_side else (1 - s.close[i] / entry)
+                        row["entryDate"], row["entry"] = s.dates[prev + 1], round(entry, 2)
+                        row["ret"] = round(gross * 100 - COST_PCT, 2)
+                        row["days"] = i - prev
+                else:
+                    row["status"] = "early"   # 進場在資料更早以前（資料不夠長），沒辦法算這一筆
+                if i < last and s.close[i]:
+                    aft = (s.close[last] / s.close[i] - 1) * 100
+                    row["fwd"] = round(-aft if long_side else aft, 2)   # 多單出場後跌＝對；空單回補後漲＝對
+                    row["status"] = row["status"] if row["status"] == "early" else "closed"
+                rows[kind].append(row)
+    out: dict[str, Any] = {"days": week, "asOf": until, "kinds": {}}
+    for kind, lst in rows.items():
+        lst.sort(key=lambda x: (x["date"], x["pct"] or 0), reverse=True)
+        fw = [x["fwd"] for x in lst if x["fwd"] is not None]
+        rt = [x["ret"] for x in lst if x["ret"] is not None]
+        out["kinds"][kind] = {
+            "n": len(lst), "measured": len(fw), "right": sum(1 for v in fw if v > 0),
+            "avgFwd": round(sum(fw) / len(fw), 2) if fw else None,
+            "tradeN": len(rt), "tradeWin": sum(1 for v in rt if v > 0), "avgRet": round(sum(rt) / len(rt), 2) if rt else None,
+            "bestRet": max(rt) if rt else None, "worstRet": min(rt) if rt else None,
+            "rows": lst[:MRL_WEEK_ROWS]}
+    return out
+
+
 CONDITIONS: dict[str, Callable[[StockSeries, int], dict[str, Any] | None]] = {
     "bigInst": cond_big_inst, "kiloBull": cond_kilo_bull, "mainVsRetail": cond_main_vs_retail, "whaleHot": cond_whale_hot,
     "trustGrowth": cond_trust_growth, "bigInstFire": cond_big_inst_fire, "instThenRetail": cond_inst_then_retail,
@@ -1821,7 +1906,7 @@ def compute(now: datetime | None = None, ctx: dict[str, Any] | None = None) -> d
         "backtest": {"from": bt_days[0], "to": until, "days": len(bt_days), "holdDays": HOLD_DAYS, "position": POSITION_NTD, "costPct": COST_PCT},
         "commonRules": COMMON_RULES, "backtestRules": BACKTEST_RULES, "categories": CATEGORIES, "models": models_out,
         "index": index_out,
-        "mrl": mrl_snapshot(series, names, until),
+        "mrl": {**mrl_snapshot(series, names, until), "week": mrl_week_review(series, names, until, bt_days)},
         "coverage": {"stocks": len(series), "instDays": len(inst_cov), "instFrom": inst_cov[0] if inst_cov else None,
                      "tdccWeeks": len({w[0] for v in tdcc.values() for w in v}), "revenueStocks": len(revenue),
                      "perStock": per_stock_progress(),
