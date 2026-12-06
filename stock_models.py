@@ -232,7 +232,7 @@ MODELS: list[dict[str, Any]] = [
         ],
         "backtestRules": [
             "訊號隔天開盤空（開盤就跌停 9.5% 以上空不到，跳過）",
-            "出場：收盤站上均線超過 0.25 個 ATR，或均線斜率轉平；沒有固定持有天數、沒有停損價",
+            "出場（任一個先到）：收盤站回進場時跌破的關鍵點（停損，假跌破就回補）、收盤站上均線超過 0.25 個 ATR、均線斜率轉平；沒有固定持有天數",
             "這是粗略的回測：沒有扣融券費用、借券費，也沒看這檔能不能融券，下單前要確認",
             "每筆 10 萬元，扣手續費＋證交稅 0.3%；報酬率的本金＝最大資金需求",
         ],
@@ -1345,8 +1345,11 @@ def _mrl_cond(kind: str) -> Callable[[StockSeries, int], dict[str, Any] | None]:
         key = (r["keyUp"] if kind == "LE" else r["keyDn"])[i - 1]
         buf = min_resistance.EXIT_BUF_ATR * (r["atr"][i] or 0)
         out_at = r["ema"][i] - buf if kind == "LE" else r["ema"][i] + buf
-        return {"mrl": "long" if kind == "LE" else "short", "key": round(key, 2) if key else None, "ema": round(r["ema"][i], 2),
-                "slope": round(r["slope"][i], 2), "outAt": round(out_at, 2)}
+        out = {"mrl": "long" if kind == "LE" else "short", "key": round(key, 2) if key else None, "ema": round(r["ema"][i], 2),
+               "slope": round(r["slope"][i], 2), "outAt": round(out_at, 2)}
+        if kind == "SE" and min_resistance.PARAMS["stopKeyShort"]:
+            out["stopAt"] = out["key"]   # 空單停損：收盤站回被跌破的關鍵點（2026-12-06 使用者）
+        return out
     return cond
 
 
@@ -1420,14 +1423,15 @@ def mrl_snapshot(series: dict[str, StockSeries], names: dict[str, str], until: s
         elif ev == "SX":
             exit_short.append(item)
         if pos != 0 or st in ("bull", "bear"):
-            # [持有方向, 狀態(b 多頭／d 空頭／x 其他), 昨收, 關鍵點(多), 關鍵點(空), 百日線, ATR, 斜率]；盤中拿即時價比：站上／跌破關鍵點、跌破／站上百日線
+            # [持有方向, 狀態(b 多頭／d 空頭／x 其他), 昨收, 關鍵點(多), 關鍵點(空), 百日線, ATR, 斜率, 停損價]；盤中拿即時價比：站上／跌破關鍵點、跌破／站上百日線、空單站回停損價
             live[code] = [pos, {"bull": "b", "bear": "d"}.get(st, "x"), round(s.close[i], 2),
                           round(r["keyUp"][i], 2) if r["keyUp"][i] else None, round(r["keyDn"][i], 2) if r["keyDn"][i] else None,
-                          round(r["ema"][i], 2), round(r["atr"][i], 3) if r["atr"][i] else None, round(r["slope"][i], 2)]
+                          round(r["ema"][i], 2), round(r["atr"][i], 3) if r["atr"][i] else None, round(r["slope"][i], 2),
+                          round(r["stop"][i], 2) if pos == -1 and r["stop"][i] and min_resistance.PARAMS["stopKeyShort"] else None]
     return {"asOf": until, "params": min_resistance.PARAMS, "counts": counts,
             "bull": sorted(bull, key=lambda x: -(x["pct"] or 0)), "bear": sorted(bear, key=lambda x: (x["pct"] or 0)),
             "exitLong": sorted(exit_long, key=lambda x: (x["pct"] or 0)), "exitShort": sorted(exit_short, key=lambda x: -(x["pct"] or 0)), "live": live,
-            "liveCols": ["pos", "state", "prevClose", "keyUp", "keyDn", "ema", "atr", "slope"]}
+            "liveCols": ["pos", "state", "prevClose", "keyUp", "keyDn", "ema", "atr", "slope", "stop"]}
 
 
 MRL_WEEK_DAYS = 5
@@ -1486,7 +1490,11 @@ def mrl_week_review(series: dict[str, StockSeries], names: dict[str, str], until
                 prev = next((j for j, k in reversed(r["events"][:idx]) if k == in_kind and j < i), None)
                 buf = min_resistance.EXIT_BUF_ATR * (r["atr"][i] or 0)
                 broke = (s.close[i] < r["ema"][i] - buf) if long_side else (s.close[i] > r["ema"][i] + buf)
-                row = {**base, "why": "break" if broke else "flat", "status": "closed", "ret": None, "fwd": None}
+                stop_px = r["stop"][i - 1] if (not long_side) and i > 0 else None   # 空單停損價（進場時跌破的關鍵點）：站回它＝假跌破回補
+                stopped = stop_px is not None and min_resistance.PARAMS["stopKeyShort"] and s.close[i] > stop_px
+                row = {**base, "why": "stop" if stopped else "break" if broke else "flat", "status": "closed", "ret": None, "fwd": None}
+                if stopped:
+                    row["stopAt"] = round(stop_px, 2)
                 if prev is not None and prev + 1 <= i:
                     entry = s.open[prev + 1]
                     if entry > 0:

@@ -25,7 +25,7 @@ TW_TZ = timezone(timedelta(hours=8))
 BAR_MS = 5 * 60 * 1000
 KEEP_BARS = 320          # 每檔留幾根（EMA100 ＋ 斜率 ＋ 關鍵點往回看 108 根，320 根綽綽有餘）
 HISTORY_BARS = 300       # 第一次看到這檔時，從資料庫補幾根昨天以前的 5 分K
-KIND_NAMES = {"LE": "多單進場（突破關鍵點）", "SE": "空單進場（跌破關鍵點）", "LX": "多單出場（破線／斜率轉平）", "SX": "空單回補（站上／斜率轉平）"}
+KIND_NAMES = {"LE": "多單進場（突破關鍵點）", "SE": "空單進場（跌破關鍵點）", "LX": "多單出場（破線／斜率轉平）", "SX": "空單回補（站回關鍵點／站上均線／斜率轉平）"}
 _table_ready = False
 _lock = threading.RLock()
 
@@ -131,6 +131,8 @@ class MrlIntradayMonitor:
                 continue
             key = (res["keyUp"] if kind == "LE" else res["keyDn"] if kind == "SE" else None)
             key_level = key[i - 1] if key and i else None
+            if kind == "SX" and i and res["stop"][i - 1] and lst[-1]["close"] > res["stop"][i - 1]:
+                key_level = res["stop"][i - 1]   # 站回關鍵點（停損）回補：key 欄放停損價，前端顯示「站回 xx」
             out.append({"tradeDate": trade_date, "code": code, "name": name, "groupName": group, "kind": kind, "barTs": ts + BAR_MS, "price": lst[-1]["close"],
                         "ema": round(res["ema"][i], 3) if res["ema"][i] is not None else None, "key": round(key_level, 3) if key_level else None})
         if out and persist:
