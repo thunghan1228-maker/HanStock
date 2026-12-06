@@ -244,3 +244,20 @@ def test_long_stop_exits_when_close_falls_back_below_the_broken_key_level():
     # 關掉多單停損：同一串價格要等均線才出場（這裡還沒到）
     off = mr.analyze(*_ohlc(broken), params={"stopKeyLong": 0})
     assert [k for _, k in off["events"]] == ["LE"] and off["pos"][-1] == 1
+
+
+def test_key_level_is_the_nearest_swing_level_to_the_close():
+    """關鍵點改取「現價上方最近的波段高點／下方最近的波段低點」（2026-12-06 使用者：轉多頭後還要等到最高的波段點，已經漲一大段了）。"""
+    top = 100 + 0.4 * 109
+    closes = [100 + 0.4 * i for i in range(110)] + [top + x for x in (1, 2, 3, 4, 5, 6, 5, 4, 3, 2, 1, 2, 3, 4, 3.2, 2.5, 2, 1.5, 1, 1.5, 2)]
+    near = mr.analyze(*_ohlc(closes, 0.002))
+    far = mr.analyze(*_ohlc(closes, 0.002), params={"keyNear": 0})
+    i = len(closes) - 1
+    assert near["keyUp"][i] is not None and near["keyUp"][i] > closes[i]                      # 現價上方
+    assert far["keyUp"][i] is not None and far["keyUp"][i] > near["keyUp"][i]                 # 最極端的那個比較遠
+    assert near["keyDn"][i] is None or near["keyDn"][i] < closes[i]                           # 現價下方
+    # 三問濾網：已經持有就算「已經收盤突破過關鍵點」
+    long_case = _trend_then_breakout()
+    r = mr.analyze(*_ohlc(long_case))
+    q = mr.three_questions(r, long_case)
+    assert r["pos"][-1] == 1 and q["side"] == "long" and q["q2"] is True
