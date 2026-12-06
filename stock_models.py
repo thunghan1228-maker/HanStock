@@ -1431,12 +1431,12 @@ def mrl_snapshot(series: dict[str, StockSeries], names: dict[str, str], until: s
             exit_long.append(item)
         elif ev == "SX":
             exit_short.append(item)
-        if pos != 0 or st in ("bull", "bear"):
-            # [持有方向, 狀態(b 多頭／d 空頭／x 其他), 昨收, 關鍵點(多), 關鍵點(空), 百日線, ATR, 斜率, 停損價]；盤中拿即時價比：站上／跌破關鍵點、跌破／站上百日線、空單站回停損價
-            live[code] = [pos, {"bull": "b", "bear": "d"}.get(st, "x"), round(s.close[i], 2),
-                          round(r["keyUp"][i], 2) if r["keyUp"][i] else None, round(r["keyDn"][i], 2) if r["keyDn"][i] else None,
-                          round(r["ema"][i], 2), round(r["atr"][i], 3) if r["atr"][i] else None, round(r["slope"][i], 2),
-                          round(r["stopAt"][i], 2) if r["stopAt"][i] and ((pos == -1 and min_resistance.PARAMS["stopKeyShort"]) or (pos == 1 and min_resistance.PARAMS["stopKeyLong"])) else None]
+        # 每一檔都給前端即時比（2026-12-06 使用者：空手時不管偏多、偏空、盤整，突破上方／跌破下方關鍵點都要盤中提醒）
+        # [持有方向, 狀態(b 多頭／d 空頭／x 其他), 昨收, 關鍵點(多), 關鍵點(空), 百日線, ATR, 斜率, 停損價]；盤中拿即時價比：站上／跌破關鍵點、跌破／站上百日線、空單站回停損價
+        live[code] = [pos, {"bull": "b", "bear": "d"}.get(st, "x"), round(s.close[i], 2),
+                      round(r["keyUp"][i], 2) if r["keyUp"][i] else None, round(r["keyDn"][i], 2) if r["keyDn"][i] else None,
+                      round(r["ema"][i], 2), round(r["atr"][i], 3) if r["atr"][i] else None, round(r["slope"][i], 2),
+                      round(r["stopAt"][i], 2) if r["stopAt"][i] and ((pos == -1 and min_resistance.PARAMS["stopKeyShort"]) or (pos == 1 and min_resistance.PARAMS["stopKeyLong"])) else None]
     return {"asOf": until, "params": min_resistance.PARAMS, "counts": counts,
             "bull": sorted(bull, key=lambda x: -(x["pct"] or 0)), "bear": sorted(bear, key=lambda x: (x["pct"] or 0)),
             "exitLong": sorted(exit_long, key=lambda x: (x["pct"] or 0)), "exitShort": sorted(exit_short, key=lambda x: -(x["pct"] or 0)), "live": live,

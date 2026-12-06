@@ -91,6 +91,33 @@ class MrlIntradayTests(unittest.TestCase):
         self.assertTrue(tb["key"] is None or tb["key"] > 0)
         self.assertIn("TB", mi.KIND_NAMES)
 
+    def test_flat_break_of_a_key_level_alerts_even_without_a_trend(self):
+        """空手時收盤突破上方關鍵點／跌破下方關鍵點，不管偏多、偏空、盤整都要提醒（2026-12-06 使用者）；剛好進場（LE）的那一根不重複。"""
+        bars = self._bars("2330")
+        mon = mi.MrlIntradayMonitor()
+        emitted = []
+        with patch.object(mi, "_group_and_name", return_value=("", "測試股")):
+            for b in bars:
+                emitted += mon.on_bar_completed("2330", b, persist=False)
+        le_ts = {e["barTs"] for e in emitted if e["kind"] == "LE"}
+        self.assertFalse(any(e["kind"] == "KU" and e["barTs"] in le_ts for e in emitted))   # 進場那根不再多跳一個 KU
+        self.assertIn("KU", mi.KIND_NAMES)
+        self.assertIn("KD", mi.KIND_NAMES)
+        # 盤整（不是偏多）時收盤突破上方關鍵點：跳 KU
+        flat = [100 + (0.6 if k % 2 else -0.6) for k in range(260)] + [100.2, 100.1, 99.9, 100.0, 104.0]
+        starts = _day_starts(datetime(2026, 11, 2, tzinfo=TW_TZ), 6)[: len(flat)]
+        fb = [{"ts": ts, "open": c, "high": c + 0.3, "low": c - 0.3, "close": c, "volume": 100} for ts, c in zip(starts, flat)]
+        mon2 = mi.MrlIntradayMonitor()
+        out = []
+        with patch.object(mi, "_group_and_name", return_value=("", "x")):
+            for b in fb:
+                out += mon2.on_bar_completed("1101", b, persist=False)
+        ku = [e for e in out if e["kind"] == "KU"]
+        self.assertTrue(ku, [e["kind"] for e in out])
+        last = ku[-1]
+        self.assertEqual(last["barTs"], fb[-1]["ts"] + BAR_MS)
+        self.assertGreater(last["price"], last["key"])
+
     def test_warm_start_uses_stored_bars_so_no_100_bar_wait(self):
         bars = self._bars("2454")
         cut = len(bars) - 25                      # 前面都已經存在資料庫，監控是「重開機」後才開始收新的
