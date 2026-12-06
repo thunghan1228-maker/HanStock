@@ -240,4 +240,4 @@ def status_text(res: dict[str, Any], i: int | None = None) -> str:
         return "多單持有中（跌回關鍵點或跌破均線就出場）"
     if pos == -1:
         return "空單持有中（站回關鍵點或站上均線就回補）"
-    return {"bull": "多頭確認（等關鍵點突破）", "bear": "空頭確認（等關鍵點跌破）", "flat": "盤整：什麼都不做", "wait": "斜率有方向，價格還沒站穩均線"}.get(st, st)
+    return {"bull": "目前偏多（等關鍵點突破）", "bear": "目前偏空（等關鍵點跌破）", "flat": "盤整：什麼都不做", "wait": "斜率有方向，價格還沒站穩均線"}.get(st, st)
