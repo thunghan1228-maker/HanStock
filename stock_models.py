@@ -1948,6 +1948,7 @@ def compute(now: datetime | None = None, ctx: dict[str, Any] | None = None) -> d
         "index": index_out,
         "mrl": {**mrl_snapshot(series, names, until), "week": mrl_week_review(series, names, until, bt_days)},
         "coverage": {"stocks": len(series), "instDays": len(inst_cov), "instFrom": inst_cov[0] if inst_cov else None,
+                     "instLast": inst_cov[-1] if inst_cov else None,   # 法人資料最新到哪一天：前端拿來判斷籌碼類「今天算好了沒」（大跌那天可能真的 0 檔，不是沒更新）
                      "tdccWeeks": len({w[0] for v in tdcc.values() for w in v}), "revenueStocks": len(revenue),
                      "perStock": per_stock_progress(),
                      "shortDays": len([d for d in ctx.get("short_days", set()) if d >= bt_days[0]]),

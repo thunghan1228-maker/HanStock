@@ -299,8 +299,10 @@ class RunOnceTests(unittest.TestCase):
         with patch.object(module, "_finmind", boom):
             self.assertEqual(module.run_once()["status"], "ok")
             self.assertEqual(module.run_once()["status"], "unchanged")
+            self.assertNotEqual(module.cached()["coverage"]["instLast"], days[-1])   # 法人還沒進來：前端知道籌碼類還沒算到今天
             chips_daily.save_institutional(days[-1], "TWSE", [row], "test")      # 上市法人進來
             self.assertEqual(module.run_once()["status"], "ok")
+            self.assertEqual(module.cached()["coverage"]["instLast"], days[-1])     # 算到今天了（就算 0 檔也是「已更新」）
             self.assertEqual(module.run_once()["status"], "unchanged")
             chips_daily.save_institutional(days[-1], "TPEX", [{**row, "code": "2222"}], "test")   # 上櫃晚一點也進來
             self.assertEqual(module.run_once()["status"], "ok")
