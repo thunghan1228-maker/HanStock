@@ -146,7 +146,15 @@ class MrlIntradayTests(unittest.TestCase):
             for k, ts in enumerate(starts):
                 c = 100 + (0.2 if k % 2 else -0.2)
                 out += mon.on_bar_completed("1101", {"ts": ts, "open": c, "high": c + 0.1, "low": c - 0.1, "close": c, "volume": 1})
-        self.assertEqual(out, [])
+        # 盤整：沒有任何進出場、突破／跌破、翻轉；影線碰到前高（提醒線）可以提醒，但同一個價位一天只記一次（2026-12-07）
+        self.assertEqual([e for e in out if e["kind"] not in ("HU", "HD")], [])
+        per_day: dict[tuple[str, str, float], int] = {}
+        for e in out:
+            k = (e["tradeDate"], e["kind"], e["key"])
+            per_day[k] = per_day.get(k, 0) + 1
+        self.assertTrue(all(v == 1 for v in per_day.values()), per_day)
+        self.assertIn("HU", mi.KIND_NAMES)
+        self.assertIn("FU", mi.KIND_NAMES)
 
 
 if __name__ == "__main__":

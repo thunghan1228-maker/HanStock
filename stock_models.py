@@ -1448,10 +1448,13 @@ def mrl_snapshot(series: dict[str, StockSeries], names: dict[str, str], until: s
                       # 盤中算「今天收盤會不會翻成偏多／偏空」用（2026-12-06 使用者：日線也要趨勢剛翻轉提醒）：今天的斜率＝(今天 EMA − 4 根前 EMA) ÷ ATR、到昨天為止連續收在均線上／下幾根
                       round(r["ema"][i - min_resistance.SLOPE_N + 1], 3) if i - min_resistance.SLOPE_N + 1 >= 0 and r["ema"][i - min_resistance.SLOPE_N + 1] is not None else None,
                       _mrl_run(s.close, r["ema"], i, 1), _mrl_run(s.close, r["ema"], i, -1)]
+        # 提醒線（2026-12-07 使用者：關鍵點離收盤至少 1 個 ATR，價格一靠近就跳走 → 盤中「空手時突破／跌破先注意」改看提醒線：價格靠近也不換，收盤穿過才換；進場照舊看關鍵點）
+        w = min_resistance.watch(r, s.high, s.low, s.close)
+        live[code] += [round(w["up"][i], 2) if w["up"][i] else None, round(w["dn"][i], 2) if w["dn"][i] else None]
     return {"asOf": until, "params": min_resistance.PARAMS, "counts": counts,
             "bull": sorted(bull, key=lambda x: -(x["pct"] or 0)), "bear": sorted(bear, key=lambda x: (x["pct"] or 0)),
             "exitLong": sorted(exit_long, key=lambda x: (x["pct"] or 0)), "exitShort": sorted(exit_short, key=lambda x: -(x["pct"] or 0)), "live": live,
-            "liveCols": ["pos", "state", "prevClose", "keyUp", "keyDn", "ema", "atr", "slope", "stop", "emaBack", "above", "below"]}
+            "liveCols": ["pos", "state", "prevClose", "keyUp", "keyDn", "ema", "atr", "slope", "stop", "emaBack", "above", "below", "watchUp", "watchDn"]}
 
 
 MRL_WEEK_DAYS = 5

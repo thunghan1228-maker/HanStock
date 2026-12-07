@@ -240,6 +240,67 @@ def analyze(opens: list[float], highs: list[float], lows: list[float], closes: l
     return {"ema": ema, "atr": atr, "slope": slope, "dir": direction, "state": state, "keyUp": key_up, "keyDn": key_dn, "pos": pos, "stop": stop, "stopAt": stop_at, "events": events, "exitPx": exit_px, "params": P}
 
 
+FALSE_WIN = 12   # 突破／跌破提醒線之後幾根內收盤又收回去，算假突破／假跌破
+
+
+def watch(res: dict[str, Any], highs: list[float], lows: list[float], closes: list[float]) -> dict[str, Any]:
+    """提醒線（2026-12-07 使用者：台指期夜盤價格明明碰到、穿過關鍵點，K 棒卻沒閃）。
+    關鍵點規定離收盤至少 KEY_GAP_ATR 個 ATR，價格一靠近就跳到更遠的下一個波段點，所以幾乎碰不到。進出場規則不動；
+    只有提醒改看「提醒線」：一條關鍵點出現後，價格靠近也不換，要等收盤穿過它（或出現更近的新關鍵點）才換。
+    回傳 up／dn（每一根的提醒線）和 ev（每一根的事件，只在前一根空手時）：
+      LE／SE＝進場；KU／KD＝收盤突破上方／跌破下方提醒線；FU／FD＝突破／跌破之後 FALSE_WIN 根內收盤又收回去（假突破／假跌破）；
+      HU／HD＝影線碰到提醒線、收盤沒穿過。ev[i]＝(kind, 價位) 或 None。跟前端 mrlWatch 一樣。"""
+    key_up, key_dn, pos = res["keyUp"], res["keyDn"], res["pos"]
+    n = len(key_up)
+    up: list[float | None] = [None] * n
+    dn: list[float | None] = [None] * n
+    ev: list[tuple[str, float] | None] = [None] * n
+    ent = {i: k for i, k in res["events"] if k in ("LE", "SE")}
+    bu: tuple[float, int] | None = None
+    bd: tuple[float, int] | None = None
+    for i in range(n):
+        if i >= 1 and pos[i - 1] == 0:
+            wu, wd, c, c0 = up[i - 1], dn[i - 1], closes[i], closes[i - 1]
+            e: tuple[str, float] | None = None
+            if ent.get(i) == "LE" and key_up[i - 1] is not None:
+                e = ("LE", key_up[i - 1])
+            elif ent.get(i) == "SE" and key_dn[i - 1] is not None:
+                e = ("SE", key_dn[i - 1])
+            elif wu is not None and c > wu and c0 <= wu:
+                e = ("KU", wu)
+            elif wd is not None and c < wd and c0 >= wd:
+                e = ("KD", wd)
+            elif bu and i - bu[1] <= FALSE_WIN and c < bu[0] and c0 >= bu[0]:
+                e = ("FU", bu[0])
+            elif bd and i - bd[1] <= FALSE_WIN and c > bd[0] and c0 <= bd[0]:
+                e = ("FD", bd[0])
+            elif wu is not None and highs[i] >= wu:
+                e = ("HU", wu)
+            elif wd is not None and lows[i] <= wd:
+                e = ("HD", wd)
+            ev[i] = e
+            if e:
+                if e[0] == "KU":
+                    bu = (e[1], i)
+                elif e[0] == "KD":
+                    bd = (e[1], i)
+                elif e[0] == "FU":
+                    bu = None
+                elif e[0] == "FD":
+                    bd = None
+        if pos[i] != 0:
+            bu = bd = None
+        u, d = key_up[i], key_dn[i]
+        if i >= 1:
+            pu, pd = up[i - 1], dn[i - 1]
+            if pu is not None and closes[i] <= pu and (u is None or u > pu):   # 還沒收盤站上、新算的關鍵點又比較遠 → 繼續盯原來那條
+                u = pu
+            if pd is not None and closes[i] >= pd and (d is None or d < pd):
+                d = pd
+        up[i], dn[i] = u, d
+    return {"up": up, "dn": dn, "ev": ev}
+
+
 def three_questions(res: dict[str, Any], closes: list[float], i: int | None = None) -> dict[str, Any]:
     """三問濾網（最新一根）：回傳 {side: 'long'|'short'|None, q1, q2, q3}（True／False／None＝不適用）。"""
     n = len(closes)

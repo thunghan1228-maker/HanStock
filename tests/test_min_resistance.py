@@ -226,7 +226,7 @@ def test_week_review_marks_the_stopped_short_cover():
     entry = s.open[i_se + 1]
     assert row["why"] == "stop" and row["stopAt"] == round(hi15, 2) and row["ret"] == round((1 - hi15 / entry) * 100 - sm.COST_PCT, 2)
     snap = sm.mrl_snapshot({"9999": s}, {"9999": "測試"}, s.dates[-1])
-    assert snap["liveCols"][8] == "stop" and snap["liveCols"][9:] == ["emaBack", "above", "below"]
+    assert snap["liveCols"][8] == "stop" and snap["liveCols"][9:] == ["emaBack", "above", "below", "watchUp", "watchDn"]
 
 def test_ema_length_per_timeframe():
     """日線 100 根 EMA；分K 都用 20 根（圖上的歷史不夠算 100 根）、週線 20 根、月線 12 根（2026-12-06 使用者：每個週期都要有）。"""
@@ -402,3 +402,30 @@ def test_snapshot_gives_what_the_page_needs_to_spot_a_daily_trend_flip_intraday(
     while r["ema"][i - k] is not None and closes[i - k] > r["ema"][i - k]:
         k += 1
     assert row["above"] == k and row["below"] == 0
+
+
+def test_watch_line_stays_put_when_the_key_jumps_away():
+    """提醒線（2026-12-07 使用者，台指期夜盤）：關鍵點規定離收盤至少 1 個 ATR，價格靠近就跳到更遠的波段點；
+    提醒線要留在原來那條，等收盤穿過才換 → 碰到（HU）、突破（KU）、12 根內又收回去（FU）都要抓到。進出場（keyUp／events）不受影響。"""
+    n = 8
+    res = {"keyUp": [39300, 39300, 39845, 39845, 39845, 39845, 39845, 39845], "keyDn": [None] * n, "pos": [0] * n, "events": []}
+    closes = [39200, 39249, 39274, 39299, 39386, 39329, 39289, 39236]
+    highs = [39230, 39273, 39288, 39338, 39391, 39387, 39315, 39300]
+    lows = [c - 50 for c in closes]
+    w = mr.watch(res, highs, lows, closes)
+    assert w["up"][:4] == [39300, 39300, 39300, 39300]       # 關鍵點跳到 39845，提醒線還是 39300
+    assert w["up"][4] == 39845                                # 收盤站上 39300 之後才換
+    assert w["ev"][3] == ("HU", 39300)                        # 影線碰到、收盤沒站上
+    assert w["ev"][4] == ("KU", 39300)                        # 收盤突破
+    assert w["ev"][6] == ("FU", 39300)                        # 又跌回 39300 下面＝假突破
+    assert w["ev"][7] is None
+    assert res["keyUp"][3] == 39845                           # 進場用的關鍵點沒變
+
+
+def test_watch_takes_a_nearer_new_key_and_reports_entries_as_entries():
+    n = 4
+    res = {"keyUp": [110.0, 105.0, 105.0, 105.0], "keyDn": [90.0, 90.0, 92.0, 92.0], "pos": [0, 0, 0, 1], "events": [(3, "LE")]}
+    closes, highs, lows = [100.0, 101.0, 101.0, 106.0], [101.0, 102.0, 102.0, 106.5], [99.0, 100.0, 100.0, 104.0]
+    w = mr.watch(res, highs, lows, closes)
+    assert w["up"][1] == 105.0 and w["dn"][2] == 92.0         # 出現更近的新關鍵點就換過去
+    assert w["ev"][3] == ("LE", 105.0)
