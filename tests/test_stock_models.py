@@ -283,6 +283,30 @@ class RunOnceTests(unittest.TestCase):
         with patch.object(module, "_finmind", boom):
             self.assertEqual(module.run_once()["status"], "unchanged")
 
+    def test_official_institutional_data_arriving_triggers_a_recompute(self) -> None:
+        """收盤後先算一次（法人還沒進來），官方法人表晚一點進來（上市、上櫃各一批）要再算（2026-12-07 使用者：選股模型停在 12/04）。"""
+        import chips_daily
+
+        days = weekdays(date(2025, 8, 1), 330)
+        with database.get_connection() as connection:
+            connection.executemany("INSERT INTO bars_1d (stock_code, bar_time, open, high, low, close, volume) VALUES ('1111', ?, 50, 51, 49, 50, 5000)",
+                                   [(d + "T00:00:00",) for d in days])
+
+        def boom(params):
+            raise RuntimeError("HTTP 400: nope")
+
+        row = {"code": "1111", "name": "x", "foreign": 1000, "trust": 0, "dealer": 0, "total": 1000}
+        with patch.object(module, "_finmind", boom):
+            self.assertEqual(module.run_once()["status"], "ok")
+            self.assertEqual(module.run_once()["status"], "unchanged")
+            self.assertNotEqual(module.cached()["coverage"]["instLast"], days[-1])   # 法人還沒進來：前端知道籌碼類還沒算到今天
+            chips_daily.save_institutional(days[-1], "TWSE", [row], "test")      # 上市法人進來
+            self.assertEqual(module.run_once()["status"], "ok")
+            self.assertEqual(module.cached()["coverage"]["instLast"], days[-1])     # 算到今天了（就算 0 檔也是「已更新」）
+            self.assertEqual(module.run_once()["status"], "unchanged")
+            chips_daily.save_institutional(days[-1], "TPEX", [{**row, "code": "2222"}], "test")   # 上櫃晚一點也進來
+            self.assertEqual(module.run_once()["status"], "ok")
+
     def test_fetch_day_tries_start_date_only_first(self) -> None:
         seen = []
 

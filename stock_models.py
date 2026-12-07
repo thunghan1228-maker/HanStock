@@ -1948,6 +1948,7 @@ def compute(now: datetime | None = None, ctx: dict[str, Any] | None = None) -> d
         "index": index_out,
         "mrl": {**mrl_snapshot(series, names, until), "week": mrl_week_review(series, names, until, bt_days)},
         "coverage": {"stocks": len(series), "instDays": len(inst_cov), "instFrom": inst_cov[0] if inst_cov else None,
+                     "instLast": inst_cov[-1] if inst_cov else None,   # 法人資料最新到哪一天：前端拿來判斷籌碼類「今天算好了沒」（大跌那天可能真的 0 檔，不是沒更新）
                      "tdccWeeks": len({w[0] for v in tdcc.values() for w in v}), "revenueStocks": len(revenue),
                      "perStock": per_stock_progress(),
                      "shortDays": len([d for d in ctx.get("short_days", set()) if d >= bt_days[0]]),
@@ -1966,6 +1967,14 @@ def _input_key() -> str:
         rev = connection.execute("SELECT COUNT(*) AS n FROM model_revenue").fetchone()
         tdcc = connection.execute("SELECT MAX(data_date) AS d FROM tdcc_weekly").fetchone()
         idx = connection.execute("SELECT MAX(trade_date) AS d FROM model_index_daily").fetchone()
+        # 官方三大法人表（chips_daily 收的：上市約 16:30、上櫃 16:40 鏡像）——籌碼類模型的「今天」靠它；
+        # 2026-12-07 使用者：法人已經 12/07 了、選股模型還停在 12/04 ←收盤後算第一次時法人還沒進來，進來了這把鑰匙卻沒變、不會重算
+        try:
+            off_d = connection.execute("SELECT MAX(trade_date) AS d FROM institutional_daily").fetchone()["d"]
+            off_n = connection.execute("SELECT COUNT(*) AS n FROM institutional_daily WHERE trade_date = ?", (off_d,)).fetchone()["n"] if off_d else 0
+            official = f"{off_d}:{off_n}" if off_d else ""   # 表是空的跟還沒建一樣（不然第一次建表就會讓鑰匙變、白算一次）
+        except Exception:  # noqa: BLE001   # 表還沒建（新資料庫）
+            official = ""
     # 每日名單（pick_lists）的大盤燈號要今天的加權收盤，資金水位（fund_umbrella）那份通常比 FinMind 這份早有：它一進來就要重算（2026-12-04）
     try:
         from fund_umbrella import latest_index_date
@@ -1973,7 +1982,7 @@ def _input_key() -> str:
         fresh_index = latest_index_date()
     except Exception:  # noqa: BLE001
         fresh_index = ""
-    return "|".join(str(x) for x in (days[0] if days else "", inst["d"], inst["n"], rev["n"], tdcc["d"], idx["d"], fresh_index))
+    return "|".join(str(x) for x in (days[0] if days else "", inst["d"], inst["n"], rev["n"], tdcc["d"], idx["d"], fresh_index, official))
 
 
 def _pick_lists_key(input_key: str) -> str:
