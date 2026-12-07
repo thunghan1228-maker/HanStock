@@ -66,8 +66,9 @@ def load_signals(trade_date: str, limit: int = 2000) -> list[dict[str, Any]]:
         rows = connection.execute(
             "SELECT code, kind, bar_ts, price, ema, key_level, name, group_name FROM mrl_5m_signals WHERE trade_date = ? ORDER BY bar_ts DESC, code LIMIT ?",
             (str(trade_date)[:10], int(limit))).fetchall()
+    # 讀出來時再補一次股名：修好之前已經存進去「代號當名字」的那幾筆，也會顯示中文名
     return [{"code": r["code"], "kind": r["kind"], "label": KIND_NAMES.get(r["kind"], r["kind"]), "barTs": int(r["bar_ts"]), "price": r["price"], "ema": r["ema"], "key": r["key_level"],
-             "name": r["name"], "groupName": r["group_name"]} for r in rows]
+             "name": r["name"] if r["name"] and r["name"] != r["code"] else (_db_name(r["code"]) or r["code"]), "groupName": r["group_name"]} for r in rows]
 
 
 def prune(keep_days: int = 10) -> int:
@@ -77,12 +78,34 @@ def prune(keep_days: int = 10) -> int:
         return int(connection.execute("DELETE FROM mrl_5m_signals WHERE trade_date < ?", (cutoff,)).rowcount or 0)
 
 
+_name_cache: dict[str, str] | None = None
+_name_cache_day = ""
+
+
+def _db_name(code: str) -> str:
+    """全市場 stocks 表的中文股名（一天讀一次整張表、放記憶體；讀不到就回空字串）。"""
+    global _name_cache, _name_cache_day
+    today = datetime.now(TW_TZ).strftime("%Y-%m-%d")
+    if _name_cache is None or _name_cache_day != today:
+        try:
+            with get_connection() as connection:
+                _name_cache = {str(r["stock_code"]).upper(): str(r["stock_name"]) for r in connection.execute("SELECT stock_code, stock_name FROM stocks") if r["stock_name"]}
+        except Exception:  # noqa: BLE001
+            _name_cache = {}
+        _name_cache_day = today
+    return _name_cache.get(str(code).upper(), "")
+
+
 def _group_and_name(code: str) -> tuple[str, str]:
+    """族群名＋股名。不在族群表裡的股票（2026-12-07 使用者：1101、2301、2351 提醒裡只有代號）改從全市場 stocks 表補中文名。"""
     try:
         from intraday_kline_signals import _group_and_name as lookup
-        return lookup(code)
+        group, name = lookup(code)
     except Exception:  # noqa: BLE001
-        return "", code
+        group, name = "", code
+    if not name or name == code:
+        name = _db_name(code) or code
+    return group, name
 
 
 class MrlIntradayMonitor:

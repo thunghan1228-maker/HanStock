@@ -53,6 +53,15 @@ class MrlIntradayTests(unittest.TestCase):
         starts = _day_starts(datetime(2026, 11, 2, tzinfo=TW_TZ), 6)[: len(closes)]
         return [{"ts": ts, "open": c, "high": c * 1.001, "low": c * 0.999, "close": c, "volume": 100} for ts, c in zip(starts, closes)]
 
+    def test_names_come_from_stocks_table_for_codes_outside_groups(self):
+        with database.get_connection() as c:
+            c.execute("INSERT INTO stocks (stock_code, stock_name, market, updated_at) VALUES ('1101', '台泥', 'TSE', 'x')")
+        mi._name_cache = None
+        with patch("intraday_kline_signals._group_and_name", return_value=("", "1101")):
+            self.assertEqual(mi._group_and_name("1101"), ("", "台泥"))
+        mi.save_signals([{"tradeDate": "2026-12-07", "code": "1101", "name": "1101", "groupName": "", "kind": "TB", "barTs": 1, "price": 24.45, "ema": 24.0, "key": None}])
+        self.assertEqual(mi.load_signals("2026-12-07")[0]["name"], "台泥")   # 以前存成代號的，讀出來也補中文名
+
     def test_emits_entry_only_on_the_bar_that_breaks_out_and_saves_it(self):
         bars = self._bars("2330")
         mon = mi.MrlIntradayMonitor()
