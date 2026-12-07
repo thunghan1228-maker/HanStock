@@ -501,12 +501,91 @@ class RunPreviewTests(DbCase):
         partial = {c: q for c, q in self.live.items() if c != "1003"}
         self.assertIn("即時報價", self.run_preview(live=partial)["skipped"])
 
+    def test_by_default_the_quotes_come_from_live_quotes(self) -> None:
+        # 2026-12-07：預設的報價來源是 live_quotes（永豐 Snapshot 先、證交所補），不是直接問證交所
+        asked = []
+
+        def fake(universe, day=None):
+            asked.append((sorted(universe), day))
+            return {c: q for c, q in self.live.items() if c in universe}
+
+        with patch.object(module, "live_quotes", side_effect=fake):
+            result = module.run_preview(now=datetime.fromisoformat(f"{DAY}T13:10:20+08:00"), taiex=lambda day: 1079.0, min_quotes=2)
+        self.assertEqual((result["quotes"], asked), (4, [(["1001", "1002", "1003", "2222"], DAY)]))
+
+    def test_the_run_says_where_the_quotes_came_from(self) -> None:
+        # 給排程狀態看（/preview/status 的 lastRun）：幾檔是永豐、幾檔是證交所（含 Worker 代問的）；沒算成的也要有
+        mixed = {c: ({**q, "via": "shioaji"} if c in ("1001", "1002") else {**q, "via": "worker"} if c == "1003" else q) for c, q in self.live.items()}
+        self.assertEqual(self.run_preview(live=mixed)["sources"], {"shioaji": 2, "twse": 2})
+        few = module.run_preview(now=datetime.fromisoformat(f"{DAY}T13:10:20+08:00"), live=lambda universe: {"1001": mixed["1001"]}, taiex=lambda day: 1079.0, min_quotes=3)
+        self.assertEqual((few["sources"], "即時報價" in few["skipped"]), ({"shioaji": 1, "twse": 0}, True))
+
     def test_dry_run_can_use_another_day_and_scale(self) -> None:
         # 收盤後拿今天的收盤報價試跑（scale=1：報價裡的量已經是全天量）
         now = datetime.fromisoformat("2026-04-25T10:00:00+08:00")
         full = {c: {**q, "volume": q["volume"] * module.VOLUME_SCALE} for c, q in self.live.items()}
         result = module.run_preview(now=now, day=DAY, scale=1.0, store=False, live=lambda universe: full, taiex=lambda day: 1079.0, min_quotes=2)
         self.assertEqual((result["date"], result["preview"]["volumeScale"], sorted(codes(result["preview"]["long"]["picks"]))), (DAY, 1.0, ["1001", "1002", "1003"]))
+
+
+class LiveQuotesTests(unittest.TestCase):
+    """預設的報價來源（2026-12-07 第一次正式預告：證交所只問得到 188 檔，沒算成）：永豐 Snapshot 先問，沒問到的才問證交所。"""
+
+    UNIVERSE = {"1001": {"market": "TSE"}, "1002": {"market": "OTC"}, "1003": {"market": "TSE"}}
+
+    def setUp(self) -> None:
+        self.share = patch.object(module, "MIN_QUOTE_SHARE", 0.3)    # 這幾個只看怎麼分流：三檔裡一檔有今天的就算永豐正常（永豐回來太少的另外測）
+        self.share.start()
+
+    def tearDown(self) -> None:
+        self.share.stop()
+
+    def test_snapshot_quotes_come_first_and_only_the_unanswered_go_to_the_exchange(self) -> None:
+        asked = []
+
+        def mis(universe):
+            asked.append(dict(universe))
+            return {"1003": {"date": DAY, "close": 3.0}, "1001": {"date": DAY, "close": 9.9}}
+
+        snap = {"1001": {"date": DAY, "close": 1.0, "via": "shioaji"}}
+        got = module.live_quotes(self.UNIVERSE, snapshot=lambda universe: (dict(snap), {"1003"}), mis=mis)
+        self.assertEqual(asked, [{"1003": {"market": "TSE"}}])         # 1002 問到了、只是今天還沒成交：不用再問
+        self.assertEqual(got, {"1001": snap["1001"], "1003": {"date": DAY, "close": 3.0}})   # 永豐有的不被蓋掉
+
+    def test_when_every_stock_is_answered_the_exchange_is_not_asked(self) -> None:
+        asked = []
+        got = module.live_quotes(self.UNIVERSE, snapshot=lambda universe: ({"1001": {"date": DAY}}, set()), mis=lambda universe: asked.append(universe) or {})
+        self.assertEqual((got, asked), ({"1001": {"date": DAY}}, []))
+
+    def test_when_the_snapshot_connection_is_down_the_exchange_is_asked_for_everything(self) -> None:
+        def down(universe):
+            raise RuntimeError("股期共享連線還沒準備好")
+
+        asked = []
+        got = module.live_quotes(self.UNIVERSE, snapshot=down, mis=lambda universe: asked.append(dict(universe)) or {"1002": {"date": DAY}})
+        self.assertEqual((got, asked), ({"1002": {"date": DAY}}, [self.UNIVERSE]))
+
+    def test_an_exchange_failure_keeps_what_the_snapshot_got(self) -> None:
+        def broken(universe):
+            raise TimeoutError("MIS")
+
+        got = module.live_quotes(self.UNIVERSE, snapshot=lambda universe: ({"1001": {"date": DAY}}, {"1003"}), mis=broken)
+        self.assertEqual(got, {"1001": {"date": DAY}})
+
+    def test_too_few_of_todays_bars_from_the_snapshot_sends_the_rest_to_the_exchange(self) -> None:
+        # 永豐「問到了」卻大多不是今天的（例如整批停在上一個交易日）：只靠「沒問到的才補」會一檔都不補、預告一定沒算成。
+        # 今天的K棒不到該有的 MIN_QUOTE_SHARE，就把沒有今天K棒的全部拿去問證交所，證交所今天的取代永豐舊的
+        asked = []
+
+        def mis(universe):
+            asked.append(sorted(universe))
+            return {"1001": {"date": DAY, "close": 1.5}, "1002": {"date": DAY, "close": 9.9}, "1003": {"date": DAY, "close": 3.0}}
+
+        snap = {"1001": {"date": YDAY, "close": 1.0, "via": "shioaji"}, "1002": {"date": DAY, "close": 2.0, "via": "shioaji"}}
+        with patch.object(module, "MIN_QUOTE_SHARE", 0.85):
+            got = module.live_quotes(self.UNIVERSE, day=DAY, snapshot=lambda universe: (dict(snap), set()), mis=mis)
+        self.assertEqual(asked, [["1001", "1003"]])
+        self.assertEqual(got, {"1001": {"date": DAY, "close": 1.5}, "1002": snap["1002"], "1003": {"date": DAY, "close": 3.0}})
 
 
 class TaiexNowTests(unittest.TestCase):

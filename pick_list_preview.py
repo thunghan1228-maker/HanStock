@@ -3,6 +3,8 @@
 每日名單（pick_lists）是收盤後選的；使用者想在收盤前先看到「照現在的價量，今天收盤後大概會選到誰」。
 做法：交易日 13:10 抓全市場即時報價，把今天到現在的 K 棒接在官方日K（到前一個交易日）後面，
 跑收盤名單同一套函式（pick_lists.run_backtest／market_light），結果存成當天的一份預告。
+即時報價（live_quotes）：2026-12-07 起先問永豐 Snapshot、沒問到的才問證交所 MIS——那天是第一次正式預告，
+證交所整個中午只問得到一部分（13:10 重試三次最後只有 188 檔，該有 1937 檔上下），預告沒算成。
 
 跟收盤後那份差在哪（都寫在網頁上）：
 - 成交量只到 13:10：乘 VOLUME_SCALE 估成全天量（量縮條件看的是全天量）。
@@ -270,6 +272,37 @@ def fetch_taiex_now(day: str, *, now: datetime | None = None, fetcher: Callable[
     return None
 
 
+def live_quotes(universe: dict[str, dict[str, str]], *, day: str | None = None, snapshot: Callable[..., Any] | None = None,
+                mis: Callable[..., Any] | None = None) -> dict[str, dict[str, Any]]:
+    """預告用的全市場即時報價（2026-12-07 第一次正式預告沒算成：證交所 MIS 整個中午只問得到一部分，13:10 重試三次最後只有 188 檔，
+    tw-groups Worker 代問也一樣）。先問永豐 Snapshot（snapshot_live_bars，後端本來就連著的券商行情），
+    沒問到的（找不到合約、那一批出錯）才照原本的問證交所（grail_radar.fetch_live_bars，問不到再找 Worker）；永豐整個問不到就全部問證交所。
+    問到了但今天還沒成交過的不再問（證交所那邊一樣沒有）。可是永豐回來的今天K棒（day 那天的；沒給 day 就不看日期）不到該有的
+    MIN_QUOTE_SHARE，就當永豐這次不可靠：沒有今天K棒的全部問證交所，證交所今天的取代永豐舊的——最差也跟原本只問證交所一樣。
+    snapshot／mis 是給測試換掉連線用的。"""
+    import grail_radar
+    import snapshot_live_bars
+
+    try:
+        quotes, unanswered = (snapshot or snapshot_live_bars.fetch)(universe)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("尾盤預告：永豐 Snapshot 問不到（%s），全部改問證交所", exc)
+        quotes, unanswered = {}, set(universe)
+    fresh = {code for code, bar in quotes.items() if isinstance(bar, dict) and (day is None or bar.get("date") == day)}
+    if len(fresh) < len(universe) * MIN_QUOTE_SHARE:
+        unanswered = set(universe) - fresh
+    if unanswered:
+        try:
+            extra = (mis or grail_radar.fetch_live_bars)({code: universe[code] for code in sorted(unanswered) if code in universe})
+        except Exception:  # noqa: BLE001
+            logger.warning("尾盤預告：證交所補問也失敗", exc_info=True)
+            extra = {}
+        for code, bar in (extra or {}).items():
+            if code not in fresh:
+                quotes[code] = bar
+    return quotes
+
+
 # ------------------------------------------------------------------ 讀資料、算、存
 
 def _schema(connection: Any) -> None:
@@ -348,15 +381,17 @@ def run_preview(*, now: datetime | None = None, day: str | None = None, scale: f
         codes = _market_codes(until)                       # 前一個交易日有日K 的才會用到
         listed = grail_radar._universe()
         universe = {code: listed[code] for code in codes if code in listed}
-        quotes = (live or grail_radar.fetch_live_bars)(universe)
+        quotes = live(universe) if live else live_quotes(universe, day=day)   # 2026-12-07：永豐 Snapshot 先、證交所補（原本只問證交所）
         quotes = {code: q for code, q in (quotes or {}).items() if isinstance(q, dict) and q.get("date") == day}
+        sources = {"shioaji": sum(1 for q in quotes.values() if q.get("via") == "shioaji")}   # 給排程狀態看報價從哪裡來
+        sources["twse"] = len(quotes) - sources["shioaji"]
         # 2026-12-05 複查：證交所慢的時候抓報價就要一兩分鐘。卡片上寫的「用幾點幾分的報價」要寫讀到的時間，不是開始抓的時間；
         # 而且讀到的時候如果已經過了 13:25（收盤前的集合競價），那就不是「盤中現在的價」了，不存。
         read_at = clock + timedelta(seconds=max(0.0, _tick() - started))
         if store and not _in_window(read_at):
             return _skip(day, f"報價讀到的時候已經 {read_at:%H:%M}，過了 {UNTIL_TEXT}（收盤前的集合競價），不存")
         if len(quotes) < min_quotes or len(quotes) < len(universe) * MIN_QUOTE_SHARE:
-            return _skip(day, f"今天的即時報價只有 {len(quotes)} 檔（應該要有 {len(universe)} 檔上下），不夠算")
+            return {**_skip(day, f"今天的即時報價只有 {len(quotes)} 檔（應該要有 {len(universe)} 檔上下），不夠算"), "sources": sources}
         index_now = (taiex or (lambda d: fetch_taiex_now(d, now=_now() if store else None)))(day)
         if not index_now or index_now <= 0:
             return _skip(day, "加權指數現在的點數讀不到")
@@ -386,7 +421,7 @@ def run_preview(*, now: datetime | None = None, day: str | None = None, scale: f
                     "ON CONFLICT(trade_date) DO UPDATE SET computed_at = excluded.computed_at, payload = excluded.payload",
                     (day, preview["computedAt"], json.dumps(preview, ensure_ascii=False, separators=(",", ":"))),
                 )
-        result = {"date": day, "at": preview["at"], **_counts(preview), "seconds": round(_tick() - started, 1), "stored": store}
+        result = {"date": day, "at": preview["at"], **_counts(preview), "seconds": round(_tick() - started, 1), "stored": store, "sources": sources}
         if not store:
             result["preview"] = preview
         return result
