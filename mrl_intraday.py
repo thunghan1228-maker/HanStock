@@ -26,6 +26,7 @@ BAR_MS = 5 * 60 * 1000
 KEEP_BARS = 320          # 每檔留幾根（EMA20 ＋ 斜率 ＋ 關鍵點往回看 108 根，320 根綽綽有餘）
 HISTORY_BARS = 300       # 第一次看到這檔時，從資料庫補幾根昨天以前的 5 分K
 KIND_NAMES = {"KU": "空手時收盤突破上方關鍵點（趨勢還不是偏多，先注意）", "KD": "空手時收盤跌破下方關鍵點（趨勢還不是偏空，先注意）",
+              "HU": "碰到上方關鍵點（收盤沒站上）", "HD": "碰到下方關鍵點（收盤沒跌破）", "FU": "突破後又跌回上方關鍵點下面（假突破）", "FD": "跌破後又站回下方關鍵點上面（假跌破）",
               "TB": "趨勢剛轉成偏多（等收盤突破關鍵點）", "TS": "趨勢剛轉成偏空（等收盤跌破關鍵點）", "LE": "多單進場（突破關鍵點）", "SE": "空單進場（跌破關鍵點）", "LX": "多單出場（跌破關鍵點停損／破線／斜率轉平）", "SX": "空單回補（站回關鍵點／站上均線／斜率轉平）"}
 _table_ready = False
 _lock = threading.RLock()
@@ -113,6 +114,7 @@ class MrlIntradayMonitor:
         self._bars: dict[str, list[dict[str, Any]]] = {}
         self._day: dict[str, str] = {}
         self._pruned_day = ""
+        self._lvl_seen: dict[str, set[tuple[str, str, float]]] = {}   # 交易日 → 今天已經記過的（代號, 碰到／假突破種類, 價位）
 
     def _warm(self, code: str, trade_date: str, ts: int) -> list[dict[str, Any]]:
         """第一次看到這檔（或換日）：昨天以前的 5 分K＋今天已經存起來、在這根之前的，接成一串。"""
@@ -132,6 +134,7 @@ class MrlIntradayMonitor:
         trade_date = taipei_trade_date(ts + BAR_MS)
         if persist and self._pruned_day != trade_date:   # 一天清一次太舊的訊號
             self._pruned_day = trade_date
+            self._lvl_seen = {k: v for k, v in self._lvl_seen.items() if k == trade_date}
             try:
                 prune()
             except Exception:  # noqa: BLE001
@@ -162,14 +165,17 @@ class MrlIntradayMonitor:
                     key_level = trig   # 停損出場／回補：key 欄放停損觸發價，前端顯示「站回／跌破 xx」
             out.append({"tradeDate": trade_date, "code": code, "name": name, "groupName": group, "kind": kind, "barTs": ts + BAR_MS, "price": lst[-1]["close"],
                         "ema": round(res["ema"][i], 3) if res["ema"][i] is not None else None, "key": round(key_level, 3) if key_level else None})
-        # 空手時收盤突破上方關鍵點／跌破下方關鍵點，不管現在偏多、偏空還是盤整都要提醒（2026-12-06 使用者）；剛好也是進場（LE／SE）的就不重複
-        if n >= 2 and res["pos"][n - 2] == 0:
-            kinds_now = {k for i, k in res["events"] if i == n - 1}
-            c0, c1 = lst[-2]["close"], lst[-1]["close"]
-            ku, kd = res["keyUp"][n - 2], res["keyDn"][n - 2]
-            for kind, lvl, hit, dup in (("KU", ku, ku is not None and c1 > ku and c0 <= ku, "LE"), ("KD", kd, kd is not None and c1 < kd and c0 >= kd, "SE")):
-                if hit and dup not in kinds_now:
-                    out.append({"tradeDate": trade_date, "code": code, "name": name, "groupName": group, "kind": kind, "barTs": ts + BAR_MS, "price": c1,
+        # 空手時看「提醒線」（2026-12-07 使用者：關鍵點離收盤至少 1 個 ATR，價格一靠近就跳走，台指期夜盤明明穿過去卻沒跳）：
+        # 收盤突破上方／跌破下方（KU／KD，不管現在偏多、偏空還是盤整都跳；剛好是進場 LE／SE 的不重複）、影線碰到（HU／HD）、突破／跌破後又收回去（FU／FD 假突破／假跌破）
+        if n >= 2:
+            w = min_resistance.watch(res, [b["high"] for b in lst], [b["low"] for b in lst], [b["close"] for b in lst])["ev"][n - 1]
+            if w and w[0] not in ("LE", "SE"):
+                kind, lvl = w
+                seen = self._lvl_seen.setdefault(trade_date, set())
+                tag = (code, kind, round(lvl, 3))
+                if kind in ("KU", "KD") or tag not in seen:   # 碰到、假突破：同一檔同一個價位一天記一次（影線一直碰同一條線不會一直記）
+                    seen.add(tag)
+                    out.append({"tradeDate": trade_date, "code": code, "name": name, "groupName": group, "kind": kind, "barTs": ts + BAR_MS, "price": lst[-1]["close"],
                                 "ema": round(res["ema"][n - 1], 3) if res["ema"][n - 1] is not None else None, "key": round(lvl, 3)})
         # 趨勢剛轉成多頭確認／空頭確認（2026-12-06 使用者：轉折突然跑出來，要有警示）：最新這一根的狀態跟前一根不一樣、而且新狀態是多頭／空頭
         if n >= 2:
