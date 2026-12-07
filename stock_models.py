@@ -1332,7 +1332,7 @@ def level_signals(s: StockSeries, cond: Callable[[StockSeries, int], dict[str, A
 def _mrl(s: StockSeries) -> dict[str, Any]:
     r = getattr(s, "_mrl", None)
     if r is None:
-        r = min_resistance.analyze(s.open, s.high, s.low, s.close, "daily")
+        r = min_resistance.analyze(s.open, s.high, s.low, s.close, "daily", volumes=s.vol)   # 2026-12-07：日線空單要放量（跌破那根 ≥ 前 20 根均量 2 倍）
         r["ev"] = {i: k for i, k in r["events"]}
         s._mrl = r   # type: ignore[attr-defined]
     return r
@@ -1451,10 +1451,13 @@ def mrl_snapshot(series: dict[str, StockSeries], names: dict[str, str], until: s
         # 提醒線（2026-12-07 使用者：關鍵點離收盤至少 1 個 ATR，價格一靠近就跳走 → 盤中「空手時突破／跌破先注意」改看提醒線：價格靠近也不換，收盤穿過才換；進場照舊看關鍵點）
         w = min_resistance.watch(r, s.high, s.low, s.close)
         live[code] += [round(w["up"][i], 2) if w["up"][i] else None, round(w["dn"][i], 2) if w["dn"][i] else None]
+        # 前 20 根（到今天為止，盤中要比的是「今天的量」對「最近 20 天平均」）平均量（張）：盤中空單進場要今天的量 ≥ 這個的 2 倍（2026-12-07）
+        va = sum(s.vol[i - min_resistance.VOL_N + 1:i + 1]) / min_resistance.VOL_N if i + 1 >= min_resistance.VOL_N else None
+        live[code].append(round(va, 1) if va else None)
     return {"asOf": until, "params": min_resistance.PARAMS, "counts": counts,
             "bull": sorted(bull, key=lambda x: -(x["pct"] or 0)), "bear": sorted(bear, key=lambda x: (x["pct"] or 0)),
             "exitLong": sorted(exit_long, key=lambda x: (x["pct"] or 0)), "exitShort": sorted(exit_short, key=lambda x: -(x["pct"] or 0)), "live": live,
-            "liveCols": ["pos", "state", "prevClose", "keyUp", "keyDn", "ema", "atr", "slope", "stop", "emaBack", "above", "below", "watchUp", "watchDn"]}
+            "liveCols": ["pos", "state", "prevClose", "keyUp", "keyDn", "ema", "atr", "slope", "stop", "emaBack", "above", "below", "watchUp", "watchDn", "volAvg20"]}
 
 
 MRL_WEEK_DAYS = 5

@@ -94,7 +94,7 @@ def test_entry_uses_key_level_known_before_the_bar():
     assert r["keyUp"][i - 1] is not None and r["keyUp"][i - 1] < closes[i]
 
 
-def _series_from(closes, opens=None):
+def _series_from(closes, opens=None, vols=None):
     n = len(closes)
     d, days = date(2025, 1, 6), []
     while len(days) < n:
@@ -102,7 +102,9 @@ def _series_from(closes, opens=None):
             days.append(d.isoformat())
         d += timedelta(days=1)
     o = opens or list(closes)
-    bars = [(days[i], o[i], closes[i] * 1.01, closes[i] * 0.99, closes[i], 5000.0) for i in range(n)]
+    # 量：平常 5000 張，收盤比前一根跌超過 1.5% 的放量 3 倍（日線空單要「跌破那根量 ≥ 均量 2 倍」，2026-12-07）
+    vol = [15000.0 if i and closes[i] < closes[i - 1] * 0.985 else 5000.0 for i in range(n)] if vols is None else vols
+    bars = [(days[i], o[i], closes[i] * 1.01, closes[i] * 0.99, closes[i], vol[i]) for i in range(n)]
     return sm.StockSeries("9999", bars, {}, set(days), [], {})
 
 
@@ -226,7 +228,7 @@ def test_week_review_marks_the_stopped_short_cover():
     entry = s.open[i_se + 1]
     assert row["why"] == "stop" and row["stopAt"] == round(hi15, 2) and row["ret"] == round((1 - hi15 / entry) * 100 - sm.COST_PCT, 2)
     snap = sm.mrl_snapshot({"9999": s}, {"9999": "測試"}, s.dates[-1])
-    assert snap["liveCols"][8] == "stop" and snap["liveCols"][9:] == ["emaBack", "above", "below", "watchUp", "watchDn"]
+    assert snap["liveCols"][8] == "stop" and snap["liveCols"][9:] == ["emaBack", "above", "below", "watchUp", "watchDn", "volAvg20"]
 
 def test_ema_length_per_timeframe():
     """日線 100 根 EMA；分K 都用 20 根（圖上的歷史不夠算 100 根）、週線 20 根、月線 12 根（2026-12-06 使用者：每個週期都要有）。"""
@@ -429,3 +431,16 @@ def test_watch_takes_a_nearer_new_key_and_reports_entries_as_entries():
     w = mr.watch(res, highs, lows, closes)
     assert w["up"][1] == 105.0 and w["dn"][2] == 92.0         # 出現更近的新關鍵點就換過去
     assert w["ev"][3] == ("LE", 105.0)
+
+
+def test_daily_short_needs_double_volume_on_the_breakdown_bar():
+    """2026-12-07 回測：日線空單要「跌破那根的量 ≥ 前 20 根平均量 2 倍」才進場；量不夠只是跌破（先注意），做多不看量。"""
+    closes, _bottom = _short_breakdown()
+    o, h, l, c = _ohlc(closes)
+    i_se = mr.analyze(o, h, l, c)["events"][0][0]                       # 不給量：照舊
+    flat = [5000.0] * len(c)
+    assert not any(k == "SE" for _, k in mr.analyze(o, h, l, c, "daily", volumes=flat)["events"])   # 量平平：不進場
+    spike = list(flat); spike[i_se] = 10000.0
+    assert (i_se, "SE") in mr.analyze(o, h, l, c, "daily", volumes=spike)["events"]                 # 剛好 2 倍：進場
+    assert (i_se, "SE") in mr.analyze(o, h, l, c, "m5", volumes=flat)["events"]                     # 分K 不加這條
+    assert mr.vol_ratio(spike, i_se) == 2.0 and mr.vol_ratio(spike, 5) is None and mr.vol_ratio([0.0] * 30, 25) is None

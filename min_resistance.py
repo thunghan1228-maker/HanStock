@@ -44,8 +44,12 @@ KEY_LOOKBACK = {"daily": 60, "weekly": 52, "monthly": 36, "m1": 240, "m5": 108, 
 # 例如 60 分K 要 100 根＝約 22 個交易日，會一直顯示「資料不足」，停損、關鍵點都畫不出來；2026-12-06 使用者：每個週期都要有）；週線 20 根（約 5 個月，跟日線 100 根差不多長）；月線 12 根（資料只有約 3 年＝36 根）
 # 日線停損＝最近 15 天（含當天）的最低點（空單＝最高點），隔天盤中跌破（站上）就出場、出場價＝停損價（開盤就跳過去＝開盤價）；每天跟著移，也當停利。
 # 2026-12-06 使用者＋回測（日線 850 檔一年，10／15／20／30 天比較）：15 天總獲利 1156 萬 → 1312 萬、本金報酬 30.2% → 35.5%、最大回落 15.1% → 10.8%。分K 不變（關鍵點 ∓ stopBuf 個 ATR，看收盤）。
+# 2026-12-07 使用者（Trading Mind「價格＋成交量＋均線」影片，用成交量確認）＋回測（日線 698 檔約一年）：
+# 做多加量的條件沒幫助（不看量 1470 筆平均 +9.08%、量 ≥ 1.5 倍 +9.31%，無量突破反而最好）→ 不加；
+# 做空要「跌破那根的量 ≥ 前 20 根平均量 2 倍」：259 筆勝率 41%／平均 +1.20% → 67 筆勝率 52%／平均 +2.96%，前後兩半都變好 → 日線空單加上。分K 沒回測，不加。
+VOL_N = 20
 TF_PARAMS: dict[str, dict[str, Any]] = {
-    "daily": {"stopDays": 15},
+    "daily": {"stopDays": 15, "volShort": 2.0},
     "m1": {"emaN": 20}, "m5": {"emaN": 20}, "m10": {"emaN": 20}, "m15": {"emaN": 20}, "m30": {"emaN": 20}, "m60": {"emaN": 20},
     "weekly": {"emaN": 20}, "monthly": {"emaN": 12},
 }
@@ -54,7 +58,24 @@ PARAMS = {
     "emaN": EMA_N, "slopeN": SLOPE_N, "atrN": ATR_N, "slopeThr": SLOPE_THR, "slopeExit": SLOPE_EXIT,
     "confirm": CONFIRM_BARS, "pivotL": PIVOT_L, "exitBuf": EXIT_BUF_ATR, "stopKeyShort": STOP_KEY_SHORT, "stopKeyLong": STOP_KEY_LONG, "stopBuf": STOP_BUF_ATR, "keyNear": KEY_NEAR, "trail": TRAIL_STOP, "swing": SWING, "zzATR": ZZ_ATR, "keyGap": KEY_GAP_ATR, "upFallback": UP_FALLBACK,
     "stopDays": 0,   # >0：停損改「最近 N 天的最低／最高點、盤中破就出場」（日線 15，見 TF_PARAMS）；0：關鍵點 ∓ stopBuf 個 ATR、看收盤
+    "volShort": 0,   # >0：空單進場那根的量要 ≥ 前 VOL_N 根平均量的幾倍（日線 2，見 TF_PARAMS）；沒給量（volumes=None）就不看
 }
+
+
+def vol_ratio(volumes: list[float] | None, i: int, n: int = VOL_N) -> float | None:
+    """第 i 根的量是前 n 根平均量的幾倍；資料不夠或平均是 0（指數沒有量）回傳 None。"""
+    if not volumes or i < n or i >= len(volumes):
+        return None
+    avg = _sum([float(v or 0) for v in volumes[i - n:i]]) / n
+    return float(volumes[i] or 0) / avg if avg > 0 else None
+
+
+def _vol_ok(volumes: list[float] | None, i: int, k: float) -> bool:
+    """空單進場的量夠不夠：k＝0 或沒給量、或算不出平均（指數）都當夠。"""
+    if not k or not volumes:
+        return True
+    r = vol_ratio(volumes, i)
+    return r is None or r >= k
 
 
 def _sum(values: list[float]) -> float:
@@ -82,7 +103,8 @@ def key_lookback(tf: str) -> int:
     return KEY_LOOKBACK.get(tf, 60)
 
 
-def analyze(opens: list[float], highs: list[float], lows: list[float], closes: list[float], tf: str = "daily", params: dict[str, Any] | None = None) -> dict[str, Any]:
+def analyze(opens: list[float], highs: list[float], lows: list[float], closes: list[float], tf: str = "daily", params: dict[str, Any] | None = None,
+            volumes: list[float] | None = None) -> dict[str, Any]:
     """回傳每一根的：ema、atr、slope（單位 ATR）、dir（+1／0／−1）、state、keyUp／keyDn（關鍵點，只用「前一根為止」已確認的高低點）、
     pos（持有中：+1 多單／−1 空單／0）、stop（持有中的停損基準＝進場時被突破／跌破的關鍵點；沒持有是 None）、
     stopAt（停損真正的觸發價＝停損基準 ± stopBuf 個 ATR：空單收盤站上它才回補；停損基準持有中會跟著最近的波段低（高）點往有利的方向移）以及事件列表 events＝[(i, 'LE'|'LX'|'SE'|'SX')]（多單進／出、空單進／出，都在 i 這一根收盤確認）。
@@ -222,7 +244,7 @@ def analyze(opens: list[float], highs: list[float], lows: list[float], closes: l
                 events.append((i, "LE"))
                 pos_now = 1
                 entry_key = ku
-            elif state[i] == "bear" and kd is not None and closes[i] < kd and closes[i - 1] >= kd:
+            elif state[i] == "bear" and kd is not None and closes[i] < kd and closes[i - 1] >= kd and _vol_ok(volumes, i, P["volShort"]):
                 events.append((i, "SE"))
                 pos_now = -1
                 entry_key = kd
