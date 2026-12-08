@@ -231,13 +231,15 @@ def test_week_review_marks_the_stopped_short_cover():
     assert snap["liveCols"][8] == "stop" and snap["liveCols"][9:] == ["emaBack", "above", "below", "watchUp", "watchDn", "volAvg20"]
 
 def test_ema_length_per_timeframe():
-    """日線 100 根 EMA；分K 都用 20 根（圖上的歷史不夠算 100 根）、週線 20 根、月線 12 根（2026-12-06 使用者：每個週期都要有）。"""
+    """日線 100 根 EMA；1 分K 25 根、其他分K 20 根（圖上的歷史不夠算 100 根）、週線 20 根、月線 12 根（2026-12-06、12-08 使用者）。"""
     closes = [100 + i * 0.05 for i in range(150)]
     daily = mr.analyze(*_ohlc(closes), tf="daily")
     assert daily["params"]["emaN"] == 100 and daily["ema"][98] is None and daily["ema"][99] is not None
-    for tf in ("m1", "m5", "m10", "m15", "m30", "m60", "weekly"):
+    for tf in ("m5", "m10", "m15", "m30", "m60", "weekly"):
         r = mr.analyze(*_ohlc(closes), tf=tf)
         assert r["params"]["emaN"] == 20 and r["ema"][18] is None and r["ema"][19] is not None, tf
+    m1 = mr.analyze(*_ohlc(closes), tf="m1")   # 1 分K 25 根（2026-12-08 使用者）
+    assert m1["params"]["emaN"] == 25 and m1["ema"][23] is None and m1["ema"][24] is not None
     assert mr.analyze(*_ohlc(closes), tf="monthly")["params"]["emaN"] == 12
     short = mr.analyze(*_ohlc(closes[:60]), tf="m5")
     assert short["state"][-1] != "na" and mr.status_text(mr.analyze(*_ohlc(closes[:10]), tf="m5")) == "資料不足（要 20 根以上）"
