@@ -414,6 +414,62 @@ class TradingEligibilityTests(unittest.TestCase):
         second = module.get_trading_eligibility("2330", service=service)
         self.assertFalse(second["marginable"])
 
+    # ---- 2026-12-08 正式環境：582 檔只有 126 檔知道能不能當沖（預告的旺矽標「當沖？」）----
+    # 重開機後合約清單還沒好的那一輪，只有融資券（信用額度查詢）有答案，就被快取一整天；之後每一輪暖機都直接回快取、
+    # 不再查 contracts.info。台塑的個股資訊列明明寫 day_trade=Yes（12/08 的資料），快取裡卻一直是「不知道」。
+    CREDIT = {"2330": {"marginable": True, "shortable": True, "updatedAt": "2026-12-08T09:00:00+08:00"}}
+
+    @staticmethod
+    def _info_service(*, ready: bool, day_trade: str = "Yes"):
+        from types import SimpleNamespace
+
+        class Contracts:
+            def __init__(self):
+                self.ready, self.day_trade, self.info_calls = ready, day_trade, 0
+
+            def get(self, code):
+                return SimpleNamespace(code=code) if self.ready else None   # 合約清單還沒下載完：拿不到合約
+
+            def info(self, base):
+                self.info_calls += 1
+                return SimpleNamespace(day_trade=self.day_trade, margin_loan_ratio=0.6, short_margin_ratio=0.9, update_date="2026/12/08")
+
+        contracts = Contracts()
+        return SimpleNamespace(api=SimpleNamespace(contracts=contracts)), contracts
+
+    def test_a_credit_only_entry_gets_its_day_trade_answer_on_a_later_background_round(self):
+        service, contracts = self._info_service(ready=False)
+        with patch.dict(module._credit_cache, self.CREDIT):
+            first = module.get_trading_eligibility("2330", service=service, deep=True)
+            self.assertEqual((first["marginable"], first["dayTradeEligible"]), (True, None))   # 融資券知道、當沖還不知道
+            contracts.ready = True
+            second = module.get_trading_eligibility("2330", service=service, deep=True)
+        self.assertEqual((second["dayTradeEligible"], second["dayTrade"], second["infoDate"], second["marginable"]), (True, "yes", "2026-12-08", True))
+        self.assertEqual(module.peek_trading_eligibility("2330")["dayTrade"], "yes")
+
+    def test_a_stock_whose_info_row_has_no_day_trade_answer_is_rechecked_only_every_few_minutes(self):
+        import time as time_module
+
+        service, contracts = self._info_service(ready=True, day_trade="")
+        clock = [5000.0]
+        with patch.dict(module._credit_cache, self.CREDIT), patch.object(time_module, "monotonic", lambda: clock[0]):
+            module.get_trading_eligibility("2330", service=service, deep=True)
+            module.get_trading_eligibility("2330", service=service, deep=True)    # 下一輪：剛查過，先不再查
+            self.assertEqual(contracts.info_calls, 1)
+            clock[0] += module.DEEP_RETRY_SECONDS
+            contracts.day_trade = "OnlyBuy"
+            got = module.get_trading_eligibility("2330", service=service, deep=True)
+        self.assertEqual((contracts.info_calls, got["dayTrade"], got["dayTradeEligible"]), (2, "onlybuy", True))
+
+    def test_the_request_path_still_only_reads_the_cache(self):
+        # 請求路徑（deep=False）照舊只讀快取、不碰 contracts.info：補查只在背景暖機做
+        service, contracts = self._info_service(ready=False)
+        with patch.dict(module._credit_cache, self.CREDIT):
+            module.get_trading_eligibility("2330", service=service, deep=True)
+            contracts.ready = True
+            got = module.get_trading_eligibility("2330", service=service)
+        self.assertEqual((got["dayTradeEligible"], contracts.info_calls), (None, 0))
+
 
 class FuturesKindsTests(unittest.TestCase):
     """2026-10-16：從永豐期貨合約判斷每檔有沒有標準型股期、小型股期。"""
