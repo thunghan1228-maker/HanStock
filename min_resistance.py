@@ -288,9 +288,9 @@ def watch(res: dict[str, Any], highs: list[float], lows: list[float], closes: li
                 e = ("LE", key_up[i - 1])
             elif ent.get(i) == "SE" and key_dn[i - 1] is not None:
                 e = ("SE", key_dn[i - 1])
-            elif wu is not None and c > wu and c0 <= wu:
+            elif wu is not None and c >= wu and c0 < wu:   # 收盤剛好等於提醒線也算站上／跌破（2026-12-08 使用者：台灣大收 125.5＝提醒線）
                 e = ("KU", wu)
-            elif wd is not None and c < wd and c0 >= wd:
+            elif wd is not None and c <= wd and c0 > wd:
                 e = ("KD", wd)
             elif bu and i - bu[1] <= FALSE_WIN and c < bu[0] and c0 >= bu[0]:
                 e = ("FU", bu[0])
@@ -315,9 +315,9 @@ def watch(res: dict[str, Any], highs: list[float], lows: list[float], closes: li
         u, d = key_up[i], key_dn[i]
         if i >= 1:
             pu, pd = up[i - 1], dn[i - 1]
-            if pu is not None and closes[i] <= pu and (u is None or u > pu):   # 還沒收盤站上、新算的關鍵點又比較遠 → 繼續盯原來那條
+            if pu is not None and closes[i] < pu and (u is None or u > pu):   # 還沒收盤站上（等於也算站上）、新算的關鍵點又比較遠 → 繼續盯原來那條
                 u = pu
-            if pd is not None and closes[i] >= pd and (d is None or d < pd):
+            if pd is not None and closes[i] > pd and (d is None or d < pd):
                 d = pd
         up[i], dn[i] = u, d
     return {"up": up, "dn": dn, "ev": ev}

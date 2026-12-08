@@ -444,3 +444,14 @@ def test_daily_short_needs_double_volume_on_the_breakdown_bar():
     assert (i_se, "SE") in mr.analyze(o, h, l, c, "daily", volumes=spike)["events"]                 # 剛好 2 倍：進場
     assert (i_se, "SE") in mr.analyze(o, h, l, c, "m5", volumes=flat)["events"]                     # 分K 不加這條
     assert mr.vol_ratio(spike, i_se) == 2.0 and mr.vol_ratio(spike, 5) is None and mr.vol_ratio([0.0] * 30, 25) is None
+
+
+def test_watch_close_equal_to_the_line_counts_as_a_break():
+    """2026-12-08 使用者（台灣大 12/07 收 125.5＝提醒線 125.5）：收盤剛好等於提醒線也算站上／跌破。"""
+    res = {"keyUp": [125.5, 130.5, 130.5], "keyDn": [118.0, 118.0, 118.0], "pos": [0, 0, 0], "events": []}
+    w = mr.watch(res, [124.0, 127.0, 126.0], [121.0, 122.0, 121.0], [122.0, 125.5, 124.0])
+    assert w["ev"][1] == ("KU", 125.5) and w["up"][1] == 130.5
+    assert w["ev"][2] == ("FU", 125.5)
+    res2 = {"keyUp": [130.0, 130.0], "keyDn": [118.0, 110.0], "pos": [0, 0], "events": []}
+    w2 = mr.watch(res2, [125.0, 121.0], [120.0, 117.5], [122.0, 118.0])
+    assert w2["ev"][1] == ("KD", 118.0)
