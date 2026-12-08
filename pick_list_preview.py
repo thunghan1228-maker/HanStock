@@ -369,7 +369,7 @@ def run_preview(*, now: datetime | None = None, day: str | None = None, scale: f
             # 今天那一根反正只用即時報價（日K 只讀到前一個交易日）。
             if not _in_window(clock):
                 return _skip(day, f"只在 {AT_TEXT}～{UNTIL_TEXT} 之間存預告（現在 {clock:%H:%M}）")
-        history = list(reversed(recent_bar_dates(SM.BACKTEST_DAYS + SM.WARMUP_DAYS + SM.MRL_EXTRA_DAYS + 4, before=day)))    # 加上今天剛好跟收盤名單讀的一樣多天
+        history = list(reversed(recent_bar_dates(SM.load_days() + 4, before=day)))    # 加上今天剛好跟收盤名單讀的一樣多天
         if len(history) < MIN_DAYS:
             return _skip(day, "日K 不夠")
         since, until = history[0], history[-1]

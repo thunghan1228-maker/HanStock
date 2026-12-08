@@ -25,6 +25,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable
 
 import min_resistance
+import rsi_strategy
 from database import get_connection, initialize_database
 from fundamentals_daily import BIG_HOLDER_LEVELS, _schema as _fundamentals_schema
 
@@ -34,6 +35,9 @@ TW_TZ = timezone(timedelta(hours=8))
 BACKTEST_DAYS = 250            # 回測一年
 WARMUP_DAYS = 70               # 60 日均線、20 日新高要先有的交易日
 MRL_EXTRA_DAYS = 65            # 實際多讀幾天日K（暖身 70＋65＝135）：最小阻力線的 100 日均線要 100 根才開始算（2026-12-06）；資料庫不夠長也沒關係，只是回測前面幾天沒有最小阻力線訊號
+RSI_EXTRA_DAYS = 65            # 再多讀 65 天（暖身共 200）：RSI 第二套要 200 日均線（2026-12-08）；資料庫不夠長也沒關係，只是回測前面幾天沒有 RSI 訊號
+RSI_TRAIL_N = 10               # RSI 模型停損：最近 10 天最低（最高），每天跟著移
+RSI_MAX_HOLD = 60              # RSI 模型最多抱 60 個交易日
 HOLD_DAYS = 10
 POSITION_NTD = 100_000
 FEE_DISCOUNT = 0.28            # 2026-11-28 使用者：手續費 0.1425% 打 2.8 折
@@ -58,6 +62,7 @@ CATEGORIES = [
     {"key": "combo", "name": "綜合"},
     {"key": "short", "name": "短線"},
     {"key": "trend", "name": "趨勢（最小阻力線）"},
+    {"key": "rsi", "name": "RSI 三週期"},
 ]
 MODELS: list[dict[str, Any]] = [
     {
@@ -236,6 +241,41 @@ MODELS: list[dict[str, Any]] = [
             "出場（任一個先到）：盤中站上最近 15 天（含前一天）的最高點（停損，每天跟著移，也當停利；出場價＝停損價，開盤就站上＝開盤價）、收盤站上均線超過 0.25 個 ATR、均線斜率轉平；沒有固定持有天數",
             "這是粗略的回測：沒有扣融券費用、借券費，也沒看這檔能不能融券，下單前要確認",
             "部位：停損越遠買越少（跟多方一樣，被停損時大約只賠平常一筆的 1 成）；扣手續費＋證交稅 0.3%；報酬率的本金＝最大資金需求",
+        ],
+    },
+]
+MODELS += [
+    {
+        "key": "rsiLong", "cat": "rsi", "name": "RSI 共振進多", "ref": 15, "side": "long",
+        "idea": "2026-12-08 使用者（RSI 影片）：第二套「五十中軸」＋第三套「多時間週期匯流」。單邊多頭裡 RSI 拉回 50 附近又轉上才進場，而且週線 RSI 在 50 上（大週期定方向）、日線沒有跟它矛盾、小週期轉強。跟 K 線圖「RSI版」同一套規則。",
+        "rules": [
+            "單邊多頭：收盤在 200 日均線上，而且 50 日均線往上（跟 5 天前比）",
+            "50中軸進多：前一天 RSI(14) 在 40～55，今天往上超過 0.5、收盤上漲，而且前 15 天內 RSI 到過 62 以上（強勢拉回，不是一路弱）；同一檔 5 天內只算一次",
+            "三週期同意：週線 RSI（這週到今天為止）≥ 50、而且沒有往下掉（跟 3 週前比沒少超過 1）；日線 RSI ≥ 50",
+            "小週期轉強：日線 RSI ≥ 50 而且比 3 天前高（K 線圖上小週期是 60 分 K，後端沒有一年的 60 分 K，先用日線代替）",
+            "收盤 ≥ 10 元、20 日平均成交值 ≥ 3000 萬；不看大盤",
+        ],
+        "backtestRules": [
+            "訊號隔天開盤買（開盤就漲停 9.5% 以上買不到的跳過；開盤就跌破停損的不買）",
+            "停損：訊號那天往前 10 天（含當天）的最低點；之後每天往上移到最近 10 天的最低點（影片說的「最新抬高的波段低點」移動停損，讓獲利跑）；盤中碰到就出場，出場價＝停損價（開盤就跌破＝開盤價）",
+            "最多抱 60 個交易日，到期收盤賣；同一檔持有中不重複買",
+            "每筆 10 萬元；已扣手續費（買賣各 0.1425% × 2.8 折）＋證交稅 0.3%",
+        ],
+    },
+    {
+        "key": "rsiShort", "cat": "rsi", "name": "RSI 共振進空", "ref": 16, "side": "short",
+        "idea": "RSI 共振進多的空方：單邊空頭裡 RSI 反彈到 50 附近又轉下，週線 RSI 在 50 下、日線沒有矛盾、小週期轉弱才放空。",
+        "rules": [
+            "單邊空頭：收盤在 200 日均線下，而且 50 日均線往下",
+            "50中軸進空：前一天 RSI 在 45～60，今天往下超過 0.5、收盤下跌，而且前 15 天內 RSI 到過 38 以下；同一檔 5 天內只算一次",
+            "三週期同意：週線 RSI < 50、而且沒有往上彈（跟 3 週前比沒多超過 1）；日線 RSI < 50；小週期轉弱＝日線 RSI 比 3 天前低",
+            "收盤 ≥ 10 元、20 日平均成交值 ≥ 3000 萬；不看大盤",
+        ],
+        "backtestRules": [
+            "訊號隔天開盤空（開盤就跌停 9.5% 以上空不到的跳過；開盤就站上停損的不空）",
+            "停損：訊號那天往前 10 天的最高點，之後每天往下移到最近 10 天的最高點；盤中碰到就回補；最多 60 個交易日",
+            "這是粗略的回測：沒有扣融券費用、借券費，也沒看這檔能不能融券，下單前要確認",
+            "每筆 10 萬元；已扣手續費＋證交稅 0.3%",
         ],
     },
 ]
@@ -690,6 +730,11 @@ def backfill(trade_dates: list[str], *, fetch: Callable[[dict[str, str]], Any] |
 
 
 # ------------------------------------------------------------------ 載入
+
+def load_days() -> int:
+    """收盤名單和盤中預告都讀這麼多天日K（兩邊要一樣，算出來才對得上）：回測一年＋暖身＋最小阻力線、RSI 要的均線天數。"""
+    return BACKTEST_DAYS + WARMUP_DAYS + MRL_EXTRA_DAYS + RSI_EXTRA_DAYS
+
 
 def _trade_dates(limit: int) -> list[str]:
     from daily_bars_store import recent_bar_dates
@@ -1396,6 +1441,73 @@ def _simulate_mrl_short(s: StockSeries, signals: list[tuple[int, dict[str, Any]]
     return simulate_mrl(s, signals, side="short")
 
 
+# ------------------------------------------------------------------ RSI 共振（2026-12-08 使用者：RSI 影片的第二套＋第三套；演算法在 rsi_strategy.py，跟 K 線圖「RSI版」一樣）
+
+def _rsi(s: StockSeries) -> dict[str, Any]:
+    r = getattr(s, "_rsi", None)
+    if r is None:
+        r = rsi_strategy.analyze(s.dates, s.open, s.high, s.low, s.close)
+        s._rsi = r   # type: ignore[attr-defined]
+    return r
+
+
+def _rsi_cond(side: int) -> Callable[[StockSeries, int], dict[str, Any] | None]:
+    def cond(s: StockSeries, i: int) -> dict[str, Any] | None:
+        if i < 1 or not s.basic_ok(i):
+            return None
+        return rsi_strategy.signal_at(_rsi(s), s.close, i, side)
+    return cond
+
+
+def simulate_rsi(s: StockSeries, signals: list[tuple[int, dict[str, Any]]], *, side: str = "long", **_ignored: Any) -> list[dict[str, Any]]:
+    """RSI 共振：隔天開盤進；停損＝最近 10 天最低（空單最高），每天跟著移（移動停損），盤中碰到就出；最多抱 60 天。"""
+    long = side == "long"
+    trades = []
+    busy_until = -1
+    n = len(s.dates)
+    for i, why in signals:
+        if i <= busy_until or i + 1 >= n:
+            continue
+        e = i + 1
+        entry = s.open[e]
+        stop = why.get("stopAt")
+        if entry <= 0 or stop is None:
+            continue
+        if long and (entry >= s.close[i] * (1 + LIMIT_UP_GAP_PCT / 100) or entry <= stop):
+            continue
+        if not long and (entry <= s.close[i] * (1 - LIMIT_UP_GAP_PCT / 100) or entry >= stop):
+            continue
+        x, exit_px, reason = None, None, "hold"
+        for j in range(e, n):
+            if long and s.low[j] <= stop:
+                x, exit_px, reason = j, min(s.open[j], stop), "stop"
+                break
+            if not long and s.high[j] >= stop:
+                x, exit_px, reason = j, max(s.open[j], stop), "stop"
+                break
+            if j - e + 1 >= RSI_MAX_HOLD:
+                x, exit_px, reason = j, s.close[j], "maxHold"
+                break
+            lo = max(0, j - RSI_TRAIL_N + 1)
+            stop = max(stop, min(s.low[lo:j + 1])) if long else min(stop, max(s.high[lo:j + 1]))
+        is_open = x is None
+        if is_open:
+            x, exit_px = n - 1, s.close[n - 1]
+        gross = (exit_px / entry - 1) if long else (1 - exit_px / entry)
+        trades.append({"code": s.code, "signal": s.dates[i], "entryDate": s.dates[e], "entry": round(entry, 2), "exitDate": s.dates[x], "exit": round(exit_px, 2),
+                       "ret": round(gross * 100 - COST_PCT, 2), "reason": reason, "open": is_open, "side": side, "entryIdx": e, "exitIdx": x})
+        busy_until = x
+    return trades
+
+
+def _simulate_rsi_long(s: StockSeries, signals: list[tuple[int, dict[str, Any]]], **kw: Any) -> list[dict[str, Any]]:
+    return simulate_rsi(s, signals, side="long")
+
+
+def _simulate_rsi_short(s: StockSeries, signals: list[tuple[int, dict[str, Any]]], **kw: Any) -> list[dict[str, Any]]:
+    return simulate_rsi(s, signals, side="short")
+
+
 def _mrl_run(closes: list[float], ema: list[float | None], i: int, side: int) -> int:
     """到第 i 根為止，連續幾根收盤在均線上面（side=1）／下面（side=−1）。"""
     k = 0
@@ -1561,6 +1673,7 @@ CONDITIONS: dict[str, Callable[[StockSeries, int], dict[str, Any] | None]] = {
     "instFirst": cond_inst_first, "revBoom": cond_rev_boom, "multiCombo": cond_multi_combo,
     "groupPullback": cond_group_pullback, "dtShort": cond_dt_short,
     "mrlLong": _mrl_cond("LE"), "mrlShort": _mrl_cond("SE"),
+    "rsiLong": _rsi_cond(1), "rsiShort": _rsi_cond(-1),
 }
 
 
@@ -1702,7 +1815,8 @@ def simulate_dt_short(s: StockSeries, signals: list[tuple[int, dict[str, Any]]],
     return trades
 
 
-SIMULATORS: dict[str, Callable[..., list[dict[str, Any]]]] = {"groupPullback": simulate_pullback, "dtShort": simulate_dt_short, "mrlLong": _simulate_mrl_long, "mrlShort": _simulate_mrl_short}
+SIMULATORS: dict[str, Callable[..., list[dict[str, Any]]]] = {"groupPullback": simulate_pullback, "dtShort": simulate_dt_short, "mrlLong": _simulate_mrl_long, "mrlShort": _simulate_mrl_short,
+                                                             "rsiLong": _simulate_rsi_long, "rsiShort": _simulate_rsi_short}
 ALL_TRADES_KEYS = ("groupPullback", "dtShort")   # 輸出整年每一筆交易的模型（筆數少）
 SIGNALERS: dict[str, Callable[..., list[tuple[int, dict[str, Any]]]]] = {"dtShort": level_signals}
 
@@ -1823,7 +1937,7 @@ def prepare_inputs() -> dict[str, Any]:
     from heilong_backtest import _load_bars, _market_codes
 
     initialize_database()
-    days_all = _trade_dates(BACKTEST_DAYS + WARMUP_DAYS + MRL_EXTRA_DAYS + 5)   # 新到舊
+    days_all = _trade_dates(load_days() + 5)   # 新到舊
     if len(days_all) < WARMUP_DAYS + 20:
         return {"status": "empty", "reason": "日K不夠"}
     days_all = list(reversed(days_all))
@@ -1883,7 +1997,7 @@ def compute(now: datetime | None = None, ctx: dict[str, Any] | None = None) -> d
         for code, s in series.items():
             start = bisect_left(s.dates, bt_days[0])
             sig = signaler(s, cond, max(1, start))
-            if spec["key"] not in ("multiCombo", "groupPullback", "dtShort", "mrlLong", "mrlShort"):   # 共振只看原本九個
+            if spec["key"] not in ("multiCombo", "groupPullback", "dtShort", "mrlLong", "mrlShort", "rsiLong", "rsiShort"):   # 共振只看原本九個
                 s.hits[spec["key"]] = {i for i, _ in sig}
             trades.extend(sim(s, sig))
             for i, why in sig:
@@ -1935,7 +2049,7 @@ def compute(now: datetime | None = None, ctx: dict[str, Any] | None = None) -> d
                            "why": {**base, "ma5": round(s.ma5[i], 2), "gapMa5": round((s.close[i] / s.ma5[i] - 1) * 100, 1),
                                    "waitAt": round(s.ma5[i] * 1.02, 2)}})
     by_key["groupPullback"]["candidates"] = sorted(candidates, key=lambda c: (c["why"]["group"], c["why"]["gapMa5"], c["code"]))
-    for key in ("groupPullback", "dtShort", "mrlLong", "mrlShort"):
+    for key in ("groupPullback", "dtShort", "mrlLong", "mrlShort", "rsiLong", "rsiShort"):
         spec = next(m for m in MODELS if m["key"] == key)
         by_key[key]["backtestRules"] = spec["backtestRules"]
         if spec.get("side"):
