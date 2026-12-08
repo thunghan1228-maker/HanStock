@@ -42,6 +42,12 @@ _warmer_started = False
 _warmer_status: dict[str, Any] = {"lastRunAt": None, "resolved": 0, "unknown": 0, "rounds": 0, "credit": None, "paths": None}
 _debug_cache: Optional[dict[str, Any]] = None
 WARM_INTERVAL_SECONDS = max(30, int(os.getenv("HANSTOCK_ELIGIBILITY_WARM_SECONDS", "60")))
+# 2026-12-08 正式環境：582 檔只有 126 檔知道能不能當沖（每日名單預告的旺矽標「當沖？」）。重開機後合約清單還沒好的那一輪，
+# 只有融資券（信用額度查詢）有答案就被快取一整天，之後每一輪暖機都直接回快取、不再查 contracts.info。
+# 改成：快取裡當沖還不知道的，背景暖機（deep）隔這麼久再查一次；請求路徑照舊只讀快取。contracts.info 讀的是登入時下載好的資料
+# （正式環境計時 0 毫秒），而且還是有 SLOW_CALL_SECONDS／PATH_MAX_ERRORS 的停用機制。
+DEEP_RETRY_SECONDS = max(60, int(os.getenv("HANSTOCK_ELIGIBILITY_DEEP_RETRY_SECONDS", "300")))
+_deep_tried: dict[str, float] = {}   # 代號 → 上一次背景補查 contracts.info 的時間（monotonic）
 # 背景查詢的單次耗時上限：超過就停用那條路到下一輪，避免一條慢路把整輪暖機拖住。
 SLOW_CALL_SECONDS = max(0.5, float(os.getenv("HANSTOCK_ELIGIBILITY_SLOW_SECONDS", "5")))
 PATH_MAX_ERRORS = 3
@@ -496,9 +502,13 @@ def get_trading_eligibility(code: str, *, service: Any = None, deep: bool = Fals
     with _cache_lock:
         if _cache_day != today:  # 每個交易日重新查一次，融資券狀態每天都可能變
             _cache.clear()
+            _deep_tried.clear()
             _cache_day = today
         cached = _cache.get(code)
-    if cached is not None:
+        # 2026-12-08：只有融資券、當沖還不知道的快取，背景暖機隔 DEEP_RETRY_SECONDS 再補查一次（不然整天都是「不知道」）
+        recheck = (deep and cached is not None and cached.get("dayTradeEligible") is None
+                   and time.monotonic() - _deep_tried.get(code, float("-inf")) >= DEEP_RETRY_SECONDS)
+    if cached is not None and not recheck:
         return dict(cached)
 
     result = _empty_result(code)
@@ -512,6 +522,8 @@ def get_trading_eligibility(code: str, *, service: Any = None, deep: bool = Fals
             result.update(fields)
             sources.append("contract")
         if deep and contract is not None and api is not None and result["dayTradeEligible"] is None:
+            with _cache_lock:
+                _deep_tried[code] = time.monotonic()
             info, ok = _timed("info", lambda: contracts_info(api, contract))
             fields = _fields_from_info(info) if ok else {}
             if fields:
@@ -546,6 +558,7 @@ def clear_trading_eligibility_cache() -> None:
     global _credit_last_run, _debug_cache
     with _cache_lock:
         _cache.clear()
+        _deep_tried.clear()
         _credit_cache.clear()
         _credit_status.update({"lastRunAt": None, "resolved": 0, "batches": 0, "missing": 0, "error": None})
         _debug_cache = None
