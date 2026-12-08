@@ -554,6 +554,13 @@ class MarketDataHub:
                 get_mrl_intraday_monitor().on_bar_completed(code, bar_dict)
         except Exception:  # noqa: BLE001
             logger.exception("最小阻力線 5 分K 偵測失敗 code=%s", code)
+        try:   # 2026-12-08 RSI 共振 15 分K 盤中名單（50中軸／擺盪加碼＋全週期共振）：同一批股票、同一根 5 分K，湊滿 15 分K 才算
+            from rsi_intraday import get_rsi_intraday_monitor
+            from stock_groups import tick_scan_codes
+            if code in tick_scan_codes():
+                get_rsi_intraday_monitor().on_bar_completed(code, completed_bar.to_dict())
+        except Exception:  # noqa: BLE001
+            logger.exception("RSI 共振 15 分K 偵測失敗 code=%s", code)
         self._broadcast({
             "type": "bar_completed",
             "interval": "5m",

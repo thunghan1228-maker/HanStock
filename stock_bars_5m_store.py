@@ -19,7 +19,8 @@ from database import get_connection, initialize_database, save_bars
 from otc_index import OTC_INDEX_HUB_CODE, TW_TZ, is_regular_otc_session
 
 # 只留最近幾個日曆天：660 檔 × 每天 54 根，留太久資料庫會一直長；種子只要昨天那幾根。
-KEEP_CALENDAR_DAYS = 15
+# 2026-12-08 15 → 25：RSI 共振 15 分K 的 200 根均線要 600 根 5 分K（約 11～12 個交易日），15 個日曆天不夠
+KEEP_CALENDAR_DAYS = 25
 
 
 def _bar_row(bar: dict[str, Any]) -> dict[str, Any] | None:

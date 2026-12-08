@@ -104,11 +104,15 @@ def htf_rsi(dates: list[str], closes: list[float], key: Callable[[str], str]) ->
     return r_out, d_out
 
 
-def axis_events(o: list[float], h: list[float], l: list[float], c: list[float]) -> dict[int, tuple[str, float]]:
-    """第二套「五十中軸」進場：{第幾根: ('L' 進多／'S' 進空, 停損)}。停損＝最近 10 根（含當根）最低／最高。"""
+def axis_events(o: list[float], h: list[float], l: list[float], c: list[float], v: list[float] | None = None, *, swing: bool = False) -> dict[int, tuple[str, float]]:
+    """第二套「五十中軸」：{第幾根: (種類, 停損)}。
+    'L' 進多／'S' 進空：停損＝最近 10 根（含當根）最低／最高。
+    swing=True 再加失敗擺盪：RSI 短暫跌破 50（最多 3 根、沒掉到 40 以下）又站回＝'FL' 可加碼；那幾根有帶量（≥ 20 根均量 1.5 倍）跌破前 20 根低點＝'WL' 警告；空方 'FS'／'WS'。"""
     n = len(c)
     r = rsi(c)
     ma50, ma200 = sma(c, 50), sma(c, 200)
+    vv = [float(x or 0) for x in (v if v is not None else [0.0] * n)]
+    v_avg = sma(vv, 20)
     out: dict[int, tuple[str, float]] = {}
     last_l = last_s = -99
     for i in range(20, n):
@@ -117,12 +121,32 @@ def axis_events(o: list[float], h: list[float], l: list[float], c: list[float]) 
             continue
         up = c[i] > ma200[i] and ma50[i] > ma50[i - 5]     # 單邊多頭：價格在 200 均線上、50 均線往上
         dn = c[i] < ma200[i] and ma50[i] < ma50[i - 5]
-        if up and 40 <= prev <= 55 and cur > prev + 0.5 and c[i] > c[i - 1] and _max(r, i - 15, i - 2) >= 62 and i - last_l > 5:
-            out[i] = ("L", _min(l, i - 10, i))
-            last_l = i
-        elif dn and 45 <= prev <= 60 and cur < prev - 0.5 and c[i] < c[i - 1] and _min(r, i - 15, i - 2) <= 38 and i - last_s > 5:
-            out[i] = ("S", _max(h, i - 10, i))
-            last_s = i
+        if up:
+            if 40 <= prev <= 55 and cur > prev + 0.5 and c[i] > c[i - 1] and _max(r, i - 15, i - 2) >= 62 and i - last_l > 5:
+                out[i] = ("L", _min(l, i - 10, i))
+                last_l = i
+                continue
+            if swing and cur >= 50 > prev:
+                k = i - 1
+                while k > i - 5 and r[k] is not None and r[k] < 50:
+                    k -= 1
+                if i - 1 - k <= 3 and r[k] is not None and r[k] >= 50 and _min(r, k + 1, i - 1) >= 40:
+                    sup = _min(l, k - 20, k)
+                    warn = any(c[j] < sup and v_avg[j] and vv[j] >= 1.5 * v_avg[j] for j in range(k + 1, i))
+                    out[i] = ("WL" if warn else "FL", _min(l, k, i))
+        if dn:
+            if 45 <= prev <= 60 and cur < prev - 0.5 and c[i] < c[i - 1] and _min(r, i - 15, i - 2) <= 38 and i - last_s > 5:
+                out[i] = ("S", _max(h, i - 10, i))
+                last_s = i
+                continue
+            if swing and cur <= 50 < prev:
+                k = i - 1
+                while k > i - 5 and r[k] is not None and r[k] > 50:
+                    k -= 1
+                if i - 1 - k <= 3 and r[k] is not None and r[k] <= 50 and _max(r, k + 1, i - 1) <= 60:
+                    res = _max(h, k - 20, k)
+                    warn = any(c[j] > res and v_avg[j] and vv[j] >= 1.5 * v_avg[j] for j in range(k + 1, i))
+                    out[i] = ("WS" if warn else "FS", _max(h, k, i))
     return out
 
 
