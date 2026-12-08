@@ -29,6 +29,14 @@ _contracts: dict[str, tuple[Any, float]] = {}
 _contract_failures: dict[str, float] = {}
 _tx_day: dict[str, Any] = {"quote": None, "loaded": False}   # 白天盤最後一筆台指期：收盤後（夜盤時間）空方線用它，老師收盤那份是照日盤收盤畫的
 TX_DAY_KEY = "tx_day_quote"   # 也存進資料庫：晚上重新部署、週末重啟後還拿得到白天盤收盤（2026-10-17）
+# 個股股期也一樣（2026-12-08 使用者對老師 19:56「收」的 155）：下午 3 點以後永豐 Snapshot 有幾檔的漲跌變成 0（國巨成交 6958 口還是 0.00%、
+# 萬海、台勝科也是），有幾檔整個沒回（光聖、信昌電、威剛、華通），收盤後算出來的 155 跟老師的收盤那份對不上。
+# 白天（08:45～15:00）記下每檔白天盤最新一筆；之外（收盤後到隔天開盤前、休市日）給記下來的白天盤收盤（session=day-close）。
+SF_DAY_KEY = "sf_day_quotes"
+SF_DAY_FROM, SF_DAY_UNTIL = "08:45", "15:00"
+SF_DAY_SAVE_FROM = "13:25"     # 快收盤才存資料庫（之前只記在記憶體，不用每分鐘寫）
+SF_DAY_SAVE_EVERY = 120.0
+_sf_day: dict[str, Any] = {"date": None, "quotes": {}, "loaded": False, "savedAt": float("-inf")}
 
 
 def _meta_schema(connection) -> None:
@@ -63,6 +71,65 @@ def _load_tx_day() -> Optional[dict[str, Any]]:
     except Exception as exc:  # noqa: BLE001
         logger.debug("[Futures Board] 讀白天盤台指期失敗：%s", exc)
         return None
+
+
+def _save_meta(key: str, value: Any) -> None:
+    import json
+
+    from database import get_connection, initialize_database
+
+    try:
+        initialize_database()
+        with get_connection() as connection:
+            _meta_schema(connection)
+            connection.execute("INSERT OR REPLACE INTO stock_futures_board_meta (key, value) VALUES (?, ?)", (key, json.dumps(value, ensure_ascii=False)))
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("[Futures Board] 存 %s 失敗：%s", key, exc)
+
+
+def _load_meta(key: str) -> Any:
+    import json
+
+    from database import get_connection, initialize_database
+
+    try:
+        initialize_database()
+        with get_connection() as connection:
+            _meta_schema(connection)
+            row = connection.execute("SELECT value FROM stock_futures_board_meta WHERE key = ?", (key,)).fetchone()
+        return json.loads(row["value"]) if row else None
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("[Futures Board] 讀 %s 失敗：%s", key, exc)
+        return None
+
+
+def _with_day_close(quotes: dict[str, Any], clock: datetime, mono: float) -> dict[str, Any]:
+    """白天盤時間：記下每檔白天盤最新一筆、照樣回現在的；收盤後（15:00 起）到隔天 08:45、休市日：回記下來的白天盤收盤。"""
+    from trading_days import is_trading_day
+
+    hm, day = clock.strftime("%H:%M"), clock.date().isoformat()
+    if is_trading_day(clock) and SF_DAY_FROM <= hm < SF_DAY_UNTIL:
+        if _sf_day["date"] != day:
+            _sf_day.update({"date": day, "quotes": {}})
+        for code, quote in quotes.items():
+            if quote.get("session") == "day" and str(quote.get("time") or "")[:10] == day:
+                _sf_day["quotes"][code] = dict(quote)
+        _sf_day["loaded"] = True
+        if hm >= SF_DAY_SAVE_FROM and _sf_day["quotes"] and mono - _sf_day["savedAt"] >= SF_DAY_SAVE_EVERY:
+            _save_meta(SF_DAY_KEY, {"date": day, "quotes": _sf_day["quotes"]})
+            _sf_day["savedAt"] = mono
+        return quotes
+    if not _sf_day["quotes"] and not _sf_day["loaded"]:
+        saved = _load_meta(SF_DAY_KEY)
+        if isinstance(saved, dict) and isinstance(saved.get("quotes"), dict):
+            _sf_day.update({"date": saved.get("date"), "quotes": saved["quotes"]})
+        _sf_day["loaded"] = True
+    if not _sf_day["quotes"]:
+        return quotes
+    out = dict(quotes)
+    for code, quote in _sf_day["quotes"].items():
+        out[code] = dict(quote, session="day-close")
+    return out
 
 
 def board_underlyings() -> list[str]:
@@ -230,6 +297,7 @@ def compute_board(
                 quotes[code] = quote
     if pairs and failed_chunks * SNAPSHOT_CHUNK >= len(pairs):
         raise RuntimeError("股期 Snapshot 全部失敗")
+    quotes = _with_day_close(quotes, datetime.fromtimestamp(now, TW_TZ), time.monotonic())
     return {
         "status": "ok",
         "requested": len(wanted),
