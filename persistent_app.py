@@ -166,6 +166,9 @@ async def _persistent_lifespan(fastapi_app):
             from pick_list_preview import start_pick_list_preview_collector
 
             start_pick_list_preview_collector()  # 每日名單的 13:10 尾盤預告：即時報價接在日K 後面套收盤名單同一套規則（2026-12-04 使用者）
+            from mrl_daily_live import start_mrl_daily_live_collector
+
+            start_mrl_daily_live_collector()  # 最小阻力線日線盤中提醒：後端每 30 秒比一次、存起來，每台電腦看到的一樣（2026-12-08 使用者）
             from macro_calendar import start_macro_calendar_collector
 
             start_macro_calendar_collector()  # 國際大事行事曆：TradingView 經濟日曆每小時更新公布值（2026-10-10 使用者）
@@ -568,8 +571,9 @@ def get_intraday_signals(
 
 
 @app.get("/api/hub/mrl-signals")
-def get_mrl_signals(trade_date: str | None = Query(None), limit: int = Query(2000, ge=1, le=20000)) -> dict[str, Any]:
-    """最小阻力線 5 分K 盤中即時訊號（mrl_intraday.py）：多單進場 LE、空單進場 SE、多單出場 LX、空單回補 SX，新的在前。只讀已存的資料。"""
+def get_mrl_signals(trade_date: str | None = Query(None), limit: int = Query(2000, ge=1, le=20000), tf: str = Query("m5")) -> dict[str, Any]:
+    """最小阻力線盤中即時訊號，新的在前。只讀已存的資料。
+    tf=m5（預設）：5 分K（mrl_intraday.py）；tf=daily：日線盤中提醒（mrl_daily_live.py，2026-12-08 從網頁搬到後端算，每台電腦看到的一樣）。"""
     if trade_date:
         try:
             datetime.strptime(trade_date, "%Y-%m-%d")
@@ -577,6 +581,11 @@ def get_mrl_signals(trade_date: str | None = Query(None), limit: int = Query(200
             from fastapi import HTTPException
             raise HTTPException(status_code=422, detail="trade_date 必須是 YYYY-MM-DD") from exc
     date = trade_date or datetime.now(TW_TZ).strftime("%Y-%m-%d")
+    if tf == "daily":
+        from mrl_daily_live import load_signals as load_daily
+
+        signals = load_daily(date, limit=limit)
+        return {"status": "ok", "tf": "daily", "tradeDate": date, "count": len(signals), "signals": signals}
     from mrl_intraday import load_signals
 
     signals = load_signals(date, limit=limit)
