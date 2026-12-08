@@ -41,6 +41,7 @@ class StockFuturesBoardTests(unittest.TestCase):
         module._contract_failures.clear()
         module._cache.update({"at": 0.0, "value": None})
         module._tx_day.update({"quote": None, "loaded": False})
+        module._sf_day.update({"date": None, "quotes": {}, "loaded": False, "savedAt": float("-inf")})
 
     def tearDown(self) -> None:
         self.db_patch.stop()
@@ -120,6 +121,31 @@ class StockFuturesBoardTests(unittest.TestCase):
         module._tx_day.update({"quote": None, "loaded": False})
         out = module.compute_board(FakeApi(night, tx=tx), [], resolver=lambda *a: None, now=4.0)
         self.assertEqual(out["tx"]["session"], "night")                      # 都沒記到白天盤就照樣給夜盤、標出來
+
+    def test_stock_futures_keep_the_day_close_after_three_pm(self) -> None:
+        """2026-12-08：下午 3 點以後有幾檔漲跌變成 0、有幾檔整個沒回——收盤後給白天盤收盤那筆（晚上重新部署也讀得回來）。"""
+        from datetime import datetime as dt, timezone as tz
+        local_ns = lambda d, h, m: int(dt(2026, 12, d, h, m, tzinfo=tz.utc).timestamp() * 1e9)   # noqa: E731
+        at = lambda d, h, m: dt(2026, 12, d, h, m, tzinfo=module.TW_TZ).timestamp()            # noqa: E731
+        contracts = {"2327": contract("LXFR1", "LXFL6"), "6442": contract("VRFR1", "VRFL6")}
+        resolver = lambda _api, code, _mode: contracts[code]                                       # noqa: E731
+        day = {"LXFR1": SimpleNamespace(code="LXFR1", close=357.5, change_price=-2.5, change_rate=-0.69, total_volume=6958, ts=local_ns(8, 13, 42)),
+               "VRFR1": SimpleNamespace(code="VRFR1", close=995.0, change_price=-5.0, change_rate=-0.5, total_volume=80, ts=local_ns(8, 13, 44))}
+        out = module.compute_board(FakeApi(day), ["2327", "6442"], resolver=resolver, now=at(8, 13, 46))
+        self.assertEqual(out["quotes"]["2327"]["changePct"], -0.69)
+        evening = {"LXFR1": SimpleNamespace(code="LXFR1", close=357.5, change_price=0.0, change_rate=0.0, total_volume=6958, ts=local_ns(8, 13, 42)),
+                   "VRFR1": SimpleNamespace(code="VRFR1", close=0.0, change_price=0.0, change_rate=0.0, total_volume=0, ts=local_ns(8, 13, 44))}
+        out = module.compute_board(FakeApi(evening), ["2327", "6442"], resolver=resolver, now=at(8, 19, 56))
+        self.assertEqual((out["quotes"]["2327"]["changePct"], out["quotes"]["2327"]["session"]), (-0.69, "day-close"))
+        self.assertEqual(out["quotes"]["6442"]["changePct"], -0.5)                         # 晚上整個沒回的也補回來
+        self.assertEqual(out["count"], 2)
+        module._sf_day.update({"date": None, "quotes": {}, "loaded": False})              # 晚上重新部署：記憶體清空
+        out = module.compute_board(FakeApi(evening), ["2327", "6442"], resolver=resolver, now=at(8, 20, 30))
+        self.assertEqual(out["quotes"]["6442"]["changePct"], -0.5)                         # 從資料庫讀回白天盤收盤
+        nxt = {"LXFR1": SimpleNamespace(code="LXFR1", close=360.0, change_price=2.5, change_rate=0.7, total_volume=10, ts=local_ns(9, 8, 50)),
+               "VRFR1": SimpleNamespace(code="VRFR1", close=1000.0, change_price=5.0, change_rate=0.5, total_volume=3, ts=local_ns(9, 8, 50))}
+        out = module.compute_board(FakeApi(nxt), ["2327", "6442"], resolver=resolver, now=at(9, 8, 51))
+        self.assertEqual((out["quotes"]["2327"]["changePct"], out["quotes"]["2327"]["session"]), (0.7, "day"))   # 隔天開盤照新的
 
     def test_endpoint_returns_503_on_error(self) -> None:
         from fastapi.testclient import TestClient
