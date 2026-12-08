@@ -50,7 +50,7 @@ KEY_LOOKBACK = {"daily": 60, "weekly": 52, "monthly": 36, "m1": 240, "m5": 108, 
 VOL_N = 20
 TF_PARAMS: dict[str, dict[str, Any]] = {
     "daily": {"stopDays": 15, "volShort": 2.0},
-    "m1": {"emaN": 20}, "m5": {"emaN": 20}, "m10": {"emaN": 20}, "m15": {"emaN": 20}, "m30": {"emaN": 20}, "m60": {"emaN": 20},
+    "m1": {"emaN": 25}, "m5": {"emaN": 20},   # 1 分K 25 根（2026-12-08 使用者） "m10": {"emaN": 20}, "m15": {"emaN": 20}, "m30": {"emaN": 20}, "m60": {"emaN": 20},
     "weekly": {"emaN": 20}, "monthly": {"emaN": 12},
 }
 
