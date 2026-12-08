@@ -87,6 +87,28 @@ class AxisEventTests(unittest.TestCase):
         self.assertEqual(ev[shorts[0]][1], max(h[shorts[0] - 10:shorts[0] + 1]))
         self.assertFalse([i for i, (k, _) in ev.items() if k == "L" and i >= 238])
 
+    def test_failed_swing_below_fifty_and_back_is_an_add_on_and_the_mirror_is_a_short_add_on(self):
+        c, p = [], 100.0
+        for i in range(230):                       # 溫和上漲：RSI 在 50～62 之間（不夠強，不算 50中軸進多）
+            p *= 1.003 if i % 2 else 0.998
+            c.append(p)
+        p *= 0.99                                  # 一根跌破 50
+        c.append(p)
+        for _ in range(2):                         # 又站回 50
+            p *= 1.008
+            c.append(p)
+        o = [c[0]] + c[:-1]
+        h = [max(a, b) * 1.002 for a, b in zip(o, c)]
+        lo = [min(a, b) * 0.998 for a, b in zip(o, c)]
+        ev = rs.axis_events(o, h, lo, c, [1000.0] * len(c), swing=True)
+        self.assertEqual({i: k for i, (k, _) in ev.items() if i >= 226}, {231: "FL"})
+        self.assertEqual(ev[231][1], min(lo[229:232]))                           # 停損＝跌破 50 前一根到現在的最低
+        self.assertEqual({i for i, (k, _) in rs.axis_events(o, h, lo, c).items() if i >= 226}, set())   # 不要 swing 就不列
+        m = [20000.0 / x for x in c]                                              # 倒過來＝空頭裡的擺盪加碼空
+        mo = [m[0]] + m[:-1]
+        ev2 = rs.axis_events(mo, [max(a, b) * 1.002 for a, b in zip(mo, m)], [min(a, b) * 0.998 for a, b in zip(mo, m)], m, [1000.0] * len(m), swing=True)
+        self.assertEqual({i: k for i, (k, _) in ev2.items() if i >= 226}, {231: "FS"})
+
     def test_needs_200_days_for_the_trend_filter(self):
         o, h, lo, c = trend_then_pullback(True)
         self.assertEqual(rs.axis_events(o[-150:], h[-150:], lo[-150:], c[-150:]), {})
