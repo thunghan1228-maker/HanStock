@@ -102,7 +102,7 @@ class AxisEventTests(unittest.TestCase):
         lo = [min(a, b) * 0.998 for a, b in zip(o, c)]
         ev = rs.axis_events(o, h, lo, c, [1000.0] * len(c), swing=True)
         self.assertEqual({i: k for i, (k, _) in ev.items() if i >= 226}, {231: "FL"})
-        self.assertEqual(ev[231][1], min(lo[229:232]))                           # 停損＝跌破 50 前一根到現在的最低
+        self.assertEqual(ev[231][1], min(lo[228:232]))                           # 停損＝前一個波段低點（前 3 根＋這根的最低）
         self.assertEqual({i for i, (k, _) in rs.axis_events(o, h, lo, c).items() if i >= 226}, set())   # 不要 swing 就不列
         m = [20000.0 / x for x in c]                                              # 倒過來＝空頭裡的擺盪加碼空
         mo = [m[0]] + m[:-1]
