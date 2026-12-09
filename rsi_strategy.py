@@ -107,7 +107,7 @@ def htf_rsi(dates: list[str], closes: list[float], key: Callable[[str], str]) ->
 def axis_events(o: list[float], h: list[float], l: list[float], c: list[float], v: list[float] | None = None, *, swing: bool = False) -> dict[int, tuple[str, float]]:
     """第二套「五十中軸」：{第幾根: (種類, 停損)}。
     'L' 進多／'S' 進空：停損＝最近 10 根（含當根）最低／最高。
-    swing=True 再加失敗擺盪：RSI 短暫跌破 50（最多 3 根、沒掉到 40 以下）又站回＝'FL' 可加碼；那幾根有帶量（≥ 20 根均量 1.5 倍）跌破前 20 根低點＝'WL' 警告；空方 'FS'／'WS'。"""
+    swing=True 再加失敗擺盪：RSI 短暫跌破 50（最多 3 根、沒掉到 40 以下）又站回＝'FL' 可加碼（停損＝前 3 根＋當根最低）；那幾根有帶量（≥ 20 根均量 1.5 倍）跌破前 20 根低點＝'WL' 警告；空方 'FS'／'WS'。"""
     n = len(c)
     r = rsi(c)
     ma50, ma200 = sma(c, 50), sma(c, 200)
@@ -133,7 +133,7 @@ def axis_events(o: list[float], h: list[float], l: list[float], c: list[float], 
                 if i - 1 - k <= 3 and r[k] is not None and r[k] >= 50 and _min(r, k + 1, i - 1) >= 40:
                     sup = _min(l, k - 20, k)
                     warn = any(c[j] < sup and v_avg[j] and vv[j] >= 1.5 * v_avg[j] for j in range(k + 1, i))
-                    out[i] = ("WL" if warn else "FL", _min(l, k, i))
+                    out[i] = ("WL" if warn else "FL", _min(l, i - 3, i))   # 2026-12-08 使用者：加碼停損＝前一個波段低點（前 3 根＋這根的最低）
         if dn:
             if 45 <= prev <= 60 and cur < prev - 0.5 and c[i] < c[i - 1] and _min(r, i - 15, i - 2) <= 38 and i - last_s > 5:
                 out[i] = ("S", _max(h, i - 10, i))
@@ -146,7 +146,7 @@ def axis_events(o: list[float], h: list[float], l: list[float], c: list[float], 
                 if i - 1 - k <= 3 and r[k] is not None and r[k] <= 50 and _max(r, k + 1, i - 1) <= 60:
                     res = _max(h, k - 20, k)
                     warn = any(c[j] > res and v_avg[j] and vv[j] >= 1.5 * v_avg[j] for j in range(k + 1, i))
-                    out[i] = ("WS" if warn else "FS", _max(h, k, i))
+                    out[i] = ("WS" if warn else "FS", _max(h, i - 3, i))   # 2026-12-08 使用者：加碼停損＝前一個波段高點（前 3 根＋這根的最高）
     return out
 
 
