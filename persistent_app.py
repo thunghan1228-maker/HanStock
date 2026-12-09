@@ -169,6 +169,9 @@ async def _persistent_lifespan(fastapi_app):
             from mrl_daily_live import start_mrl_daily_live_collector
 
             start_mrl_daily_live_collector()  # 最小阻力線日線盤中提醒：後端每 30 秒比一次、存起來，每台電腦看到的一樣（2026-12-08 使用者）
+            from stock_futures_board import start_stock_futures_close_grabber
+
+            start_stock_futures_close_grabber()  # 股期看板：收盤後、夜盤前自己抓幾次，記下 13:45 白天盤收盤那筆（2026-12-09）
             from macro_calendar import start_macro_calendar_collector
 
             start_macro_calendar_collector()  # 國際大事行事曆：TradingView 經濟日曆每小時更新公布值（2026-10-10 使用者）

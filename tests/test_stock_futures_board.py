@@ -73,6 +73,46 @@ class StockFuturesBoardTests(unittest.TestCase):
         self.assertNotIn("1101", out["quotes"])
         self.assertEqual(len(api.calls), 1)                                            # 一批抓完
 
+    def test_missing_snapshot_falls_back_to_product_r1(self) -> None:
+        # 2026-12-09：華通等幾檔 futures_by_underlying 給的合約抓不到 Snapshot，用商品代號 FTFR1 補抓
+        contracts = {"2313": contract("FT1R1", "FT1L6"), "2330": contract("CDFR1", "CDFL6"), "3714": contract("QB1R1", "QB1L6")}
+        snaps = {
+            "CDFR1": SimpleNamespace(code="CDFR1", close=1515.0, change_price=15.0, change_rate=1.0, total_volume=1200, ts=0),
+            "FTFL6": SimpleNamespace(code="FTFL6", close=214.0, change_price=-9.5, change_rate=-4.25, total_volume=3434, ts=0),
+        }
+
+        class Api(FakeApi):
+            def snapshots(self, contracts):
+                self.calls.append([c.code for c in contracts])
+                return [self._snaps[k] for c in contracts for k in (c.code, c.target_code) if k in self._snaps][:len(contracts)]
+
+        api = Api(snaps)
+        looked = []
+
+        def lookup(_api, code):
+            looked.append(code)
+            return {"FTFR1": contract("FTFR1", "FTFL6")}.get(code)
+
+        out = module.compute_board(api, ["2313", "2330", "3714"], resolver=lambda a, c, m: contracts[c], lookup=lookup, now=1000.0)
+        self.assertEqual(out["quotes"]["2313"]["changePct"], -4.25)
+        self.assertEqual(out["quotes"]["2313"]["futuresCode"], "FTFL6")
+        self.assertEqual(out["quotes"]["2330"]["changePct"], 1.0)
+        self.assertNotIn("3714", out["quotes"])                     # 兩條路都抓不到
+        self.assertEqual(out["noQuote"], {"3714": "QB1R1"})
+        self.assertIn("FTFR1", looked)
+        self.assertNotIn("CDFR1", looked)                           # 有報價的不用補抓
+
+    def test_close_grab_schedule(self) -> None:
+        from datetime import datetime
+        tz = module.TW_TZ
+        at = lambda h, m: datetime(2026, 12, 9, h, m, tzinfo=tz)
+        self.assertIsNone(module._due_grab(at(13, 45), set()))                       # 還沒收完
+        self.assertEqual(module._due_grab(at(13, 46), set()), "2026-12-09 13:46")
+        self.assertIsNone(module._due_grab(at(13, 47), {"2026-12-09 13:46"}))         # 抓過了，下一次 13:52
+        self.assertEqual(module._due_grab(at(14, 0), {"2026-12-09 13:46"}), "2026-12-09 13:52")
+        self.assertIsNone(module._due_grab(at(15, 0), set()))                         # 15:00 夜盤開始就不抓（會抓到夜盤的）
+        self.assertEqual(module._due_grab(at(14, 57), {"2026-12-08 14:56", "2026-12-09 13:46", "2026-12-09 13:52", "2026-12-09 14:30"}), "2026-12-09 14:56")
+
     def test_contract_cache_and_failure_backoff(self) -> None:
         calls = []
 
