@@ -80,6 +80,7 @@ class ScreenTests(unittest.TestCase):
             patch("chip_radar.load_radar", lambda: FakeRadar()),
             patch("ma_rank.regulars", lambda days, top, date: [("1111", 9), ("3333", 4), ("2222", 2)]),
             patch.object(module, "_river_zones", lambda: {"1111": 2, "2222": 1, "3333": 4}),
+            patch.object(module, "_live_scores", lambda: (None, None)),      # 預設不在盤中（不要去算即時分數、打報價）
         ]
         for p in self.patches:
             p.start()
@@ -117,6 +118,24 @@ class ScreenTests(unittest.TestCase):
         self.assertEqual((three["grp"], three["dispo"], three["upcoming"], three["chipOn"]), ("", None, True, True))   # 千元不當族群
         self.assertEqual(out["chipWeek"], "2026-10-02")
         self.assertEqual(module.screen({}, D[4])["latestDate"], None)
+
+    def test_live_score(self) -> None:
+        # 2026-12-10 使用者：盤中均線分數用今天即時的——沒指定資料日才換；有即時分數的換掉、篩選也照即時分數
+        with patch.object(module, "_live_scores", lambda: ({"1111": 6, "2222": 13}, {"date": "2026-10-09", "asOf": "10:50:00"})):
+            out = module.screen({})
+            self.assertEqual((out["scoreLive"], out["liveDate"], out["asOf"], out["date"]), (True, "2026-10-09", "10:50:00", D[4]))
+            by = {r["code"]: r for r in out["rows"]}
+            self.assertEqual((by["1111"]["score"], by["1111"]["scoreClose"], by["1111"]["scoreLive"]), (6, 13, True))
+            self.assertEqual((by["3333"]["score"], by["3333"].get("scoreLive")), (8, None))    # 沒有即時分數的照收盤
+            self.assertEqual([r["code"] for r in out["rows"]], ["2222", "3333", "1111"])       # 照即時分數排
+            self.assertEqual([r["code"] for r in module.screen({"score": 12})["rows"]], ["2222"])
+            self.assertEqual(module.stock("1111")["row"]["score"], 6)
+            # 指定資料日＝那天收盤的分數
+            old = module.screen({}, D[4])
+            self.assertNotIn("scoreLive", old)
+            self.assertEqual({r["code"]: r["score"] for r in old["rows"]}["1111"], 13)
+        # 快取裡的收盤資料沒有被改掉
+        self.assertEqual({r["code"]: r["score"] for r in module.screen({})["rows"]}["1111"], 13)
 
     def test_conditions(self) -> None:
         self.assertEqual(self.codes({"score": 12}), ["1111", "2222"])

@@ -1,7 +1,7 @@
 """選股系統・條件選股（2026-10-10 使用者：照老師「選股系統」做，併進「個股研究」面板）。
 
 勾要用的條件、拉門檻，列出同時符合的股票；範圍見 SKIP_GROUPS 上面的說明，每一列帶齊各工具的欄位：
-- 均線分數 ≥：官網式 15 分（黑龍表 score2，收盤後整表）。
+- 均線分數 ≥：官網式 15 分（黑龍表 score2，收盤後整表）；沒指定資料日、今天盤中時，族群成員改用現價算的即時分數（跟均線分數排行同一份）。
 - 籌碼暴增 ≥：籌碼暴增雷達的籌碼%（3√x），用資料日之前最近一週的集保；沒上買超榜（>4）的不算符合，表上淡色顯示實際值。
 - 主動式 ETF 持有 ≥：五檔主動式 ETF 在資料日（含）之前最近一份持股裡，有幾檔持有它。
 - 法人 3／5 日累積買超・估量 ≥：近 3／5 個交易日三大法人合計買賣超張數 ÷ 同期成交量；要是累積買超（✓）才算。
@@ -428,6 +428,22 @@ def _match(row: dict[str, Any], p: dict[str, Any], sword: tuple[set[str], set[st
     return True
 
 
+def _live_scores() -> tuple[dict[str, int] | None, dict[str, Any] | None]:
+    """今天盤中的即時均線分數（跟均線分數排行同一份：現價當今天收盤算的官網式 15 分）→ ({代號: 分數}, {"date", "asOf"})；
+    不在盤中（還沒開盤、收盤整表已經有今天、休市）或算不出來就回 (None, None)。只有族群成員有即時分數。"""
+    try:
+        import ma_rank
+        live = ma_rank._live_data(ma_rank._load())
+    except Exception:  # noqa: BLE001
+        logger.exception("screener: 讀盤中即時均線分數失敗，照收盤分數")
+        return None, None
+    if not live or not live.get("dates"):
+        return None, None
+    day = live["dates"][-1]
+    recs = live["byDate"].get(day) or {}
+    return {c: r["sum"] for c, r in recs.items() if r.get("sum") is not None}, {"date": day, "asOf": live.get("liveAt")}
+
+
 def screen(raw: dict[str, Any] | None = None, date: str | None = None, *, in_universe: bool = True) -> dict[str, Any]:
     """照條件篩出名單。date＝資料日（YYYY-MM-DD，不給＝最新一天）；回 rows（照均線分數高到低）與用到的資料日期。
     in_universe＝只列篩選範圍內的（個股完整彙整查單檔時不限）。"""
@@ -451,13 +467,21 @@ def screen(raw: dict[str, Any] | None = None, date: str | None = None, *, in_uni
     sword = None
     if p["sword"] is not None:
         sword = (set(facts["maOrder"][:p["sword"]]), set(facts["chipOrder"][:p["sword"]]))
-    rows = [r for r in facts["rows"] if (r["inUni"] or not in_universe) and _match(r, p, sword)]
+    # 2026-12-10 使用者：盤中均線分數要用今天即時的（拿莊爸盤中名單比，昨天收盤的分數差很多）——沒指定資料日、今天盤中時，
+    # 均線分數換成現價算的即時分數（篩「均線分數 ≥」也用它）；其他欄位（K 棒、漲跌、法人、融資…）還是最近一天收盤的
+    base = facts["rows"]
+    scores, live = _live_scores() if date is None else (None, None)
+    if scores:
+        base = [dict(r, score=scores[r["code"]], scoreLive=True, scoreClose=r["score"]) if r["code"] in scores else r for r in base]
+    rows = [r for r in base if (r["inUni"] or not in_universe) and _match(r, p, sword)]
     rows.sort(key=lambda r: (-(r["score"] if r["score"] is not None else -1), r["code"]))
+    extra = {"scoreLive": True, "liveDate": live["date"], "asOf": live["asOf"]} if scores else {}
     return {
         "status": "ok", "date": day, "latest": dates[-1], "dates": dates[-LIST_DATES:], "params": p, "count": len(rows),
         "universe": sum(1 for r in facts["rows"] if r["inUni"]),
         "rows": rows, "next": facts["next"], "latestDate": facts["latestDate"], "chipWeek": facts["chipWeek"], "etfDates": facts["etfDates"],
         "instDays": facts["instDays"], "futSource": facts["futSource"], "marginReady": facts["marginReady"], "mfReady": facts["mfReady"],
+        **extra,
     }
 
 

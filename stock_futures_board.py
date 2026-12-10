@@ -249,11 +249,62 @@ def _pick_tx(quote: dict[str, Any]) -> dict[str, Any]:
     return quote
 
 
+def _match_snapshot(snapshots: list[Any], chunk: list[tuple[str, Any]], index: int, contract: Any) -> Any:
+    by_code = {str(getattr(s, "code", "") or "").strip().upper(): s for s in snapshots}
+    snap = (by_code.get(str(getattr(contract, "code", "") or "").strip().upper())
+            or by_code.get(str(getattr(contract, "target_code", "") or "").strip().upper()))
+    if snap is None and len(snapshots) == len(chunk):
+        snap = snapshots[index]
+    return snap
+
+
+def _product_ids(contract: Any) -> list[str]:
+    """合約代號 → 股期商品代號（兩個英文字母＋F，例 FTFR1／FTFL6 → FTF）。"""
+    out: list[str] = []
+    for raw in (getattr(contract, "code", ""), getattr(contract, "target_code", "")):
+        code = str(raw or "").strip().upper()
+        for cid in (code[:3], code[:2] + "F"):
+            if len(cid) == 3 and cid[:2].isalpha() and cid[2] == "F" and cid not in out:
+                out.append(cid)
+    return out
+
+
+def _fallback_quotes(api: Any, missing: dict[str, Any], lookup: Callable[[Any, str], Any]) -> dict[str, Any]:
+    """2026-12-09：華通、威剛、碩禾、富采、信昌電、元晶用 futures_by_underlying 找到的合約抓不到 Snapshot，
+    用商品代號近月（FTFR1…，跟自選股的股期報價同一條路）卻抓得到 → 沒報價的用商品代號再抓一次。"""
+    pairs: list[tuple[str, Any]] = []
+    for code, contract in missing.items():
+        for cid in _product_ids(contract):
+            try:
+                alt = lookup(api, cid + "R1")
+            except Exception:  # noqa: BLE001
+                alt = None
+            if alt is not None:
+                pairs.append((code, alt))
+                break
+    out: dict[str, Any] = {}
+    if not pairs:
+        return out
+    try:
+        snapshots = list(api.snapshots([contract for _code, contract in pairs]) or [])
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[Futures Board] 補抓 Snapshot 失敗：%s", exc)
+        return out
+    for index, (code, contract) in enumerate(pairs):
+        snap = _match_snapshot(snapshots, pairs, index, contract)
+        quote = _quote_from_snapshot(snap) if snap is not None else None
+        if quote is not None:
+            quote["futuresCode"] = str(getattr(contract, "target_code", "") or getattr(contract, "code", "") or "")
+            out[code] = quote
+    return out
+
+
 def compute_board(
     api: Any,
     codes: Iterable[str],
     *,
     resolver: Optional[Callable[[Any, str, str], Any]] = None,
+    lookup: Optional[Callable[[Any, str], Any]] = None,
     now: Optional[float] = None,
 ) -> dict[str, Any]:
     if resolver is None:
@@ -281,12 +332,8 @@ def compute_board(
             logger.warning("[Futures Board] Snapshot 失敗：%s", exc)
             failed_chunks += 1
             continue
-        by_code = {str(getattr(s, "code", "") or "").strip().upper(): s for s in snapshots}
         for index, (code, contract) in enumerate(chunk):
-            snap = (by_code.get(str(getattr(contract, "code", "") or "").strip().upper())
-                    or by_code.get(str(getattr(contract, "target_code", "") or "").strip().upper()))
-            if snap is None and len(snapshots) == len(chunk):
-                snap = snapshots[index]
+            snap = _match_snapshot(snapshots, chunk, index, contract)
             quote = _quote_from_snapshot(snap) if snap is not None else None
             if quote is None:
                 continue
@@ -297,16 +344,67 @@ def compute_board(
                 quotes[code] = quote
     if pairs and failed_chunks * SNAPSHOT_CHUNK >= len(pairs):
         raise RuntimeError("股期 Snapshot 全部失敗")
+    missing = {code: contract for code, contract in contract_of.items() if code not in quotes}
+    if missing:
+        if lookup is None:
+            from futures_bar_bootstrap import _lookup_api_contract as lookup  # noqa: N813
+        quotes.update(_fallback_quotes(api, missing, lookup))
+    no_quote = {code: str(getattr(contract, "code", "") or "") for code, contract in contract_of.items() if code not in quotes}
+    if no_quote:
+        logger.info("[Futures Board] 有合約、沒報價：%s", no_quote)
     quotes = _with_day_close(quotes, datetime.fromtimestamp(now, TW_TZ), time.monotonic())
     return {
         "status": "ok",
         "requested": len(wanted),
         "resolved": len(contract_of),
         "count": len(quotes),
+        "noQuote": no_quote,   # 找得到合約、白天抓不到報價的（合約代號），之後查問題用
         "quotes": quotes,
         "tx": tx_quote,
         "generatedAt": datetime.now(TW_TZ).isoformat(timespec="seconds"),
     }
+
+
+# 2026-12-09：白天盤收盤那筆是「有人來問看板」時順便記的——13:40 之後沒人問，13:40～13:45 的成交（例 亞光期 13:42 114）就沒記到，
+# 收盤後顯示成 0%。所以收盤後、15:00 夜盤開始前，後端自己抓幾次，把 13:45 收盤那筆記下來（也存進資料庫）。
+SF_CLOSE_GRABS = ("13:46", "13:52", "14:30", "14:56")
+_grab_state: dict[str, Any] = {"running": False, "done": set()}
+
+
+def _due_grab(clock: datetime, done: set[str]) -> Optional[str]:
+    hm, day = clock.strftime("%H:%M"), clock.strftime("%Y-%m-%d")
+    for at in SF_CLOSE_GRABS:
+        key = day + " " + at
+        if at <= hm < SF_DAY_UNTIL and key not in done:
+            return key
+    return None
+
+
+def _close_grab_loop() -> None:
+    from trading_days import is_trading_day
+
+    while True:
+        try:
+            now = datetime.now(TW_TZ)
+            key = _due_grab(now, _grab_state["done"]) if is_trading_day(now) else None
+            if key:
+                _grab_state["done"] = {k for k in _grab_state["done"] if k[:10] == key[:10]} | {key}
+                with _lock:
+                    _cache.update({"at": 0.0, "value": None})   # 不要用快取，一定重抓
+                out = get_stock_futures_board()
+                logger.info("[Futures Board] 收盤後自己抓一次（%s）：%s 檔", key, out.get("count"))
+        except Exception:  # noqa: BLE001
+            logger.exception("[Futures Board] 收盤後自己抓失敗")
+        time.sleep(30)
+
+
+def start_stock_futures_close_grabber() -> bool:
+    with _lock:
+        if _grab_state["running"]:
+            return False
+        _grab_state["running"] = True
+    threading.Thread(target=_close_grab_loop, name="sf-board-close", daemon=True).start()
+    return True
 
 
 def get_stock_futures_board() -> dict[str, Any]:
