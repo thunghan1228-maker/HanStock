@@ -361,6 +361,28 @@ MODELS += [
         ],
     },
     {
+        "key": "mrlKeyUp", "cat": "trend", "name": "日線站上關鍵點", "ref": 22, "side": "long",
+        "idea": "2026-12-10 使用者：盤後選股再加一個「日線圖站上關鍵點」，盤中站上日線關鍵點也要看得到。"
+                "「最小阻力線多」要趨勢已經偏多才算；這一個是趨勢還沒確認偏多、但收盤已經站上上方關鍵點（K 線圖上那條黑色虛線）的，早一步看到。"
+                "族群股回測（收盤進、停損最近 15 天最低每天跟著移、最多 60 天，每筆，2024／前一年／近一年）："
+                "這一個 +1.1%／+3.3%／+6.6%（勝率 32～35%），已經偏多又突破的（最小阻力線多）+1.6%／+5.4%／+10.3%，隨便買 −0.2%／+3.1%／+3.7%。"
+                "收盤還在百日線下面的站上關鍵點沒有優勢（+0.1%／+1.7%／−0.6%，另一套出場）、偏空狀態的也是，所以不列。"
+                "趨勢還沒確認，贏面比「最小阻力線多」小，停損要照做。",
+        "rules": [
+            "最小阻力線空手（那套規則現在沒有部位）",
+            "今天收盤第一次站上「上方關鍵點」（K 線圖上的黑色虛線，也就是提醒線；前一天收盤還在它下面，收盤剛好等於也算）",
+            "趨勢還沒確認偏多（已經偏多又突破的是「最小阻力線多」，兩個不會重複）",
+            "收盤在一百日指數均線（EMA100）上方，而且不是偏空狀態（回測：在百日線下的沒有優勢）",
+            "收盤 ≥ 10 元、20 日平均成交值 ≥ 3000 萬；不看大盤",
+        ],
+        "backtestRules": [
+            "訊號隔天開盤買（開盤就漲停 9.5% 以上買不到的跳過；開盤就在停損下面的不買）",
+            "停損：最近 15 天（到前一天為止）的最低點，每天跟著往上移（也當停利），盤中碰到就出（開盤就跌破＝開盤價）",
+            "最多抱 60 個交易日，到期收盤賣；同一檔持有中不重複買",
+            "每筆 10 萬元；已扣手續費（買賣各 0.1425% × 2.8 折）＋證交稅 0.3%",
+        ],
+    },
+    {
         "key": "bbOpen", "cat": "boll", "name": "布林開口突破", "ref": 21, "side": "long",
         "idea": "2026-12-10 使用者問：擠壓要「近半年最窄 2 成」會不會太嚴（定穎投控 12/1 站上上軌卻沒被選到）。回測結果：日線上有沒有先擠壓不是重點，"
                 "有用的是「前 5 天沒碰過上軌、今天第一次碰到，而且上下軌一起張開」。族群股回測（收盤進、同一套出場，每筆）："
@@ -1536,6 +1558,66 @@ def simulate_mrl(s: StockSeries, signals: list[tuple[int, dict[str, Any]]], *, s
     return trades
 
 
+def _mrl_watch(s: StockSeries) -> dict[str, Any]:
+    w = getattr(s, "_mrlw", None)
+    if w is None:
+        w = min_resistance.watch(_mrl(s), s.high, s.low, s.close)
+        s._mrlw = w   # type: ignore[attr-defined]
+    return w
+
+
+MRL_KEY_STOP_DAYS = 15   # 日線站上關鍵點：停損＝最近幾天的最低點（跟最小阻力線日線的停損同一個天數）
+
+
+def cond_mrl_key_up(s: StockSeries, i: int) -> dict[str, Any] | None:
+    """日線站上關鍵點（2026-12-10 使用者）：空手、今天收盤第一次站上上方提醒線（watch 的 KU 事件＝趨勢還沒偏多；已偏多的是 LE，歸最小阻力線多），
+    收盤在百日線上、不是偏空狀態。"""
+    if i < 1 or not s.basic_ok(i):
+        return None
+    r = _mrl(s)
+    e = _mrl_watch(s)["ev"][i]
+    if not e or e[0] != "KU":
+        return None
+    ema = r["ema"][i]
+    if ema is None or s.close[i] <= ema or r["state"][i] == "bear":
+        return None
+    stop = min(s.low[max(0, i - MRL_KEY_STOP_DAYS + 1):i + 1])
+    size, dist = min_resistance.size_tenths(s.close[i], stop, True)
+    return {"mrlKey": 1, "key": round(e[1], 2), "ema": round(ema, 2), "slope": round(r["slope"][i], 2) if r["slope"][i] is not None else None,
+            "state": r["state"][i], "stopAt": round(stop, 2), "size": size, "stopDist": dist}
+
+
+def simulate_key_up(s: StockSeries, signals: list[tuple[int, dict[str, Any]]], **_ignored: Any) -> list[dict[str, Any]]:
+    """日線站上關鍵點：隔天開盤買；停損＝最近 15 天（到前一天）的最低點，每天跟著移，盤中碰到就出（開盤就跌破＝開盤價）；最多抱 60 個交易日。
+    族群股回測三種出場裡這個最好（再加「跌回關鍵點就出」反而變差）。"""
+    trades = []
+    busy_until = -1
+    n = len(s.dates)
+    for i, _why in signals:
+        if i <= busy_until or i + 1 >= n:
+            continue
+        e = i + 1
+        entry = s.open[e]
+        if entry <= 0 or entry >= s.close[i] * (1 + LIMIT_UP_GAP_PCT / 100) or entry <= min(s.low[max(0, e - MRL_KEY_STOP_DAYS):e]):
+            continue
+        x, exit_px, reason = None, None, "hold"
+        for j in range(e, n):
+            stop = min(s.low[max(0, j - MRL_KEY_STOP_DAYS):j])
+            if s.low[j] <= stop:
+                x, exit_px, reason = j, min(s.open[j], stop), "stop"
+                break
+            if j - e + 1 >= RSI_MAX_HOLD:
+                x, exit_px, reason = j, s.close[j], "maxHold"
+                break
+        is_open = x is None
+        if is_open:
+            x, exit_px = n - 1, s.close[n - 1]
+        trades.append({"code": s.code, "signal": s.dates[i], "entryDate": s.dates[e], "entry": round(entry, 2), "exitDate": s.dates[x], "exit": round(exit_px, 2),
+                       "ret": round((exit_px / entry - 1) * 100 - COST_PCT, 2), "reason": reason, "open": is_open, "side": "long", "entryIdx": e, "exitIdx": x})
+        busy_until = x
+    return trades
+
+
 def _simulate_mrl_long(s: StockSeries, signals: list[tuple[int, dict[str, Any]]], **kw: Any) -> list[dict[str, Any]]:
     return simulate_mrl(s, signals, side="long")
 
@@ -1949,7 +2031,7 @@ CONDITIONS: dict[str, Callable[[StockSeries, int], dict[str, Any] | None]] = {
     "trustGrowth": cond_trust_growth, "bigInstFire": cond_big_inst_fire, "instThenRetail": cond_inst_then_retail,
     "instFirst": cond_inst_first, "revBoom": cond_rev_boom, "multiCombo": cond_multi_combo,
     "groupPullback": cond_group_pullback, "dtShort": cond_dt_short,
-    "mrlLong": _mrl_cond("LE"), "mrlShort": _mrl_cond("SE"),
+    "mrlLong": _mrl_cond("LE"), "mrlShort": _mrl_cond("SE"), "mrlKeyUp": cond_mrl_key_up,
     "rsiLong": _rsi_cond(1), "rsiShort": _rsi_cond(-1),
     "bbWalk": cond_bb_walk, "bbWalkShort": cond_bb_walk_short,
     "bbSqueeze": _bb_squeeze_cond(1), "bbSqueezeShort": _bb_squeeze_cond(-1), "bbOpen": cond_bb_open,
@@ -2097,7 +2179,7 @@ def simulate_dt_short(s: StockSeries, signals: list[tuple[int, dict[str, Any]]],
 SIMULATORS: dict[str, Callable[..., list[dict[str, Any]]]] = {"groupPullback": simulate_pullback, "dtShort": simulate_dt_short, "mrlLong": _simulate_mrl_long, "mrlShort": _simulate_mrl_short,
                                                              "rsiLong": _simulate_rsi_long, "rsiShort": _simulate_rsi_short,
                                                              "bbWalk": simulate_bb_mid, "bbWalkShort": _simulate_rsi_short,
-                                                             "bbSqueeze": simulate_bb_mid, "bbSqueezeShort": _simulate_rsi_short, "bbOpen": simulate_bb_mid}   # 布林沿上軌走：收盤跌破中軌連 3 天站不回才賣（2026-12-10 使用者照影片改）；沿下軌走（空）照 RSI 共振：最近 10 天最高當停損、每天往下移、最多 60 天
+                                                             "bbSqueeze": simulate_bb_mid, "bbSqueezeShort": _simulate_rsi_short, "bbOpen": simulate_bb_mid, "mrlKeyUp": simulate_key_up}   # 布林沿上軌走：收盤跌破中軌連 3 天站不回才賣（2026-12-10 使用者照影片改）；沿下軌走（空）照 RSI 共振：最近 10 天最高當停損、每天往下移、最多 60 天
 ALL_TRADES_KEYS = ("groupPullback", "dtShort")   # 輸出整年每一筆交易的模型（筆數少）
 SIGNALERS: dict[str, Callable[..., list[tuple[int, dict[str, Any]]]]] = {"dtShort": level_signals}
 
@@ -2278,7 +2360,7 @@ def compute(now: datetime | None = None, ctx: dict[str, Any] | None = None) -> d
         for code, s in series.items():
             start = bisect_left(s.dates, bt_days[0])
             sig = signaler(s, cond, max(1, start))
-            if spec["key"] not in ("multiCombo", "groupPullback", "dtShort", "mrlLong", "mrlShort", "rsiLong", "rsiShort", "bbWalk", "bbWalkShort", "bbSqueeze", "bbSqueezeShort", "bbOpen"):   # 共振只看原本九個
+            if spec["key"] not in ("multiCombo", "groupPullback", "dtShort", "mrlLong", "mrlShort", "rsiLong", "rsiShort", "bbWalk", "bbWalkShort", "bbSqueeze", "bbSqueezeShort", "bbOpen", "mrlKeyUp"):   # 共振只看原本九個
                 s.hits[spec["key"]] = {i for i, _ in sig}
             trades.extend(sim(s, sig))
             for i, why in sig:
@@ -2330,7 +2412,7 @@ def compute(now: datetime | None = None, ctx: dict[str, Any] | None = None) -> d
                            "why": {**base, "ma5": round(s.ma5[i], 2), "gapMa5": round((s.close[i] / s.ma5[i] - 1) * 100, 1),
                                    "waitAt": round(s.ma5[i] * 1.02, 2)}})
     by_key["groupPullback"]["candidates"] = sorted(candidates, key=lambda c: (c["why"]["group"], c["why"]["gapMa5"], c["code"]))
-    for key in ("groupPullback", "dtShort", "mrlLong", "mrlShort", "rsiLong", "rsiShort", "bbWalk", "bbWalkShort", "bbSqueeze", "bbSqueezeShort", "bbOpen"):
+    for key in ("groupPullback", "dtShort", "mrlLong", "mrlShort", "rsiLong", "rsiShort", "bbWalk", "bbWalkShort", "bbSqueeze", "bbSqueezeShort", "bbOpen", "mrlKeyUp"):
         spec = next(m for m in MODELS if m["key"] == key)
         by_key[key]["backtestRules"] = spec["backtestRules"]
         if spec.get("side"):

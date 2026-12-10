@@ -457,3 +457,77 @@ def test_watch_close_equal_to_the_line_counts_as_a_break():
     res2 = {"keyUp": [130.0, 130.0], "keyDn": [118.0, 110.0], "pos": [0, 0], "events": []}
     w2 = mr.watch(res2, [125.0, 121.0], [120.0, 117.5], [122.0, 118.0])
     assert w2["ev"][1] == ("KD", 118.0)
+
+
+# ------------------------------------------------------------------ 日線站上關鍵點（2026-12-10 使用者：盤後選股再加一個；趨勢還沒偏多、收盤站上上方關鍵點）
+
+def _key_up_series(closes, ev_kind="KU", state="flat", ema=90.0, level=101.0):
+    """收盤序列＋假的最小阻力線結果：最後一根是 ev_kind 事件（關鍵點 level），狀態、均線照給的。"""
+    s = _series_from(closes)
+    n = len(closes)
+    s._mrl = {"ema": [ema] * n, "state": [state] * n, "slope": [0.02] * n, "params": mr.PARAMS}
+    s._mrlw = {"ev": [None] * (n - 1) + [(ev_kind, level)]}
+    return s
+
+
+def test_key_up_model_is_registered():
+    spec = next(m for m in sm.MODELS if m["key"] == "mrlKeyUp")
+    assert (spec["side"], spec["cat"], spec["ref"]) == ("long", "trend", 22)
+    assert len({m["ref"] for m in sm.MODELS}) == len(sm.MODELS)            # 編號不重複
+    assert sm.SIMULATORS["mrlKeyUp"] is sm.simulate_key_up
+
+
+def test_key_up_signal_needs_ku_event_above_the_average_and_not_bearish():
+    closes = [100.0 + (k % 5) * 0.2 for k in range(139)] + [102.0]
+    i = len(closes) - 1
+    s = _key_up_series(closes)
+    why = sm.CONDITIONS["mrlKeyUp"](s, i)
+    assert why and why["mrlKey"] == 1 and why["key"] == 101.0 and why["ema"] == 90.0 and why["state"] == "flat"
+    assert why["stopAt"] == round(min(s.low[i - 14:i + 1]), 2)             # 停損＝最近 15 天最低點
+    assert why["size"] >= 1 and why["stopDist"] is not None
+    assert sm.CONDITIONS["mrlKeyUp"](_key_up_series(closes, ev_kind="LE"), i) is None      # 已經偏多又突破：歸「最小阻力線多」
+    assert sm.CONDITIONS["mrlKeyUp"](_key_up_series(closes, ev_kind="HU"), i) is None      # 只有影線碰到：不算
+    assert sm.CONDITIONS["mrlKeyUp"](_key_up_series(closes, state="bear"), i) is None      # 偏空：不列
+    assert sm.CONDITIONS["mrlKeyUp"](_key_up_series(closes, ema=105.0), i) is None         # 收盤還在百日線下：不列
+    assert sm.CONDITIONS["mrlKeyUp"](_key_up_series(closes, state="wait"), i) is not None  # 還沒確認（等待）：列
+    thin = _series_from(closes, vols=[10.0] * len(closes))
+    thin._mrl, thin._mrlw = s._mrl, s._mrlw
+    assert sm.CONDITIONS["mrlKeyUp"](thin, i) is None                                      # 量太小：不列
+
+
+def test_key_up_condition_runs_on_real_analysis_output():
+    s = _series_from(_trend_then_breakout())
+    sigs = sm.signals_for(s, sm.CONDITIONS["mrlKeyUp"], 1)                 # 真的跑一次演算法＋提醒線，不能出錯
+    assert all(why["mrlKey"] == 1 and s.close[i] > why["ema"] for i, why in sigs)
+    ev = sm._mrl_watch(s)["ev"]
+    assert all(ev[i][0] == "KU" for i, _ in sigs)
+
+
+def test_key_up_trade_exits_on_the_trailing_15_day_low():
+    up = [100.0 + k * 0.5 for k in range(40)]                              # 一路往上：停損跟著往上移
+    closes = [100.0] * 30 + up + [up[-1] - 3.0 * k for k in range(1, 9)]   # 最後連跌：跌破最近 15 天最低點
+    s = _series_from(closes)
+    i = 30                                                                 # 訊號那天（隔天開盤買）
+    trades = sm.simulate_key_up(s, [(i, {"mrlKey": 1})])
+    assert len(trades) == 1
+    t = trades[0]
+    assert t["entryIdx"] == i + 1 and t["entry"] == round(s.open[i + 1], 2) and t["side"] == "long"
+    assert t["reason"] == "stop" and not t["open"]
+    x = t["exitIdx"]
+    stop = min(s.low[x - 15:x])
+    assert s.low[x] <= stop and t["exit"] == round(min(s.open[x], stop), 2)
+    assert all(s.low[j] > min(s.low[max(0, j - 15):j]) for j in range(i + 1, x))   # 之前每天都沒碰到當天的停損
+    assert t["ret"] == round((t["exit"] / t["entry"] - 1) * 100 - sm.COST_PCT, 2)
+    assert t["exit"] > t["entry"]                                          # 停損往上移過：這筆是賺的（也當停利）
+
+
+def test_key_up_trade_times_out_after_60_days_and_skips_entries_below_the_stop():
+    closes = [100.0] * 30 + [100.0 + k * 0.3 for k in range(80)]           # 一直漲、從來沒碰到停損
+    s = _series_from(closes)
+    t = sm.simulate_key_up(s, [(30, {"mrlKey": 1})])[0]
+    assert t["reason"] == "maxHold" and t["exitIdx"] - t["entryIdx"] + 1 == sm.RSI_MAX_HOLD
+    opens = list(closes)
+    opens[31] = 90.0                                                       # 隔天開盤就在停損（最近 15 天最低約 99）下面：不買
+    assert sm.simulate_key_up(_series_from(closes, opens=opens), [(30, {"mrlKey": 1})]) == []
+    opens[31] = 111.0                                                      # 隔天開盤漲停買不到：跳過
+    assert sm.simulate_key_up(_series_from(closes, opens=opens), [(30, {"mrlKey": 1})]) == []
