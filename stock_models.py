@@ -1558,6 +1558,46 @@ def simulate_mrl(s: StockSeries, signals: list[tuple[int, dict[str, Any]]], *, s
     return trades
 
 
+# ------------------------------------------------------------------ 週線的布林位置（2026-12-11 使用者：布林多週期共振）
+# 回測（族群股日線往上突破的訊號，每筆，2024／前一年／近一年）：不管週線 +1.5%／+3.5%／+6.6%；
+#   週線在中軌上而且週線中軌往上 +2.8%／+4.3%／+8.9%；週線在中軌下 −0.9%／+0.8%／−0.4%（沒有優勢；隨便買也是在中軌下那種最差）。
+#   好幾個週期同時站上中軌「當進場訊號」沒有用（5 分K 扣成本每種組合都賠），所以只當濾網：多方的價格型模型在名單上標出當時的週線位置。
+
+def _week_state(s: StockSeries, i: int) -> str:
+    """第 i 天當時的週線位置：bull＝收盤在週線中軌（20 週均線）上、而且週線中軌往上；mid＝在中軌上、中軌沒往上；bear＝在中軌下；資料不夠回空字串。
+    那一週還沒收完，收盤先用當天的（當時看得到的，不偷看後面）。跟 K 線圖 bbwModel 的 wk 同一套。"""
+    w = getattr(s, "_wk", None)
+    if w is None:
+        n = len(s.dates)
+        w = [""] * n
+        done: list[float] = []
+        pm: float | None = None
+        cur = ""
+        for k in range(n):
+            d = date.fromisoformat(str(s.dates[k])[:10])
+            wk = (d - timedelta(days=d.weekday())).isoformat()   # 那一週的週一
+            if k and wk != cur:   # 換週：上一週收完
+                done.append(s.close[k - 1])
+                if len(done) >= 20:
+                    pm = sum(done[-20:]) / 20
+            cur = wk
+            if len(done) >= 19:
+                mid = (sum(done[-19:]) + s.close[k]) / 20
+                w[k] = ("bull" if pm is not None and mid > pm else "mid") if s.close[k] > mid else "bear"
+        s._wk = w   # type: ignore[attr-defined]
+    return w[i] if 0 <= i < len(w) else ""
+
+
+def _with_week(cond: Callable[[StockSeries, int], dict[str, Any] | None]) -> Callable[[StockSeries, int], dict[str, Any] | None]:
+    """多方的價格型模型：選到的那一檔多帶一個 week（當時的週線位置），名單上標「週線偏多／中性／偏空」。不改選股條件。"""
+    def cond2(s: StockSeries, i: int) -> dict[str, Any] | None:
+        why = cond(s, i)
+        if why is not None:
+            why["week"] = _week_state(s, i)
+        return why
+    return cond2
+
+
 def _mrl_watch(s: StockSeries) -> dict[str, Any]:
     w = getattr(s, "_mrlw", None)
     if w is None:
@@ -2031,10 +2071,10 @@ CONDITIONS: dict[str, Callable[[StockSeries, int], dict[str, Any] | None]] = {
     "trustGrowth": cond_trust_growth, "bigInstFire": cond_big_inst_fire, "instThenRetail": cond_inst_then_retail,
     "instFirst": cond_inst_first, "revBoom": cond_rev_boom, "multiCombo": cond_multi_combo,
     "groupPullback": cond_group_pullback, "dtShort": cond_dt_short,
-    "mrlLong": _mrl_cond("LE"), "mrlShort": _mrl_cond("SE"), "mrlKeyUp": cond_mrl_key_up,
+    "mrlLong": _with_week(_mrl_cond("LE")), "mrlShort": _mrl_cond("SE"), "mrlKeyUp": _with_week(cond_mrl_key_up),
     "rsiLong": _rsi_cond(1), "rsiShort": _rsi_cond(-1),
-    "bbWalk": cond_bb_walk, "bbWalkShort": cond_bb_walk_short,
-    "bbSqueeze": _bb_squeeze_cond(1), "bbSqueezeShort": _bb_squeeze_cond(-1), "bbOpen": cond_bb_open,
+    "bbWalk": _with_week(cond_bb_walk), "bbWalkShort": cond_bb_walk_short,
+    "bbSqueeze": _with_week(_bb_squeeze_cond(1)), "bbSqueezeShort": _bb_squeeze_cond(-1), "bbOpen": _with_week(cond_bb_open),
 }
 
 
