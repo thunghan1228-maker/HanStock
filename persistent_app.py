@@ -577,7 +577,7 @@ def get_intraday_signals(
 def get_mrl_signals(trade_date: str | None = Query(None), limit: int = Query(2000, ge=1, le=20000), tf: str = Query("m5")) -> dict[str, Any]:
     """最小阻力線盤中即時訊號，新的在前。只讀已存的資料。
     tf=m5（預設）：5 分K（mrl_intraday.py）；tf=daily：日線盤中提醒（mrl_daily_live.py，2026-12-08 從網頁搬到後端算，每台電腦看到的一樣）；
-    tf=rsi15：RSI 共振 15 分K 盤中名單（rsi_intraday.py，2026-12-08）。"""
+    tf=rsi15：RSI 共振 15 分K 盤中名單（rsi_intraday.py，2026-12-08）；tf=bbsq：布林擠壓突破盤中名單（bb_intraday.py，2026-12-10）。"""
     if trade_date:
         try:
             datetime.strptime(trade_date, "%Y-%m-%d")
@@ -590,6 +590,11 @@ def get_mrl_signals(trade_date: str | None = Query(None), limit: int = Query(200
 
         signals = load_rsi(date, limit=limit)
         return {"status": "ok", "tf": "rsi15", "tradeDate": date, "count": len(signals), "signals": signals}
+    if tf == "bbsq":   # 2026-12-10 布林擠壓突破盤中名單（bb_intraday.py）
+        from bb_intraday import load_signals as load_bb
+
+        signals = load_bb(date, limit=limit)
+        return {"status": "ok", "tf": "bbsq", "tradeDate": date, "count": len(signals), "signals": signals}
     if tf == "daily":
         from mrl_daily_live import load_signals as load_daily
 
