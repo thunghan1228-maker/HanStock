@@ -284,7 +284,9 @@ MODELS += [
     {
         "key": "bbWalk", "cat": "boll", "name": "布林沿上軌走", "ref": 17, "side": "long",
         "idea": "2026-12-10 使用者（布林帶影片「90% 的人用反」）：族群股回測 11 種布林用法，最好的是「沿上軌走」——連 3 天收盤在 20 日布林上軌之上、"
-                "而且大趨勢向上（每筆平均 2024／前一年／近一年 +2.7%／+4.5%／+5.5%，隨便買 +1.0%／+1.9%／+2.2%）；碰下軌抄底三段都輸。",
+                "而且大趨勢向上（每筆平均 2024／前一年／近一年 +2.7%／+4.5%／+5.5%，隨便買 +1.0%／+1.9%／+2.2%）；碰下軌抄底三段都輸。"
+                "出場照影片改成「收盤跌破中軌、連 3 天站不回才賣」（隔天開盤進的回測：+2.2%／+4.0%／+8.5%，原本 10 天低點移動停損 +1.4%／+3.2%／+4.6%；"
+                "代價是多抱約 4 天、虧的那幾筆每筆多虧約 1 個百分點）。",
         "rules": [
             "20 日布林上軌＝20 日均線＋2 倍標準差（20 根收盤）",
             "連 3 天收盤在上軌之上，第 3 天才算（前一天還沒連 3 天）",
@@ -293,7 +295,8 @@ MODELS += [
         ],
         "backtestRules": [
             "訊號隔天開盤買（開盤就漲停 9.5% 以上買不到的跳過；開盤就跌破停損的不買）",
-            "停損：訊號那天往前 10 天（含當天）的最低點；之後每天往上移到最近 10 天的最低點，盤中碰到就出",
+            "出場：收盤跌破中軌（20 日線），而且連 3 天站不回，第 3 天收盤賣（影片：中軌才是分水嶺，碰上軌不是賣點）",
+            "停損：訊號那天往前 10 天（含當天）的最低點，固定不移，盤中碰到就出",
             "最多抱 60 個交易日，到期收盤賣；同一檔持有中不重複買",
             "每筆 10 萬元；已扣手續費（買賣各 0.1425% × 2.8 折）＋證交稅 0.3%",
         ],
@@ -1545,6 +1548,46 @@ def _simulate_rsi_short(s: StockSeries, signals: list[tuple[int, dict[str, Any]]
     return simulate_rsi(s, signals, side="short")
 
 
+BB_MID_DAYS = 3                # 布林沿上軌走出場：收盤跌破中軌（20 日線）連 3 天站不回才賣
+
+
+def simulate_bb_mid(s: StockSeries, signals: list[tuple[int, dict[str, Any]]], **_ignored: Any) -> list[dict[str, Any]]:
+    """布林沿上軌走（2026-12-10 使用者：照布林帶影片「中軌是分水嶺」改）：隔天開盤買；
+    收盤跌破中軌（20 日線）而且連 3 天站不回，第 3 天收盤賣；停損固定在訊號那天往前 10 天的最低點（不移，盤中碰到就出）；最多抱 60 天。
+    族群股回測（隔天開盤進）比原本的 10 天低點移動停損好：2024／前一年／近一年每筆 +2.2%／+4.0%／+8.5%（原本 +1.4%／+3.2%／+4.6%），
+    代價是平均多抱 4 天、虧的那幾筆每筆多虧約 1 個百分點。"""
+    trades = []
+    busy_until = -1
+    n = len(s.dates)
+    for i, why in signals:
+        if i <= busy_until or i + 1 >= n:
+            continue
+        e = i + 1
+        entry = s.open[e]
+        stop = why.get("stopAt")
+        if entry <= 0 or stop is None or entry >= s.close[i] * (1 + LIMIT_UP_GAP_PCT / 100) or entry <= stop:
+            continue
+        x, exit_px, reason, below = None, None, "hold", 0
+        for j in range(e, n):
+            if s.low[j] <= stop:
+                x, exit_px, reason = j, min(s.open[j], stop), "stop"
+                break
+            below = below + 1 if s.ma20[j] is not None and s.close[j] < s.ma20[j] else 0
+            if below >= BB_MID_DAYS:
+                x, exit_px, reason = j, s.close[j], "mid3"
+                break
+            if j - e + 1 >= RSI_MAX_HOLD:
+                x, exit_px, reason = j, s.close[j], "maxHold"
+                break
+        is_open = x is None
+        if is_open:
+            x, exit_px = n - 1, s.close[n - 1]
+        trades.append({"code": s.code, "signal": s.dates[i], "entryDate": s.dates[e], "entry": round(entry, 2), "exitDate": s.dates[x], "exit": round(exit_px, 2),
+                       "ret": round((exit_px / entry - 1) * 100 - COST_PCT, 2), "reason": reason, "open": is_open, "side": "long", "entryIdx": e, "exitIdx": x})
+        busy_until = x
+    return trades
+
+
 # ------------------------------------------------------------------ 布林沿上軌走（2026-12-10 使用者：布林帶影片＋族群股回測 11 種用法，這個最好）
 
 BB_N, BB_K = 20, 2.0
@@ -1928,7 +1971,7 @@ def simulate_dt_short(s: StockSeries, signals: list[tuple[int, dict[str, Any]]],
 
 SIMULATORS: dict[str, Callable[..., list[dict[str, Any]]]] = {"groupPullback": simulate_pullback, "dtShort": simulate_dt_short, "mrlLong": _simulate_mrl_long, "mrlShort": _simulate_mrl_short,
                                                              "rsiLong": _simulate_rsi_long, "rsiShort": _simulate_rsi_short,
-                                                             "bbWalk": _simulate_rsi_long, "bbWalkShort": _simulate_rsi_short}   # 布林沿上／下軌走跟 RSI 共振同一套出場：最近 10 天最低（空單最高）當停損、每天跟著移、最多 60 天
+                                                             "bbWalk": simulate_bb_mid, "bbWalkShort": _simulate_rsi_short}   # 布林沿上軌走：收盤跌破中軌連 3 天站不回才賣（2026-12-10 使用者照影片改）；沿下軌走（空）照 RSI 共振：最近 10 天最高當停損、每天往下移、最多 60 天
 ALL_TRADES_KEYS = ("groupPullback", "dtShort")   # 輸出整年每一筆交易的模型（筆數少）
 SIGNALERS: dict[str, Callable[..., list[tuple[int, dict[str, Any]]]]] = {"dtShort": level_signals}
 

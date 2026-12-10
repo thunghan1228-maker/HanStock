@@ -73,12 +73,53 @@ class BbWalkTests(unittest.TestCase):
         self.assertIsNone(sm.cond_bb_walk_short(s, n - 1))     # 連 4 天：不重複算
         self.assertIsNone(sm.cond_bb_walk(s, n - 2))           # 多方不會算到
 
-    def test_registered_with_trailing_exit(self):
+    def test_registered_exits(self):
         self.assertIn("bbWalk", [m["key"] for m in sm.MODELS])
         self.assertIn("boll", [c["key"] for c in sm.CATEGORIES])
-        self.assertIs(sm.SIMULATORS["bbWalk"], sm.SIMULATORS["rsiLong"])
+        self.assertIs(sm.SIMULATORS["bbWalk"], sm.simulate_bb_mid)              # 2026-12-10：改成破中軌連 3 天才賣
         self.assertIs(sm.SIMULATORS["bbWalkShort"], sm.SIMULATORS["rsiShort"])
         self.assertIn("bbWalkShort", [m["key"] for m in sm.MODELS])
+
+
+def bars_series(rows: list[tuple[float, float, float, float]]) -> sm.StockSeries:
+    """rows＝(開, 高, 低, 收)。"""
+    days = weekdays(date(2026, 1, 5), len(rows))
+    return sm.StockSeries("1234", [(d, o, h, lo, c, 5000.0) for d, (o, h, lo, c) in zip(days, rows)], {}, set(days), [], {})
+
+
+class BbMidExitTests(unittest.TestCase):
+    """布林沿上軌走出場：收盤跌破中軌（20 日線）連 3 天站不回，第 3 天收盤賣；停損固定（不跟著移）；最多 60 天。"""
+
+    def _base(self) -> list[tuple[float, float, float, float]]:
+        return [(100.0, 101.0, 99.0, 100.0)] * 30   # 20 日線＝100
+
+    def test_three_closes_below_mid_band(self):
+        rows = self._base() + [(100.0, 101.0, 99.5, 99.0), (99.0, 100.0, 98.5, 100.5), (100.0, 100.5, 98.5, 99.0), (99.0, 99.5, 98.0, 98.8), (98.8, 99.0, 98.0, 98.5)]
+        s = bars_series(rows)
+        t = sm.simulate_bb_mid(s, [(29, {"stopAt": 90.0})])
+        self.assertEqual(len(t), 1)
+        # 第 30 根收 99 跌破、第 31 根站回 → 重算；第 32、33、34 根連 3 天在中軌下 → 第 34 根收盤賣
+        self.assertEqual(t[0]["reason"], "mid3")
+        self.assertEqual(t[0]["exitIdx"], 34)
+        self.assertEqual(t[0]["exit"], 98.5)
+        self.assertFalse(t[0]["open"])
+
+    def test_fixed_stop_does_not_trail(self):
+        up = [(100.0 + k, 101.0 + k, 99.5 + k, 100.5 + k) for k in range(15)]   # 一路漲：10 天低點移動停損會跟上來，這裡不跟
+        rows = self._base() + up + [(110.0, 110.0, 95.0, 96.0)]
+        s = bars_series(rows)
+        t = sm.simulate_bb_mid(s, [(29, {"stopAt": 94.0})])
+        self.assertEqual(t[0]["reason"], "hold")        # 還沒碰 94、也還沒連 3 天在中軌下
+        self.assertTrue(t[0]["open"])
+        t2 = sm.simulate_bb_mid(bars_series(rows + [(96.0, 96.0, 93.0, 93.5)]), [(29, {"stopAt": 94.0})])
+        self.assertEqual(t2[0]["reason"], "stop")
+        self.assertEqual(t2[0]["exit"], 94.0)
+
+    def test_skips_gap_up_limit_and_open_below_stop(self):
+        rows = self._base() + [(109.9, 110.0, 109.0, 110.0)]
+        self.assertEqual(sm.simulate_bb_mid(bars_series(rows), [(29, {"stopAt": 90.0})]), [])   # 開盤就漲停買不到
+        rows = self._base() + [(89.0, 90.0, 88.0, 89.5)]
+        self.assertEqual(sm.simulate_bb_mid(bars_series(rows), [(29, {"stopAt": 90.0})]), [])   # 開盤就破停損不買
 
 
 if __name__ == "__main__":
