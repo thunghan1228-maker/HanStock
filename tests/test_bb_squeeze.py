@@ -195,12 +195,37 @@ class MonitorTests(unittest.TestCase):
         again = bi.BbIntradayMonitor(load_5m_before=lambda *a: self.history(), load_5m_on=lambda *a: [], load_daily=lambda code: [])
         self.assertEqual(again.on_bar_completed("2330", self.bar("09:00", 106.0, 100.2, 105.5)), [])   # 重開機：資料庫已經有，不重記
 
-    def test_continued_opening_two_bars_later_is_confirmation(self):
+    def test_following_three_bars_are_tracked_as_open_or_shrink(self):
+        """第一根之後繼續追蹤第 2、3、4 根：那一根收完兩軌還在往外張開＝O（開），沒有＝S（縮）；第 5 根不再追蹤。"""
         mon = self.monitor()
-        mon.on_bar_completed("2330", self.bar("09:00", 106.0, 100.2, 105.5))
-        self.assertEqual(mon.on_bar_completed("2330", self.bar("09:05", 108.5, 105.0, 108.0)), [])      # 再 1 根：還不到 2 根
-        rows = mon.on_bar_completed("2330", self.bar("09:10", 111.0, 107.5, 110.5))
-        self.assertEqual([r["kind"] for r in rows], ["U5C"])
+        fed = [self.bar("09:00", 106.0, 100.2, 105.5)]
+        self.assertEqual([r["kind"] for r in mon.on_bar_completed("2330", fed[0])], ["U5"])
+        hist = self.history()
+
+        def expect(nth: int) -> str:
+            close = [b["close"] for b in hist + fed]
+            _mid, up, lo = bq.bands(close)
+            return f"U5F{nth}" + ("O" if bq.opening(up, lo, len(close) - 1) else "S")
+
+        steps = [("09:05", 108.5, 105.0, 108.0), ("09:10", 111.0, 107.5, 110.5), ("09:15", 101.0, 99.0, 100.0)]   # 兩根續漲、一根殺回來
+        kinds = []
+        for nth, (hm, h, lo, c) in enumerate(steps, start=2):
+            fed.append(self.bar(hm, h, lo, c))
+            rows = mon.on_bar_completed("2330", fed[-1])
+            self.assertEqual([r["kind"] for r in rows], [expect(nth)])
+            kinds.append(rows[0]["kind"])
+        self.assertEqual(kinds[:2], ["U5F2O", "U5F3O"])                                                  # 續漲的兩根：兩軌繼續張開
+        self.assertEqual(mon.on_bar_completed("2330", self.bar("09:20", 100.5, 99.5, 100.0)), [])        # 第 5 根：不追蹤了
+        saved = {r["kind"]: r for r in bi.load_signals("2026-12-08")}
+        self.assertEqual(saved["U5F2O"]["label"], "5分K 擠壓突破↑ 第 2 根：開（兩軌繼續張開）")
+        self.assertEqual(saved["U5F2O"]["stop"], saved["U5"]["stop"])                                    # 停損還是第一根那時候的
+
+    def test_follow_up_open_and_shrink_count_as_one_kind_per_day(self):
+        self.assertEqual(bi.kind_base("U5F2O"), bi.kind_base("U5F2S"))
+        self.assertEqual(bi.kind_base("U5"), "U5")
+        self.assertEqual(bi.kind_label("DDF4S"), "日線 擠壓跌破↓ 第 4 根：縮（縮回）")
+        bi.save_signals([{"tradeDate": "2026-12-08", "code": "2330", "kind": "U5F2O", "barTs": 1, "price": 1.0}])
+        self.assertIn(("2330", "U5F2"), bi.seen_today("2026-12-08"))
 
     def test_fake_breakout_is_not_recorded(self):
         mon = self.monitor()
@@ -218,6 +243,19 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual([r["kind"] for r in rows], ["UD"])
         self.assertIsNone(rows[0]["volX"])
         self.assertEqual(mon.on_bar_completed("2330", self.bar("09:10", 107.0, 105.0, 106.5)), [])       # 今天已經記過
+
+    def test_daily_follow_up_is_recorded_only_near_the_close(self):
+        """昨天是第一根（日線擠壓突破）→ 今天是第 2 根：13:15 以前不記，13:15 以後記一次開或縮。"""
+        high, low, close = calm_then([(106.0, 100.2, 105.5)])                                            # 最後一天（昨天）＝第一根
+        days = weekdays(date(2026, 4, 1), len(close))
+        daily = [{"ts": d, "open": c, "high": h, "low": lo, "close": c, "volume": 1000} for d, h, lo, c in zip(days, high, low, close)]
+        self.assertLess(days[-1], "2026-12-08")
+        mon = bi.BbIntradayMonitor(load_5m_before=lambda *a: [], load_5m_on=lambda *a: [], load_daily=lambda code: daily)
+        self.assertEqual(mon.on_bar_completed("2330", self.bar("09:00", 108.5, 105.0, 108.0)), [])      # 早上：還不記
+        rows = mon.on_bar_completed("2330", self.bar("13:15", 109.0, 105.0, 108.5))
+        _mid, up, lo = bq.bands(close + [108.5])
+        self.assertEqual([r["kind"] for r in rows], ["UDF2" + ("O" if bq.opening(up, lo, len(close)) else "S")])
+        self.assertEqual(mon.on_bar_completed("2330", self.bar("13:25", 109.0, 99.0, 99.5)), [])        # 收盤前變了也不再記第二次
 
 
 if __name__ == "__main__":

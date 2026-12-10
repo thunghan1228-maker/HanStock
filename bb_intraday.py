@@ -2,10 +2,12 @@
 
 每根 5 分K 收完看兩件事（定義在 bb_squeeze.py，跟 K 線圖、盤後選股同一套）：
   5 分K：這一根是不是「擠壓後第一根碰上軌／下軌＋兩軌一起張開」        → U5／D5
-         兩根前出現過 U5／D5，之後這兩根兩軌還在張開、收盤還在中軌同一邊 → U5C／D5C（持續張開確認）
+         第一根之後繼續追蹤第 2、3、4 根（共四根）：那一根收完，兩軌還在往外張開＝開、沒有＝縮
+                                                                        → U5F2O／U5F2S、U5F3O／U5F3S、U5F4O／U5F4S（D5 一樣）
   日線：以前收完的日K＋今天到目前為止的走勢（今天這根還沒收完，最高最低收盤用到這一刻的）
          今天這根是不是「擠壓後第一根碰上軌／下軌＋兩軌一起張開」        → UD／DD（盤中即時；收盤前可能又縮回去，以收盤為準）
-每檔每天每種只記一次（PRIMARY KEY），重開機也不會重記。兩軌沒一起張開的（假突破／假跌破）不記，免得名單太長。
+         前 1～3 個交易日是第一根：今天是第 2～4 根，13:15 以後（快收盤）才記今天是開還是縮 → UDF2O／UDF2S…（DD 一樣）
+每檔每天每種只記一次（PRIMARY KEY；追蹤的開／縮算同一種，不會兩個都記），重開機也不會重記。兩軌沒一起張開的（假突破／假跌破）不記，免得名單太長。
 
 跟 RSI 共振（rsi_intraday.py）一樣：market_data_hub 每根 5 分K 收完叫 on_bar_completed，不新增訂閱、不打歷史流量。
 """
@@ -29,9 +31,25 @@ HISTORY_BARS = 360       # 第一次看到這檔時，從資料庫補幾根昨�
 DAILY_BARS = 200         # 日線擠壓用的日K 根數
 KIND_NAMES = {
     "U5": "5分K 擠壓突破↑（第一根碰上軌＋兩軌張開）", "D5": "5分K 擠壓跌破↓（第一根碰下軌＋兩軌張開）",
-    "U5C": "5分K 擠壓突破↑・兩軌持續張開", "D5C": "5分K 擠壓跌破↓・兩軌持續張開",
     "UD": "日線 擠壓突破↑（盤中即時）", "DD": "日線 擠壓跌破↓（盤中即時）",
 }
+FOLLOW_BARS = 3          # 第一根之後再追蹤幾根（共四根）
+DAILY_FOLLOW_FROM = 13 * 60 + 15   # 日線的追蹤：幾點以後的 5 分K 才記（今天這根快收完，開／縮才不會變來變去）
+
+
+def kind_label(kind: str) -> str:
+    """U5F2O → 「5分K 擠壓突破↑ 第 2 根：開（兩軌繼續張開）」。"""
+    if kind in KIND_NAMES:
+        return KIND_NAMES[kind]
+    if len(kind) == 5 and kind[2] == "F" and kind[0] in "UD" and kind[1] in "5D" and kind[4] in "OS":
+        head = ("5分K " if kind[1] == "5" else "日線 ") + ("擠壓突破↑" if kind[0] == "U" else "擠壓跌破↓")
+        return f"{head} 第 {kind[3]} 根：" + ("開（兩軌繼續張開）" if kind[4] == "O" else "縮（縮回）")
+    return kind
+
+
+def kind_base(kind: str) -> str:
+    """追蹤的開／縮算同一種（U5F2O、U5F2S → U5F2），一天只記其中一個。"""
+    return kind[:4] if len(kind) == 5 and kind[2] == "F" else kind
 _table_ready = False
 _lock = threading.RLock()
 
@@ -72,7 +90,7 @@ def seen_today(trade_date: str) -> set[tuple[str, str]]:
     _schema()
     with get_connection() as connection:
         rows = connection.execute("SELECT code, kind FROM bb_squeeze_signals WHERE trade_date = ?", (trade_date,)).fetchall()
-    return {(r["code"], r["kind"]) for r in rows}
+    return {(r["code"], kind_base(r["kind"])) for r in rows}
 
 
 def load_signals(trade_date: str, limit: int = 2000) -> list[dict[str, Any]]:
@@ -81,7 +99,7 @@ def load_signals(trade_date: str, limit: int = 2000) -> list[dict[str, Any]]:
         rows = connection.execute(
             "SELECT code, kind, bar_ts, price, band, stop, out, vol_x, regime, name, group_name FROM bb_squeeze_signals WHERE trade_date = ? ORDER BY bar_ts DESC, code LIMIT ?",
             (str(trade_date)[:10], int(limit))).fetchall()
-    return [{"code": r["code"], "kind": r["kind"], "label": KIND_NAMES.get(r["kind"], r["kind"]), "barTs": int(r["bar_ts"]), "price": r["price"], "key": r["band"],
+    return [{"code": r["code"], "kind": r["kind"], "label": kind_label(r["kind"]), "barTs": int(r["bar_ts"]), "price": r["price"], "key": r["band"],
              "band": r["band"], "stop": r["stop"], "out": bool(r["out"]), "volX": r["vol_x"], "regime": r["regime"] or "", "regimeName": bq.REGIME_NAMES.get(r["regime"] or "", ""),
              "name": r["name"] or r["code"], "groupName": r["group_name"]} for r in rows]
 
@@ -93,12 +111,18 @@ def prune(keep_days: int = 10) -> int:
         return int(connection.execute("DELETE FROM bb_squeeze_signals WHERE trade_date < ?", (cutoff,)).rowcount or 0)
 
 
+def _minute(ts: int) -> tuple[str, int]:
+    t = datetime.fromtimestamp(ts / 1000, TW_TZ)
+    return t.date().isoformat(), t.hour * 60 + t.minute
+
+
 def _sma_last(values: list[float], n: int) -> float | None:
     return sum(values[-n:]) / n if len(values) >= n else None
 
 
 def detect(bars: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """一串 K 棒（最後一根是剛收完／正在走的那根）有沒有訊號。回 [{"k": "U"|"D"|"UC"|"DC", "band", "stop", "out", "volX", "regime"}]。"""
+    """一串 K 棒（最後一根是剛收完／正在走的那根）有沒有訊號。
+    回 [{"k": "U"|"D"（第一根）或 "UF2O"／"UF2S"…"DF4S"（第一根之後第 2～4 根：O＝兩軌繼續張開、S＝縮回）, "band", "stop", "out", "volX", "regime"}]。"""
     n = len(bars)
     if n < bq.MIN_BARS + 1:
         return []
@@ -117,12 +141,17 @@ def detect(bars: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if ev and ev["real"]:
             stop = min(low[i - 9:i + 1]) if side > 0 else max(high[i - 9:i + 1])
             out.append({"k": tag, "band": ev["band"], "stop": stop, "out": ev["out"], "volX": round(vol[i] / v20, 1) if v20 > 0 else None, "regime": reg})
-        # 持續張開確認：兩根前是「擠壓後第一根碰軌＋兩軌張開」，之後這兩根兩軌還在張開、收盤在中軌同一邊
-        ev0 = bq.squeeze_touch(high, low, close, up, lo, bw, i - 2, side)
-        if ev0 and ev0["real"] and all(bq.opening(up, lo, k) and (close[k] > mid[k] if side > 0 else close[k] < mid[k]) for k in (i - 1, i)):   # type: ignore[operator]
-            stop = min(low[i - 9:i + 1]) if side > 0 else max(high[i - 9:i + 1])
+        # 繼續追蹤：前 1～3 根是「擠壓後第一根碰軌＋兩軌張開」→ 這一根是第 2～4 根，兩軌還在往外張開＝O（開），沒有＝S（縮）
+        for back in range(1, FOLLOW_BARS + 1):
+            ev0 = bq.squeeze_touch(high, low, close, up, lo, bw, i - back, side)
+            if not ev0 or not ev0["real"]:
+                continue
+            j = i - back
+            stop = min(low[j - 9:j + 1]) if side > 0 else max(high[j - 9:j + 1])   # 停損還是第一根那時候的
             band = up[i] if side > 0 else lo[i]
-            out.append({"k": tag + "C", "band": band, "stop": stop, "out": (close[i] > band) if side > 0 else (close[i] < band), "volX": round(vol[i] / v20, 1) if v20 > 0 else None, "regime": reg})   # type: ignore[operator]
+            out.append({"k": f"{tag}F{back + 1}" + ("O" if bq.opening(up, lo, i) else "S"), "band": band, "stop": stop,
+                        "out": (close[i] > band) if side > 0 else (close[i] < band), "volX": round(vol[i] / v20, 1) if v20 > 0 else None, "regime": reg})   # type: ignore[operator]
+            break
     return out
 
 
@@ -203,25 +232,26 @@ class BbIntradayMonitor:
             if len(lst) > KEEP_BARS:
                 del lst[: len(lst) - KEEP_BARS]
             bars = list(lst)
-        found: list[tuple[str, dict[str, Any]]] = [(ev["k"].replace("U", "U5").replace("D", "D5"), ev) for ev in detect(bars)]
-        # 日線：以前的日K＋今天到這一刻的走勢（只看「第一根碰軌＋兩軌張開」，持續張開要等隔天）
+        found: list[tuple[str, dict[str, Any]]] = [(ev["k"][0] + "5" + ev["k"][1:], ev) for ev in detect(bars)]
+        # 日線：以前的日K＋今天到這一刻的走勢。第一根隨時記；第 2～4 根（前幾天是第一根）等 13:15 以後才記今天是開還是縮
         today = [b for b in bars if taipei_trade_date(int(b["ts"]) + BAR_MS) == trade_date]
         past = self._daily_bars(code, trade_date)
         if today and len(past) >= bq.MIN_BARS:
             day_bar = {"ts": trade_date, "open": today[0]["open"], "high": max(b["high"] for b in today), "low": min(b["low"] for b in today),
                        "close": today[-1]["close"], "volume": sum(float(b.get("volume") or 0) for b in today)}
+            late = _minute(ts)[1] >= DAILY_FOLLOW_FROM
             for ev in detect(past + [day_bar]):
-                if ev["k"] in ("U", "D"):
-                    found.append((ev["k"] + "D", {**ev, "volX": None}))   # 今天的量還沒走完，不比
+                if ev["k"] in ("U", "D") or late:
+                    found.append((ev["k"][0] + "D" + ev["k"][1:], {**ev, "volX": None}))   # 今天的量還沒走完，不比
         if not found:
             return []
         seen = self._seen_set(trade_date, persist)
         group, name = _group_and_name(code)
         rows = []
         for kind, ev in found:
-            if (code, kind) in seen:
+            if (code, kind_base(kind)) in seen:
                 continue
-            seen.add((code, kind))
+            seen.add((code, kind_base(kind)))
             rows.append({"tradeDate": trade_date, "code": code, "name": name, "groupName": group, "kind": kind, "barTs": ts + BAR_MS, "price": bars[-1]["close"],
                          "band": round(float(ev["band"]), 3), "stop": round(float(ev["stop"]), 3), "out": bool(ev["out"]), "volX": ev.get("volX"), "regime": ev.get("regime", "")})
         if rows and persist:
