@@ -360,6 +360,27 @@ MODELS += [
             "每筆 10 萬元；已扣手續費＋證交稅 0.3%",
         ],
     },
+    {
+        "key": "bbOpen", "cat": "boll", "name": "布林開口突破", "ref": 21, "side": "long",
+        "idea": "2026-12-10 使用者問：擠壓要「近半年最窄 2 成」會不會太嚴（定穎投控 12/1 站上上軌卻沒被選到）。回測結果：日線上有沒有先擠壓不是重點，"
+                "有用的是「前 5 天沒碰過上軌、今天第一次碰到，而且上下軌一起張開」。族群股回測（收盤進、同一套出場，每筆）："
+                "有擠壓 −0.4%／+3.2%／+4.4%；沒擠壓的 +2.2%／+2.9%／+6.5%，其中收盤站上上軌 +2.7%／+2.8%／+7.5%（勝率 36～39%）；隨便買約 +0.3%／+2.0%／+2.6%。"
+                "所以沒擠壓的另外算這一個模型（有擠壓的還是「布林擠壓突破」，兩個不會重複）。K 線圖上寫「開口突破↑」，後面三天一樣追蹤開／縮。",
+        "rules": [
+            "之前沒有擠壓：前 5 天內帶寬（（上軌－下軌）÷中軌）都不是近 125 天最窄的 2 成（有擠壓的歸「布林擠壓突破」）",
+            "第一根碰上軌：今天最高 ≥ 上軌，而且前 5 天都沒碰過上軌",
+            "兩軌一起張開：今天上軌比昨天高、下軌比昨天低",
+            "收盤站上上軌（只有盤中碰到、收盤沒站上的不算）",
+            "收盤 ≥ 10 元、20 日平均成交值 ≥ 3000 萬；不看大盤",
+        ],
+        "backtestRules": [
+            "訊號隔天開盤買（開盤就漲停 9.5% 以上買不到的跳過；開盤就跌破停損的不買）",
+            "出場：收盤跌破中軌（20 日線），而且連 3 天站不回，第 3 天收盤賣",
+            "停損：訊號那天往前 10 天（含當天）的最低點，固定不移，盤中碰到就出",
+            "最多抱 60 個交易日，到期收盤賣；同一檔持有中不重複買",
+            "每筆 10 萬元；已扣手續費（買賣各 0.1425% × 2.8 折）＋證交稅 0.3%",
+        ],
+    },
 ]
 COMMON_RULES = [
     "一般股票（不含 ETF）、收盤 ≥ 10 元、20 日均成交值 ≥ 3000 萬",
@@ -1748,6 +1769,22 @@ def _bb_squeeze_cond(side: int) -> Callable[[StockSeries, int], dict[str, Any] |
     return cond
 
 
+def cond_bb_open(s: StockSeries, i: int) -> dict[str, Any] | None:
+    """布林開口突破（2026-12-10）：沒擠壓、前 5 天沒碰過上軌、今天第一次碰到＋兩軌一起張開＋收盤站上上軌。定義在 bb_squeeze.open_touch。"""
+    import bb_squeeze
+
+    if i < bb_squeeze.MIN_BARS or not s.basic_ok(i):
+        return None
+    u, lo = _bb_upper(s), _bb_lower(s)
+    ev = bb_squeeze.open_touch(s.high, s.low, s.close, u, lo, _bb_width(s), i)
+    if not ev or not ev["out"]:
+        return None
+    v20 = s.v20[i - 1]
+    return {"bbOpen": 1, "ma20": round(s.ma20[i], 2), "volX": round(s.vol[i] / v20, 1) if v20 else None,
+            "regime": bb_squeeze.regime(s.ma5[i], s.ma10[i], s.ma20[i], s.ma60[i], _dif(s)[i]),
+            "upper": round(u[i], 2), "stopAt": round(min(s.low[max(0, i - 9):i + 1]), 2)}
+
+
 def _mrl_run(closes: list[float], ema: list[float | None], i: int, side: int) -> int:
     """到第 i 根為止，連續幾根收盤在均線上面（side=1）／下面（side=−1）。"""
     k = 0
@@ -1915,7 +1952,7 @@ CONDITIONS: dict[str, Callable[[StockSeries, int], dict[str, Any] | None]] = {
     "mrlLong": _mrl_cond("LE"), "mrlShort": _mrl_cond("SE"),
     "rsiLong": _rsi_cond(1), "rsiShort": _rsi_cond(-1),
     "bbWalk": cond_bb_walk, "bbWalkShort": cond_bb_walk_short,
-    "bbSqueeze": _bb_squeeze_cond(1), "bbSqueezeShort": _bb_squeeze_cond(-1),
+    "bbSqueeze": _bb_squeeze_cond(1), "bbSqueezeShort": _bb_squeeze_cond(-1), "bbOpen": cond_bb_open,
 }
 
 
@@ -2060,7 +2097,7 @@ def simulate_dt_short(s: StockSeries, signals: list[tuple[int, dict[str, Any]]],
 SIMULATORS: dict[str, Callable[..., list[dict[str, Any]]]] = {"groupPullback": simulate_pullback, "dtShort": simulate_dt_short, "mrlLong": _simulate_mrl_long, "mrlShort": _simulate_mrl_short,
                                                              "rsiLong": _simulate_rsi_long, "rsiShort": _simulate_rsi_short,
                                                              "bbWalk": simulate_bb_mid, "bbWalkShort": _simulate_rsi_short,
-                                                             "bbSqueeze": simulate_bb_mid, "bbSqueezeShort": _simulate_rsi_short}   # 布林沿上軌走：收盤跌破中軌連 3 天站不回才賣（2026-12-10 使用者照影片改）；沿下軌走（空）照 RSI 共振：最近 10 天最高當停損、每天往下移、最多 60 天
+                                                             "bbSqueeze": simulate_bb_mid, "bbSqueezeShort": _simulate_rsi_short, "bbOpen": simulate_bb_mid}   # 布林沿上軌走：收盤跌破中軌連 3 天站不回才賣（2026-12-10 使用者照影片改）；沿下軌走（空）照 RSI 共振：最近 10 天最高當停損、每天往下移、最多 60 天
 ALL_TRADES_KEYS = ("groupPullback", "dtShort")   # 輸出整年每一筆交易的模型（筆數少）
 SIGNALERS: dict[str, Callable[..., list[tuple[int, dict[str, Any]]]]] = {"dtShort": level_signals}
 
@@ -2241,7 +2278,7 @@ def compute(now: datetime | None = None, ctx: dict[str, Any] | None = None) -> d
         for code, s in series.items():
             start = bisect_left(s.dates, bt_days[0])
             sig = signaler(s, cond, max(1, start))
-            if spec["key"] not in ("multiCombo", "groupPullback", "dtShort", "mrlLong", "mrlShort", "rsiLong", "rsiShort", "bbWalk", "bbWalkShort", "bbSqueeze", "bbSqueezeShort"):   # 共振只看原本九個
+            if spec["key"] not in ("multiCombo", "groupPullback", "dtShort", "mrlLong", "mrlShort", "rsiLong", "rsiShort", "bbWalk", "bbWalkShort", "bbSqueeze", "bbSqueezeShort", "bbOpen"):   # 共振只看原本九個
                 s.hits[spec["key"]] = {i for i, _ in sig}
             trades.extend(sim(s, sig))
             for i, why in sig:
@@ -2293,7 +2330,7 @@ def compute(now: datetime | None = None, ctx: dict[str, Any] | None = None) -> d
                            "why": {**base, "ma5": round(s.ma5[i], 2), "gapMa5": round((s.close[i] / s.ma5[i] - 1) * 100, 1),
                                    "waitAt": round(s.ma5[i] * 1.02, 2)}})
     by_key["groupPullback"]["candidates"] = sorted(candidates, key=lambda c: (c["why"]["group"], c["why"]["gapMa5"], c["code"]))
-    for key in ("groupPullback", "dtShort", "mrlLong", "mrlShort", "rsiLong", "rsiShort", "bbWalk", "bbWalkShort", "bbSqueeze", "bbSqueezeShort"):
+    for key in ("groupPullback", "dtShort", "mrlLong", "mrlShort", "rsiLong", "rsiShort", "bbWalk", "bbWalkShort", "bbSqueeze", "bbSqueezeShort", "bbOpen"):
         spec = next(m for m in MODELS if m["key"] == key)
         by_key[key]["backtestRules"] = spec["backtestRules"]
         if spec.get("side"):
