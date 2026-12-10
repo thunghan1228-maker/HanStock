@@ -48,6 +48,10 @@ VOLUME_RATIO_MIN = 1.5
 AVG_VOLUME_DAYS = 5
 # MA240 要 240 根；日曆天抓寬一點（一年約 245 個交易日），交易日數不夠的個股會被判 insufficient。
 LOOKBACK_CALENDAR_DAYS = 420
+# 2026-12-10 使用者：網頁上的「均線分數」全部換成莊爸（官網）算法——站上 6 條均線＋創 6 個天期新高＋多頭排列 3 分（跟 ma_rank／heilong score2 同一套，
+# 用除權息還原價）。前端要用即時價當今天收盤算，這裡多給 official：還原收盤的均線合計、各天期新高要比的價位、350 日均線、昨天收盤的分數。
+# 醞釀／發動的條件（均線分數 ≥10、>10）照舊用兩兩比較（ma_alignment_score），選股結果不變。
+OFFICIAL_LOOKBACK_DAYS = 560     # 360 日新高、350 日均線要往前抓的日K（約 380 個交易日）
 FUNDAMENTALS_LOOKBACK_DAYS = 30
 CACHE_SECONDS = 1800
 
@@ -56,6 +60,8 @@ RULES = {
     "brewMinScore": BREW_MIN_SCORE, "launchMinScore": LAUNCH_MIN_SCORE,
     "turnoverMinPct": TURNOVER_MIN_PCT, "volumeRatioMin": VOLUME_RATIO_MIN, "avgVolumeDays": AVG_VOLUME_DAYS,
     "maPeriods": list(MA_PERIODS),
+    "officialHiPeriods": [5, 10, 20, 60, 120, 360],
+    "officialAlign": [[20, 60], [60, 120], [120, 350]],
     "skipGroups": sorted(SKIP_GROUPS),
 }
 
@@ -192,6 +198,50 @@ def analyze_stock(bars: list[tuple[str, float, float, float, int]]) -> dict[str,
     }
 
 
+def official_inputs(closes: list[float]) -> dict[str, Any] | None:
+    """莊爸（官網）均線分數的前端即時算法要的數字；closes＝還原收盤、舊到新、到昨天。今天的價（現價）p 接上去：
+    MA_n＝(sums[n]＋p)／n、MA350＝(s350＋p)／(n350＋1)；站上＝p ≥ MA；創 n 日新高＝p ＞ hi[n]（n 日窗裡 3 個交易日以前的最高收盤）；
+    排列＝MA20＞MA60、MA60＞MA120、MA120＞MA350。日K不足（今天接上去不到 240 根）回 None。score＝昨天收盤的分數。"""
+    from heilong_backtest import ALIGN_LONG, OFFICIAL_HI_PERIODS, official_parts
+
+    if len(closes) + 1 < max(MA_PERIODS):
+        return None
+    hi: dict[str, float | None] = {}
+    for period in OFFICIAL_HI_PERIODS:
+        earlier = closes[-(period - 1):][:-2]      # 今天往前 period 根的窗、去掉最後 3 根（今天、昨天、前天）
+        hi[str(period)] = round(max(earlier), 4) if earlier else None
+    span = min(ALIGN_LONG - 1, len(closes))
+    out: dict[str, Any] = {
+        "sums": {str(period): round(sum(closes[-(period - 1):]), 4) for period in MA_PERIODS},
+        "hi": hi,
+        "s350": round(sum(closes[-span:]), 4), "n350": span,
+    }
+    parts = official_parts(closes)
+    if parts is not None:
+        ma_bits, hi_bits, align = parts
+        out["score"] = bin(ma_bits).count("1") + bin(hi_bits).count("1") + align
+    return out
+
+
+def _official_by_code(codes: list[str], *, session: str) -> dict[str, dict[str, Any]]:
+    """{代號: official_inputs}：官方還原日K（分割減資＋除權息，跟均線分數排行同一套）到 session 前一天。"""
+    from dividend_adjust import adjust as adjust_dividends, score_events as load_dividend_events
+    from heilong_backtest import _load_bars as load_adjusted_bars
+
+    day = datetime.strptime(session, "%Y-%m-%d")
+    since = (day - timedelta(days=OFFICIAL_LOOKBACK_DAYS)).strftime("%Y-%m-%d")
+    until = (day - timedelta(days=1)).strftime("%Y-%m-%d")
+    loaded = load_adjusted_bars(codes, since=since, until=until, adjusted=True)
+    dividends = load_dividend_events(loaded.keys())
+    out: dict[str, dict[str, Any]] = {}
+    for code, bars in loaded.items():
+        series = adjust_dividends(bars, dividends[code]) if code in dividends else bars
+        info = official_inputs([bar[4] for bar in series])
+        if info is not None:
+            out[code] = info
+    return out
+
+
 def compute_brew_launch(*, session: str | None = None) -> dict[str, Any]:
     session = session or session_date()
     codes = group_codes()
@@ -225,6 +275,14 @@ def compute_brew_launch(*, session: str | None = None) -> dict[str, Any]:
             info["brewing"] = False
             info["skipped"] = True
         stocks[code] = info
+    try:
+        official = _official_by_code(sorted(stocks), session=session)
+    except Exception:  # noqa: BLE001
+        logger.exception("[Brew Launch] 莊爸均線分數的還原日K讀不到，前端先照兩兩比較顯示")
+        official = {}
+    for code, info in stocks.items():
+        if code in official:
+            info["official"] = official[code]
     return {
         "status": "ok",
         "session": session,
