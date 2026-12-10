@@ -156,7 +156,7 @@ def compute_tuning(ctx: dict[str, Any]) -> dict[str, Any]:
     exit_models = []
     for spec in sm.MODELS:
         key = spec["key"]
-        if key.startswith("mrl") or key.startswith("rsi") or key.startswith("bbWalk"):   # 最小阻力線、RSI 共振、布林沿上軌走有自己的出場規則（均線／移動停損），不套「持有幾天」比較
+        if key.startswith("mrl") or key.startswith("rsi") or key.startswith("bbWalk") or key.startswith("bbSqueeze"):   # 最小阻力線、RSI 共振、布林沿上軌走有自己的出場規則（均線／移動停損），不套「持有幾天」比較
             continue
         window = chip_win if key in TDCC_KEYS else full
         if len(window) < 20:

@@ -561,6 +561,13 @@ class MarketDataHub:
                 get_rsi_intraday_monitor().on_bar_completed(code, completed_bar.to_dict())
         except Exception:  # noqa: BLE001
             logger.exception("RSI 共振 15 分K 偵測失敗 code=%s", code)
+        try:   # 2026-12-10 布林擠壓突破盤中名單（擠壓後第一根碰上軌／下軌＋兩軌張開；5 分K 和日線盤中即時）：同一批股票、同一根 5 分K
+            from bb_intraday import get_bb_intraday_monitor
+            from stock_groups import tick_scan_codes
+            if code in tick_scan_codes():
+                get_bb_intraday_monitor().on_bar_completed(code, completed_bar.to_dict())
+        except Exception:  # noqa: BLE001
+            logger.exception("布林擠壓突破偵測失敗 code=%s", code)
         self._broadcast({
             "type": "bar_completed",
             "interval": "5m",
