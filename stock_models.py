@@ -63,6 +63,7 @@ CATEGORIES = [
     {"key": "short", "name": "短線"},
     {"key": "trend", "name": "趨勢（最小阻力線）"},
     {"key": "rsi", "name": "RSI 三週期"},
+    {"key": "boll", "name": "布林通道"},
 ]
 MODELS: list[dict[str, Any]] = [
     {
@@ -269,6 +270,42 @@ MODELS += [
             "單邊空頭：收盤在 200 日均線下，而且 50 日均線往下",
             "50中軸進空：前一天 RSI 在 45～60，今天往下超過 0.5、收盤下跌，而且前 15 天內 RSI 到過 38 以下；同一檔 5 天內只算一次",
             "三週期同意：週線 RSI < 50、而且沒有往上彈（跟 3 週前比沒多超過 1）；日線 RSI < 50；小週期轉弱＝日線 RSI 比 3 天前低",
+            "收盤 ≥ 10 元、20 日平均成交值 ≥ 3000 萬；不看大盤",
+        ],
+        "backtestRules": [
+            "訊號隔天開盤空（開盤就跌停 9.5% 以上空不到的跳過；開盤就站上停損的不空）",
+            "停損：訊號那天往前 10 天的最高點，之後每天往下移到最近 10 天的最高點；盤中碰到就回補；最多 60 個交易日",
+            "這是粗略的回測：沒有扣融券費用、借券費，也沒看這檔能不能融券，下單前要確認",
+            "每筆 10 萬元；已扣手續費＋證交稅 0.3%",
+        ],
+    },
+]
+MODELS += [
+    {
+        "key": "bbWalk", "cat": "boll", "name": "布林沿上軌走", "ref": 17, "side": "long",
+        "idea": "2026-12-10 使用者（布林帶影片「90% 的人用反」）：族群股回測 11 種布林用法，最好的是「沿上軌走」——連 3 天收盤在 20 日布林上軌之上、"
+                "而且大趨勢向上（每筆平均 2024／前一年／近一年 +2.7%／+4.5%／+5.5%，隨便買 +1.0%／+1.9%／+2.2%）；碰下軌抄底三段都輸。",
+        "rules": [
+            "20 日布林上軌＝20 日均線＋2 倍標準差（20 根收盤）",
+            "連 3 天收盤在上軌之上，第 3 天才算（前一天還沒連 3 天）",
+            "大趨勢向上：收盤在 50 日均線上，而且 50 日均線比 10 天前高",
+            "收盤 ≥ 10 元、20 日平均成交值 ≥ 3000 萬；不看大盤",
+        ],
+        "backtestRules": [
+            "訊號隔天開盤買（開盤就漲停 9.5% 以上買不到的跳過；開盤就跌破停損的不買）",
+            "停損：訊號那天往前 10 天（含當天）的最低點；之後每天往上移到最近 10 天的最低點，盤中碰到就出",
+            "最多抱 60 個交易日，到期收盤賣；同一檔持有中不重複買",
+            "每筆 10 萬元；已扣手續費（買賣各 0.1425% × 2.8 折）＋證交稅 0.3%",
+        ],
+    },
+    {
+        "key": "bbWalkShort", "cat": "boll", "name": "布林沿下軌走（空）", "ref": 18, "side": "short",
+        "idea": "2026-12-10 使用者：布林沿上軌走的空方——連 3 天收盤在 20 日布林下軌之下、大趨勢向下。注意：族群股回測三段時間放空都賠"
+                "（每筆 −2.9%／−4.9%／−4.3%，比隨便空 −1.3%／−1.2%／−2.3% 還差：多頭年跌出下軌後常強力反彈軋空），當弱勢、避開名單看，不建議照著放空。",
+        "rules": [
+            "20 日布林下軌＝20 日均線－2 倍標準差（20 根收盤）",
+            "連 3 天收盤在下軌之下，第 3 天才算（前一天還沒連 3 天）",
+            "大趨勢向下：收盤在 50 日均線下，而且 50 日均線比 10 天前低",
             "收盤 ≥ 10 元、20 日平均成交值 ≥ 3000 萬；不看大盤",
         ],
         "backtestRules": [
@@ -1508,6 +1545,79 @@ def _simulate_rsi_short(s: StockSeries, signals: list[tuple[int, dict[str, Any]]
     return simulate_rsi(s, signals, side="short")
 
 
+# ------------------------------------------------------------------ 布林沿上軌走（2026-12-10 使用者：布林帶影片＋族群股回測 11 種用法，這個最好）
+
+BB_N, BB_K = 20, 2.0
+
+
+def _bb_upper(s: StockSeries) -> list[float | None]:
+    """20 日布林上軌（20 根收盤的平均＋2 倍母體標準差，跟 K 線圖「急漲區」同一條）。"""
+    u = getattr(s, "_bbu", None)
+    if u is None:
+        n = len(s.close)
+        u = [None] * n
+        for i in range(BB_N - 1, n):
+            w = s.close[i - BB_N + 1:i + 1]
+            m = sum(w) / BB_N
+            u[i] = m + BB_K * (sum((x - m) ** 2 for x in w) / BB_N) ** 0.5
+        s._bbu = u   # type: ignore[attr-defined]
+    return u
+
+
+def _ma50(s: StockSeries) -> list[float | None]:
+    m = getattr(s, "_ma50", None)
+    if m is None:
+        m = _ma(s.close, 50)
+        s._ma50 = m   # type: ignore[attr-defined]
+    return m
+
+
+def _bb_lower(s: StockSeries) -> list[float | None]:
+    """20 日布林下軌（20 根收盤的平均－2 倍母體標準差）＝中軌×2－上軌。"""
+    lo = getattr(s, "_bbl", None)
+    if lo is None:
+        u = _bb_upper(s)
+        lo = []
+        for i, up in enumerate(u):
+            if up is None:
+                lo.append(None)
+                continue
+            m = sum(s.close[i - BB_N + 1:i + 1]) / BB_N
+            lo.append(2 * m - up)
+        s._bbl = lo   # type: ignore[attr-defined]
+    return lo
+
+
+def cond_bb_walk_short(s: StockSeries, i: int) -> dict[str, Any] | None:
+    """空方：連 3 天收盤在 20 日布林下軌下（第 3 天）＋收盤在 50 日均線下、50 日均線比 10 天前低。"""
+    if i < 13 or not s.basic_ok(i):
+        return None
+    lo, m50 = _bb_lower(s), _ma50(s)
+    if any(lo[k] is None for k in (i, i - 1, i - 2, i - 3)) or m50[i] is None or m50[i - 10] is None:
+        return None
+    if not (s.close[i] < lo[i] and s.close[i - 1] < lo[i - 1] and s.close[i - 2] < lo[i - 2]) or s.close[i - 3] < lo[i - 3]:
+        return None
+    if not (s.close[i] < m50[i] and m50[i] < m50[i - 10]):
+        return None
+    return {"bbWalk": -3, "lower": round(lo[i], 2), "belowLower": round((s.close[i] / lo[i] - 1) * 100, 1), "ma20": round(s.ma20[i], 2),
+            "ma50": round(m50[i], 2), "stopAt": round(max(s.high[max(0, i - 9):i + 1]), 2)}
+
+
+def cond_bb_walk(s: StockSeries, i: int) -> dict[str, Any] | None:
+    """連 3 天收盤在 20 日布林上軌上（第 3 天，前一天還沒連 3 天）＋收盤在 50 日均線上、50 日均線比 10 天前高。"""
+    if i < 13 or not s.basic_ok(i):
+        return None
+    u, m50 = _bb_upper(s), _ma50(s)
+    if any(u[k] is None for k in (i, i - 1, i - 2, i - 3)) or m50[i] is None or m50[i - 10] is None:
+        return None
+    if not (s.close[i] > u[i] and s.close[i - 1] > u[i - 1] and s.close[i - 2] > u[i - 2]) or s.close[i - 3] > u[i - 3]:
+        return None
+    if not (s.close[i] > m50[i] and m50[i] > m50[i - 10]):
+        return None
+    return {"bbWalk": 3, "upper": round(u[i], 2), "aboveUpper": round((s.close[i] / u[i] - 1) * 100, 1), "ma20": round(s.ma20[i], 2),
+            "ma50": round(m50[i], 2), "stopAt": round(min(s.low[max(0, i - 9):i + 1]), 2)}
+
+
 def _mrl_run(closes: list[float], ema: list[float | None], i: int, side: int) -> int:
     """到第 i 根為止，連續幾根收盤在均線上面（side=1）／下面（side=−1）。"""
     k = 0
@@ -1674,6 +1784,7 @@ CONDITIONS: dict[str, Callable[[StockSeries, int], dict[str, Any] | None]] = {
     "groupPullback": cond_group_pullback, "dtShort": cond_dt_short,
     "mrlLong": _mrl_cond("LE"), "mrlShort": _mrl_cond("SE"),
     "rsiLong": _rsi_cond(1), "rsiShort": _rsi_cond(-1),
+    "bbWalk": cond_bb_walk, "bbWalkShort": cond_bb_walk_short,
 }
 
 
@@ -1816,7 +1927,8 @@ def simulate_dt_short(s: StockSeries, signals: list[tuple[int, dict[str, Any]]],
 
 
 SIMULATORS: dict[str, Callable[..., list[dict[str, Any]]]] = {"groupPullback": simulate_pullback, "dtShort": simulate_dt_short, "mrlLong": _simulate_mrl_long, "mrlShort": _simulate_mrl_short,
-                                                             "rsiLong": _simulate_rsi_long, "rsiShort": _simulate_rsi_short}
+                                                             "rsiLong": _simulate_rsi_long, "rsiShort": _simulate_rsi_short,
+                                                             "bbWalk": _simulate_rsi_long, "bbWalkShort": _simulate_rsi_short}   # 布林沿上／下軌走跟 RSI 共振同一套出場：最近 10 天最低（空單最高）當停損、每天跟著移、最多 60 天
 ALL_TRADES_KEYS = ("groupPullback", "dtShort")   # 輸出整年每一筆交易的模型（筆數少）
 SIGNALERS: dict[str, Callable[..., list[tuple[int, dict[str, Any]]]]] = {"dtShort": level_signals}
 
@@ -1997,7 +2109,7 @@ def compute(now: datetime | None = None, ctx: dict[str, Any] | None = None) -> d
         for code, s in series.items():
             start = bisect_left(s.dates, bt_days[0])
             sig = signaler(s, cond, max(1, start))
-            if spec["key"] not in ("multiCombo", "groupPullback", "dtShort", "mrlLong", "mrlShort", "rsiLong", "rsiShort"):   # 共振只看原本九個
+            if spec["key"] not in ("multiCombo", "groupPullback", "dtShort", "mrlLong", "mrlShort", "rsiLong", "rsiShort", "bbWalk", "bbWalkShort"):   # 共振只看原本九個
                 s.hits[spec["key"]] = {i for i, _ in sig}
             trades.extend(sim(s, sig))
             for i, why in sig:
@@ -2049,7 +2161,7 @@ def compute(now: datetime | None = None, ctx: dict[str, Any] | None = None) -> d
                            "why": {**base, "ma5": round(s.ma5[i], 2), "gapMa5": round((s.close[i] / s.ma5[i] - 1) * 100, 1),
                                    "waitAt": round(s.ma5[i] * 1.02, 2)}})
     by_key["groupPullback"]["candidates"] = sorted(candidates, key=lambda c: (c["why"]["group"], c["why"]["gapMa5"], c["code"]))
-    for key in ("groupPullback", "dtShort", "mrlLong", "mrlShort", "rsiLong", "rsiShort"):
+    for key in ("groupPullback", "dtShort", "mrlLong", "mrlShort", "rsiLong", "rsiShort", "bbWalk", "bbWalkShort"):
         spec = next(m for m in MODELS if m["key"] == key)
         by_key[key]["backtestRules"] = spec["backtestRules"]
         if spec.get("side"):

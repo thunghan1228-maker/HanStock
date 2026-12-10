@@ -106,9 +106,50 @@ FAKE_GROUPS = {
 }
 
 
+class OfficialInputsTests(unittest.TestCase):
+    """2026-12-10 使用者：網頁的均線分數換成莊爸（官網）算法；前端用 official 這些數字＋現價算，要跟 heilong.official_parts 一模一樣。"""
+
+    @staticmethod
+    def frontend_score(o: dict, price: float) -> int:
+        """跟網頁 maScoreFromSums（莊爸版）同一個算法。"""
+        ma = {int(p): (v + price) / int(p) for p, v in o["sums"].items()}
+        ma[350] = (o["s350"] + price) / (o["n350"] + 1)
+        score = sum(1 for p in (5, 10, 20, 60, 120, 240) if price >= ma[p] - 1e-9)
+        score += sum(1 for p in ("5", "10", "20", "60", "120", "360") if o["hi"][p] is not None and price > o["hi"][p])
+        score += sum(1 for a, b in ((20, 60), (60, 120), (120, 350)) if ma[a] > ma[b])
+        return score
+
+    def test_matches_official_parts(self) -> None:
+        import random
+
+        from heilong_backtest import official_parts
+
+        rng = random.Random(7)
+        for n in (239, 260, 349, 400):          # 剛好 240 根、350 日均線不夠長、夠長
+            closes = [100.0]
+            for _ in range(n - 1):
+                closes.append(round(closes[-1] * (1 + rng.uniform(-0.04, 0.045)), 2))
+            o = module.official_inputs(closes)
+            self.assertIsNotNone(o)
+            parts = official_parts(closes)          # 昨天收盤的分數：239 根（昨天還不到 240 根）就沒有
+            if parts is None:
+                self.assertNotIn("score", o)
+            else:
+                self.assertEqual(o["score"], bin(parts[0]).count("1") + bin(parts[1]).count("1") + parts[2])
+            for price in [closes[-1] * k for k in (0.8, 0.95, 1.0, 1.03, 1.1, 1.3)] + [max(closes[-10:]), min(closes[-30:])]:
+                ma_bits, hi_bits, align = official_parts(closes + [price])
+                self.assertEqual(self.frontend_score(o, price), bin(ma_bits).count("1") + bin(hi_bits).count("1") + align, (n, price))
+
+    def test_too_short_returns_none(self) -> None:
+        self.assertIsNone(module.official_inputs([10.0] * 238))
+
+
 class ComputeTests(unittest.TestCase):
     def setUp(self) -> None:
         module._cache.update({"key": None, "at": 0.0, "value": None})
+        self.off = patch.object(module, "_official_by_code", lambda codes, session: {c: {"score": 7} for c in codes if c == "2330"})
+        self.off.start()
+        self.addCleanup(self.off.stop)
 
     def _run(self, bars_by_code, market_values=None, session="2026-09-24"):
         with patch.object(module, "STOCK_GROUPS", FAKE_GROUPS), \
@@ -136,6 +177,8 @@ class ComputeTests(unittest.TestCase):
         self.assertAlmostEqual(result["stocks"]["2330"]["sharesLots"], 26_000_000.0)
         self.assertEqual(result["brewingCount"], 1)
         self.assertEqual(result["rules"]["launchMinScore"], 11)
+        self.assertEqual(result["stocks"]["2330"]["official"], {"score": 7})      # 莊爸算法的數字掛在 official
+        self.assertEqual(result["rules"]["officialHiPeriods"], [5, 10, 20, 60, 120, 360])
 
     def test_financial_group_is_never_brewing_but_keeps_score(self) -> None:
         # 使用者 2026-09-24：金融股不列入醞釀／發動；均線分數還是要算（盤中333 用）
