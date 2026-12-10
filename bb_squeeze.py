@@ -11,6 +11,12 @@
   擠壓後第一根碰軌＝前 5 根（含這根）內有收縮、前 5 根沒碰過那條軌道、這根的最高 ≥ 上軌（最低 ≤ 下軌）
   兩軌一起張開＝上軌比前一根高、下軌比前一根低
 盤別（均線 5>10>20>60 多頭排列＋MACD DIF 在零軸上＝多頭趨勢盤；顛倒＝空頭；其他＝震盪）也放這裡。
+
+開口突破↑（open_touch；2026-12-10 使用者問「近 125 根最窄 2 成」會不會太嚴，定穎投控 12/1 站上上軌卻沒有訊號）：
+  回測同一批、同一套進出（每筆平均）：有擠壓 −0.44%／+3.24%／+4.43%；放寬到 3 成、5 成、改看 60／250 根都差不多；
+  完全不管有沒有擠壓 +1.16%／+3.08%／+5.64%；沒擠壓的那些 +2.19%／+2.93%／+6.45%，其中收盤站上上軌 +2.74%／+2.76%／+7.45%（勝率 36～39%）；隨便買約 +0.3%／+2.0%／+2.6%。
+  ＝日線有用的是「前 5 根沒碰過上軌、這根第一次碰到＋上下軌一起張開」，有沒有先擠壓不是重點 → 沒擠壓的另外算一種「開口突破↑」。
+  只有日線、只有往上：5 分K 每一種扣成本都是負的（放寬沒有比較好）；沒擠壓的第一次碰下軌去空 −6.0%／−3.0%／−4.8%（之後反而常反彈）。
 """
 
 from __future__ import annotations
@@ -82,6 +88,27 @@ def squeeze_touch(high: Sequence[float], low: Sequence[float], close: Sequence[f
         return None
     out = close[i] > band if side > 0 else close[i] < band   # type: ignore[operator]
     return {"real": opening(up, lo, i), "out": bool(out), "band": float(band)}   # type: ignore[arg-type]
+
+
+def open_touch(high: Sequence[float], low: Sequence[float], close: Sequence[float], up: Sequence[float | None], lo: Sequence[float | None],
+               bw: Sequence[float | None], i: int) -> dict[str, Any] | None:
+    """第 i 根是不是「開口突破↑」：之前沒有擠壓（前 5 根內帶寬都不是近 125 根最窄的 2 成），但前 5 根沒碰過上軌、這根第一次碰到，
+    而且上軌往上、下軌往下一起張開。跟 squeeze_touch 不會同時成立（那個要有擠壓）。只有往上、只給日線用。
+    是的話回 {"out": 收盤有沒有站上上軌, "band": 上軌價位}，不是回 None。"""
+    if i < MIN_BARS or i >= len(close) or up[i] is None or lo[i] is None or up[i - 1] is None:
+        return None
+    band = up[i]
+    if not high[i] >= band:   # type: ignore[operator]
+        return None
+    for k in range(i - FIRST_GAP, i):   # 前 5 根沒碰過上軌
+        b = up[k]
+        if b is not None and high[k] >= b:
+            return None
+    if any(narrow_at(bw, k) for k in range(i - NEAR_BARS, i + 1)):   # 有擠壓的歸 squeeze_touch
+        return None
+    if not opening(up, lo, i):
+        return None
+    return {"out": bool(close[i] > band), "band": float(band)}   # type: ignore[operator, arg-type]
 
 
 def ema_diff(close: Sequence[float], fast: int = 12, slow: int = 26) -> list[float]:

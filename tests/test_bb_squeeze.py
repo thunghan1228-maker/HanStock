@@ -32,6 +32,27 @@ def calm_then(tail: list[tuple[float, float, float]], n: int = 170) -> tuple[lis
     return high, low, close
 
 
+def wide_then(tail: list[tuple[float, float, float]], n: int = 170) -> tuple[list[float], list[float], list[float]]:
+    """波動越來越大（最近的帶寬是近 125 根最寬的那一批＝沒有擠壓），每根最高最低都離軌道很遠，再接 tail。"""
+    high, low, close = [], [], []
+    for i in range(n):
+        amp = 1.0 + i * 0.01
+        c = 100.0 + (amp if i % 2 else -amp)
+        close.append(c)
+        high.append(c + 0.2)
+        low.append(c - 0.2)
+    for h, lo, c in tail:
+        high.append(h)
+        low.append(lo)
+        close.append(c)
+    return high, low, close
+
+
+def open_ev(high, low, close, i):
+    mid, up, lo = bq.bands(close)
+    return bq.open_touch(high, low, close, up, lo, bq.bandwidth(mid, up, lo), i)
+
+
 def touch(high, low, close, i, side):
     mid, up, lo = bq.bands(close)
     return bq.squeeze_touch(high, low, close, up, lo, bq.bandwidth(mid, up, lo), i, side)
@@ -99,6 +120,57 @@ class PureTests(unittest.TestCase):
         self.assertEqual(bq.regime(12, 11, 10, None, 0.5), "")
 
 
+class OpenTouchTests(unittest.TestCase):
+    """開口突破↑：沒擠壓、前 5 根沒碰過上軌、這根第一次碰到＋兩軌一起張開。"""
+
+    def test_first_touch_without_squeeze_and_bands_opening(self):
+        high, low, close = wide_then([(108.0, 101.0, 107.5)])     # 一直是寬帶子，突然一根長紅衝出上軌
+        i = len(close) - 1
+        mid, up, lo = bq.bands(close)
+        bw = bq.bandwidth(mid, up, lo)
+        self.assertFalse(any(bq.narrow_at(bw, k) for k in range(i - bq.NEAR_BARS, i + 1)))   # 真的沒有擠壓
+        ev = open_ev(high, low, close, i)
+        self.assertIsNotNone(ev)
+        self.assertTrue(ev["out"])
+        self.assertAlmostEqual(ev["band"], up[i])
+        self.assertIsNone(touch(high, low, close, i, 1))          # 擠壓突破那邊不算（沒擠壓）
+
+    def test_squeeze_case_belongs_to_squeeze_touch_only(self):
+        high, low, close = calm_then([(106.0, 100.2, 105.5)])     # 有擠壓的突破
+        i = len(close) - 1
+        self.assertIsNotNone(touch(high, low, close, i, 1))
+        self.assertIsNone(open_ev(high, low, close, i))           # 兩種不會重複
+
+    def test_intraday_touch_without_close_above_band_is_not_out(self):
+        found = None
+        for k in range(120):                                      # 收盤從 104 往上找：兩軌有一起張開、但收盤還在上軌下面的那一種
+            c = 104.0 + k * 0.05
+            high, low, close = wide_then([(110.0, 101.0, c)])
+            ev = open_ev(high, low, close, len(close) - 1)
+            if ev and not ev["out"]:
+                found = (c, ev, close)
+                break
+        self.assertIsNotNone(found)
+        c, ev, close = found
+        _mid, up, _lo = bq.bands(close)
+        self.assertLessEqual(c, up[-1])                           # 只有盤中碰到（最高 110）、收盤沒站上
+        self.assertIsNone(sm.CONDITIONS["bbOpen"](series([*wide_then([])[0], 110.0], [*wide_then([])[1], 101.0], close), len(close) - 1))   # 盤後選股不選這種
+
+    def test_second_touch_in_a_row_is_not_first(self):
+        high, low, close = wide_then([(108.0, 101.0, 107.5), (112.0, 107.0, 111.5)])
+        self.assertIsNotNone(open_ev(high, low, close, len(close) - 2))
+        self.assertIsNone(open_ev(high, low, close, len(close) - 1))   # 前一根才碰過：不是第一根
+
+    def test_no_signal_when_bands_do_not_open_together_or_no_touch(self):
+        high, low, close = wide_then([(100.5, 99.5, 100.0)])      # 沒碰上軌
+        self.assertIsNone(open_ev(high, low, close, len(close) - 1))
+        high, low, close = wide_then([(106.0, 97.9, 98.0)])       # 上影線碰到上軌、收在原本的範圍裡：帶子沒有兩邊一起張開
+        i = len(close) - 1
+        _mid, up, lo = bq.bands(close)
+        self.assertFalse(bq.opening(up, lo, i))
+        self.assertIsNone(open_ev(high, low, close, i))
+
+
 def weekdays(start: date, n: int) -> list[str]:
     out, d = [], start
     while len(out) < n:
@@ -143,6 +215,26 @@ class ModelTests(unittest.TestCase):
         self.assertIsNotNone(why)
         self.assertEqual(why["bbSq"], -1)
         self.assertEqual(why["stopAt"], round(max(high[i - 9:i + 1]), 2))
+
+    def test_open_breakout_model_is_registered_and_separate_from_squeeze(self):
+        spec = next(m for m in sm.MODELS if m["key"] == "bbOpen")
+        self.assertEqual((spec["side"], spec["cat"], spec["ref"]), ("long", "boll", 21))
+        self.assertEqual(len({m["ref"] for m in sm.MODELS}), len(sm.MODELS))                 # 編號不重複
+        self.assertIs(sm.SIMULATORS["bbOpen"], sm.simulate_bb_mid)
+        high, low, close = wide_then([(108.0, 101.0, 107.5)])
+        s = series(high, low, close)
+        i = len(close) - 1
+        why = sm.CONDITIONS["bbOpen"](s, i)
+        self.assertIsNotNone(why)
+        self.assertEqual(why["bbOpen"], 1)
+        self.assertEqual(why["stopAt"], round(min(low[i - 9:i + 1]), 2))
+        self.assertIn(why["regime"], ("bull", "range", "bear"))
+        self.assertIsNone(sm.CONDITIONS["bbSqueeze"](s, i))                                   # 沒擠壓：不算擠壓突破
+        high2, low2, close2 = calm_then([(106.0, 100.2, 105.5)])                             # 有擠壓：只算擠壓突破
+        s2 = series(high2, low2, close2)
+        self.assertIsNone(sm.CONDITIONS["bbOpen"](s2, len(close2) - 1))
+        self.assertIsNotNone(sm.CONDITIONS["bbSqueeze"](s2, len(close2) - 1))
+        self.assertIsNone(sm.CONDITIONS["bbOpen"](series(high, low, close, vol=10.0), i))     # 量太小：不選
 
     def test_illiquid_stock_is_skipped(self):
         high, low, close = calm_then([(106.0, 100.2, 105.5)])
@@ -256,6 +348,41 @@ class MonitorTests(unittest.TestCase):
         _mid, up, lo = bq.bands(close + [108.5])
         self.assertEqual([r["kind"] for r in rows], ["UDF2" + ("O" if bq.opening(up, lo, len(close)) else "S")])
         self.assertEqual(mon.on_bar_completed("2330", self.bar("13:25", 109.0, 99.0, 99.5)), [])        # 收盤前變了也不再記第二次
+
+    def test_daily_open_breakout_without_squeeze_fires_intraday(self):
+        """日線「開口突破↑」：沒擠壓，今天盤中第一次碰上軌＋兩軌張開 → OD，一天只記一次；5 分K 不看這一種。"""
+        high, low, close = wide_then([])
+        days = weekdays(date(2026, 4, 1), len(close))
+        daily = [{"ts": d, "open": c, "high": h, "low": lo, "close": c, "volume": 1000} for d, h, lo, c in zip(days, high, low, close)]
+        self.assertLess(days[-1], "2026-12-08")
+        mon = bi.BbIntradayMonitor(load_5m_before=lambda *a: [], load_5m_on=lambda *a: [], load_daily=lambda code: daily)
+        self.assertEqual(mon.on_bar_completed("2330", self.bar("09:00", 100.3, 99.9, 100.1)), [])       # 今天還沒動
+        rows = mon.on_bar_completed("2330", self.bar("09:05", 108.0, 100.1, 107.5))
+        self.assertEqual([r["kind"] for r in rows], ["OD"])
+        self.assertTrue(rows[0]["out"])
+        self.assertEqual(mon.on_bar_completed("2330", self.bar("09:10", 109.0, 107.0, 108.5)), [])       # 今天已經記過
+        saved = bi.load_signals("2026-12-08")
+        self.assertEqual([(r["code"], r["kind"]) for r in saved], [("2330", "OD")])
+        self.assertEqual(saved[0]["label"], bi.KIND_NAMES["OD"])
+
+    def test_daily_open_breakout_follow_up_near_the_close(self):
+        """昨天是開口突破的第一根 → 今天是第 2 根：13:15 以後才記開或縮。"""
+        high, low, close = wide_then([(108.0, 101.0, 107.5)])
+        days = weekdays(date(2026, 4, 1), len(close))
+        daily = [{"ts": d, "open": c, "high": h, "low": lo, "close": c, "volume": 1000} for d, h, lo, c in zip(days, high, low, close)]
+        mon = bi.BbIntradayMonitor(load_5m_before=lambda *a: [], load_5m_on=lambda *a: [], load_daily=lambda code: daily)
+        self.assertEqual(mon.on_bar_completed("2330", self.bar("09:00", 111.0, 107.0, 110.5)), [])      # 早上：還不記
+        rows = mon.on_bar_completed("2330", self.bar("13:15", 111.5, 107.0, 111.0))
+        _mid, up, lo = bq.bands(close + [111.0])
+        self.assertEqual([r["kind"] for r in rows], ["ODF2" + ("O" if bq.opening(up, lo, len(close)) else "S")])
+        self.assertEqual(bi.kind_label("ODF2O"), "日線 開口突破↑ 第 2 根：開（兩軌繼續張開）")
+        self.assertEqual(bi.kind_base("ODF3S"), "ODF3")
+
+    def test_five_minute_bars_do_not_get_open_breakout(self):
+        high, low, close = wide_then([(108.0, 101.0, 107.5)])
+        bars = [{"ts": k, "open": c, "high": h, "low": lo, "close": c, "volume": 10} for k, (h, lo, c) in enumerate(zip(high, low, close))]
+        self.assertEqual(bi.detect(bars), [])                                                           # 5 分K 那條路（open_too 沒開）：不看
+        self.assertEqual([e["k"] for e in bi.detect(bars, open_too=True)], ["O"])
 
 
 if __name__ == "__main__":

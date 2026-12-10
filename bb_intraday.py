@@ -7,6 +7,8 @@
   日線：以前收完的日K＋今天到目前為止的走勢（今天這根還沒收完，最高最低收盤用到這一刻的）
          今天這根是不是「擠壓後第一根碰上軌／下軌＋兩軌一起張開」        → UD／DD（盤中即時；收盤前可能又縮回去，以收盤為準）
          前 1～3 個交易日是第一根：今天是第 2～4 根，13:15 以後（快收盤）才記今天是開還是縮 → UDF2O／UDF2S…（DD 一樣）
+         開口突破↑（2026-12-10 使用者：選股名單和提醒也要收）：之前沒擠壓，但今天第一次碰上軌＋兩軌一起張開 → OD（盤中即時）；
+         前 1～3 個交易日是開口突破的第一根：一樣 13:15 以後記今天是開還是縮 → ODF2O／ODF2S…。只有日線、只有往上（回測見 bb_squeeze.py）
 每檔每天每種只記一次（PRIMARY KEY；追蹤的開／縮算同一種，不會兩個都記），重開機也不會重記。兩軌沒一起張開的（假突破／假跌破）不記，免得名單太長。
 
 跟 RSI 共振（rsi_intraday.py）一樣：market_data_hub 每根 5 分K 收完叫 on_bar_completed，不新增訂閱、不打歷史流量。
@@ -32,6 +34,7 @@ DAILY_BARS = 200         # 日線擠壓用的日K 根數
 KIND_NAMES = {
     "U5": "5分K 擠壓突破↑（第一根碰上軌＋兩軌張開）", "D5": "5分K 擠壓跌破↓（第一根碰下軌＋兩軌張開）",
     "UD": "日線 擠壓突破↑（盤中即時）", "DD": "日線 擠壓跌破↓（盤中即時）",
+    "OD": "日線 開口突破↑（盤中即時；沒擠壓、第一次碰上軌＋兩軌張開）",
 }
 FOLLOW_BARS = 3          # 第一根之後再追蹤幾根（共四根）
 DAILY_FOLLOW_FROM = 13 * 60 + 15   # 日線的追蹤：幾點以後的 5 分K 才記（今天這根快收完，開／縮才不會變來變去）
@@ -41,8 +44,8 @@ def kind_label(kind: str) -> str:
     """U5F2O → 「5分K 擠壓突破↑ 第 2 根：開（兩軌繼續張開）」。"""
     if kind in KIND_NAMES:
         return KIND_NAMES[kind]
-    if len(kind) == 5 and kind[2] == "F" and kind[0] in "UD" and kind[1] in "5D" and kind[4] in "OS":
-        head = ("5分K " if kind[1] == "5" else "日線 ") + ("擠壓突破↑" if kind[0] == "U" else "擠壓跌破↓")
+    if len(kind) == 5 and kind[2] == "F" and kind[0] in "UDO" and kind[1] in "5D" and kind[4] in "OS":
+        head = ("5分K " if kind[1] == "5" else "日線 ") + {"U": "擠壓突破↑", "D": "擠壓跌破↓", "O": "開口突破↑"}[kind[0]]
         return f"{head} 第 {kind[3]} 根：" + ("開（兩軌繼續張開）" if kind[4] == "O" else "縮（縮回）")
     return kind
 
@@ -120,9 +123,10 @@ def _sma_last(values: list[float], n: int) -> float | None:
     return sum(values[-n:]) / n if len(values) >= n else None
 
 
-def detect(bars: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def detect(bars: list[dict[str, Any]], open_too: bool = False) -> list[dict[str, Any]]:
     """一串 K 棒（最後一根是剛收完／正在走的那根）有沒有訊號。
-    回 [{"k": "U"|"D"（第一根）或 "UF2O"／"UF2S"…"DF4S"（第一根之後第 2～4 根：O＝兩軌繼續張開、S＝縮回）, "band", "stop", "out", "volX", "regime"}]。"""
+    回 [{"k": "U"|"D"（第一根）或 "UF2O"／"UF2S"…"DF4S"（第一根之後第 2～4 根：O＝兩軌繼續張開、S＝縮回）, "band", "stop", "out", "volX", "regime"}]。
+    open_too（日線才開）：沒擠壓的「開口突破↑」也看 → "O"（第一根）、"OF2O"／"OF2S"…（第 2～4 根）。"""
     n = len(bars)
     if n < bq.MIN_BARS + 1:
         return []
@@ -151,6 +155,18 @@ def detect(bars: list[dict[str, Any]]) -> list[dict[str, Any]]:
             band = up[i] if side > 0 else lo[i]
             out.append({"k": f"{tag}F{back + 1}" + ("O" if bq.opening(up, lo, i) else "S"), "band": band, "stop": stop,
                         "out": (close[i] > band) if side > 0 else (close[i] < band), "volX": round(vol[i] / v20, 1) if v20 > 0 else None, "regime": reg})   # type: ignore[operator]
+            break
+    if open_too:   # 開口突破↑：沒擠壓、第一次碰上軌＋兩軌一起張開（跟上面的 U 不會同時成立）
+        vol_x = round(vol[i] / v20, 1) if v20 > 0 else None
+        ev1 = bq.open_touch(high, low, close, up, lo, bw, i)
+        if ev1:
+            out.append({"k": "O", "band": ev1["band"], "stop": min(low[i - 9:i + 1]), "out": ev1["out"], "volX": vol_x, "regime": reg})
+        for back in range(1, FOLLOW_BARS + 1):
+            if not bq.open_touch(high, low, close, up, lo, bw, i - back):
+                continue
+            j = i - back
+            out.append({"k": f"OF{back + 1}" + ("O" if bq.opening(up, lo, i) else "S"), "band": up[i], "stop": min(low[j - 9:j + 1]),
+                        "out": close[i] > up[i], "volX": vol_x, "regime": reg})   # type: ignore[operator]
             break
     return out
 
@@ -240,8 +256,8 @@ class BbIntradayMonitor:
             day_bar = {"ts": trade_date, "open": today[0]["open"], "high": max(b["high"] for b in today), "low": min(b["low"] for b in today),
                        "close": today[-1]["close"], "volume": sum(float(b.get("volume") or 0) for b in today)}
             late = _minute(ts)[1] >= DAILY_FOLLOW_FROM
-            for ev in detect(past + [day_bar]):
-                if ev["k"] in ("U", "D") or late:
+            for ev in detect(past + [day_bar], open_too=True):
+                if ev["k"] in ("U", "D", "O") or late:
                     found.append((ev["k"][0] + "D" + ev["k"][1:], {**ev, "volX": None}))   # 今天的量還沒走完，不比
         if not found:
             return []
