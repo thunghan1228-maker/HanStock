@@ -517,8 +517,10 @@ def _outside_record(code: str, date: str) -> dict[str, Any] | None:
 
 
 def query(code: str | None = None, group: str | None = None, date: str | None = None) -> dict[str, Any]:
-    """輸入股號：那檔所屬族群的全部成員；輸入族群名：那個族群（完全相同優先，再找名字裡有的）。依均線分數排。"""
-    data = _load()
+    """輸入股號：那檔所屬族群的全部成員；輸入族群名：那個族群（完全相同優先，再找名字裡有的）。依均線分數排。
+    2026-12-10 使用者：拿莊爸盤中（10:50）的觀察股名單來比，個股查詢顯示的是昨天收盤分數、對不起來 → 跟排行同一套：沒指定日期、今天盤中
+    有即時分數時，用現價當今天收盤的那份（live＝True、asOf＝報價時間）；族群外的股票盤中沒有即時分數，照舊給最近一天收盤的。"""
+    data, live = _view(date, False)
     d = _pick_date(data, date)
     lists = data["groupLists"]
     changes = {g["name"]: g["chgRank"] for g in _group_table(data, d)}
@@ -526,6 +528,9 @@ def query(code: str | None = None, group: str | None = None, date: str | None = 
         code = code.strip().upper()
         names = [g for g in data["groupsOf"].get(code, []) if g not in HIDE_GROUPS] or data["groupsOf"].get(code, [])
         if not names:
+            if live:   # 族群外：盤中即時只算族群成員，退回收盤整表
+                data, live = _load(), False
+                d = _pick_date(data, None)
             rec = data["byDate"][d].get(code) or _outside_record(code, d)
             if rec is None:
                 raise LookupError(f"{code} 沒有 {d} 的均線分數（日K不足 240 根，或不是上市櫃股票）")
@@ -545,7 +550,10 @@ def query(code: str | None = None, group: str | None = None, date: str | None = 
                 members.append(c)
     recs = data["byDate"][d]
     rows = [_row(data, c, d) for c in sorted((c for c in members if c in recs), key=lambda c: _sort_key(c, recs[c]))]
-    _attach_bias(rows, d)
+    _attach_bias(rows, d, live=live)
     missing = [{"code": c, "name": data["names"].get(c) or c} for c in members if c not in recs]
-    return {"status": "ok", "date": d, "code": code, "group": "/".join(names),
-            "groups": [{"name": n, "chgRank": changes.get(n)} for n in names], "rows": rows, "missing": missing}
+    out = {"status": "ok", "date": d, "code": code, "group": "/".join(names),
+           "groups": [{"name": n, "chgRank": changes.get(n)} for n in names], "rows": rows, "missing": missing}
+    if live:
+        out.update({"live": True, "asOf": data.get("liveAt")})
+    return out

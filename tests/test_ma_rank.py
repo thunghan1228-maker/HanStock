@@ -223,6 +223,29 @@ class MaRankTests(unittest.TestCase):
         self.assertNotIn("live", module.ranking())
         self.assertNotIn("live", module.hits())
 
+    def test_query_live(self) -> None:
+        # 2026-12-10 使用者：個股查詢盤中也要即時（跟排行同一套），不然跟莊爸盤中的名單對不起來
+        q, b = self._live_setup({"1111": 400.0, "2222": 400.0, "3333": 0.5, "4444": 400.0, "5555": 400.0})
+        with q, b:
+            out = module.query(code="3333")
+            self.assertEqual((out["live"], out["date"], out["asOf"]), (True, "2026-10-12", "10:30:00"))
+            by = {r["code"]: r for r in out["rows"]}
+            self.assertEqual((by["3333"]["sum"], by["3333"]["close"], by["1111"]["sum"]), (0, 0.5, 15))   # 收盤整表 3333 是 14 分，盤中跌到 0.5＝0 分
+            self.assertIn("b20", by["1111"])
+            self.assertTrue(module.query(group="乙")["live"])
+            # 指定舊日期＝正式收盤分數
+            old = module.query(code="3333", date=D[3])
+            self.assertNotIn("live", old)
+            self.assertEqual({r["code"]: r["sum"] for r in old["rows"]}["3333"], 14)
+            # 族群外的股票盤中沒有即時分數：照舊給最近一天收盤
+            out = module.query(code="8888")
+            self.assertNotIn("live", out)
+            self.assertEqual((out["date"], out["rows"][0]["sum"]), (D[3], 15))
+        # 收盤後：不算即時
+        self.now = datetime(2026, 10, 8, 18, 0, tzinfo=TW)
+        module._live_cache.update({"day": None, "base": None, "at": 0.0, "data": None})
+        self.assertNotIn("live", module.query(code="2222"))
+
     def test_bias_live(self) -> None:
         """盤中：今天還沒有日K，用那一列的現價當今天收盤接在昨天後面算月／季乖離。"""
         days = [(datetime(2026, 7, 1) + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(70)]
