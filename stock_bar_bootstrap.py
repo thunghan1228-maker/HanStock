@@ -71,6 +71,7 @@ class _HistoryEntry:
     error: Optional[str] = None
     main_force_ok: bool = False
     main_force_error: Optional[str] = None
+    deferred: bool = False   # 這次根本沒去抓（額度保留、名額滿、連線冷卻），不是抓失敗（2026-12-11 例行檢查）
 
 
 _cache_lock = threading.RLock()
@@ -89,6 +90,11 @@ _repair_state: dict[str, Any] = {
     "last_repaired_codes": [],
     "attempt_count": 0,
     "success_count": 0,
+    # 2026-12-11 例行檢查：額度低於保留門檻時每 15 秒都「嘗試」但其實沒抓（不算成功也不算失敗），狀態看不出來
+    "deferred_count": 0,          # 輪到了但這次沒去抓（額度保留、名額滿、連線冷卻）
+    "skipped_quota_count": 0,     # 整輪因為額度保留直接跳過幾次
+    "last_skip_reason": None,
+    "last_skip_at": None,
 }
 
 
@@ -107,6 +113,10 @@ def clear_stock_bar_bootstrap_cache() -> None:
             "last_repaired_codes": [],
             "attempt_count": 0,
             "success_count": 0,
+            "deferred_count": 0,
+            "skipped_quota_count": 0,
+            "last_skip_reason": None,
+            "last_skip_at": None,
         })
 
 
@@ -535,8 +545,8 @@ def _deferred_history(code: str, trade_date: str, now: float, error: str) -> _Hi
     with _cache_lock:
         previous = _history_cache.get(code)
         if previous is not None and previous.trade_date == trade_date:
-            return replace(previous, ok=False, error=error)
-    return _HistoryEntry(trade_date, [], [], now, False, error)
+            return replace(previous, ok=False, error=error, deferred=True)
+    return _HistoryEntry(trade_date, [], [], now, False, error, deferred=True)
 
 
 def _bootstrap_history(
@@ -710,7 +720,24 @@ def repair_recent_stock_bars_once(
 
     # 先補目前仍在看的失敗圖，再輪巡已成功但到了定期補洞時間的圖。
     selected = [code for _, _, _, code in sorted(candidates)[:max(1, max_codes)]]
+    # 2026-12-11 例行檢查：額度低於保留門檻時 _bootstrap_history 一定是「延後」，每 15 秒白跑一輪、狀態還顯示 0 成功 0 失敗。
+    # 有要補的才查一次額度（usage 有 60 秒快取）；保留中就整輪跳過、記下原因。
+    if selected:
+        quota_error = history_quota.check_background(getattr(service, "api", None), reserve_bytes=INTERACTIVE_RESERVE_BYTES)
+        if quota_error:
+            with _cache_lock:
+                _repair_state["last_run_at"] = datetime.now(TW_TZ).isoformat(timespec="seconds")
+                _repair_state["skipped_quota_count"] = int(_repair_state.get("skipped_quota_count") or 0) + 1
+                _repair_state["last_skip_reason"] = quota_error
+                _repair_state["last_skip_at"] = _repair_state["last_run_at"]
+                tracked_count = len(_repair_targets)
+                failed_count = sum(1 for entry in _history_cache.values() if not entry.ok)
+            return {
+                "trackedCount": tracked_count, "checkedCount": 0, "repairedCount": 0, "repairedCodes": [],
+                "failedCount": failed_count, "errors": {}, "deferredCodes": [], "skippedQuota": quota_error,
+            }
     repaired: list[str] = []
+    deferred: list[str] = []
     errors: dict[str, str] = {}
     for code in selected:
         lock = _get_code_lock(code)
@@ -732,6 +759,8 @@ def repair_recent_stock_bars_once(
                     save_main_force_bars(code, "5m", entry.bars_5m)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("[Stock Main Force] %s 巡檢回補落盤失敗: %s", code, exc)
+            elif entry.deferred:
+                deferred.append(code)
             else:
                 errors[code] = str(entry.error or "歷史 K 線暫無資料")
         finally:
@@ -742,6 +771,7 @@ def repair_recent_stock_bars_once(
         _repair_state["last_repaired_codes"] = repaired
         _repair_state["attempt_count"] = int(_repair_state["attempt_count"]) + len(selected)
         _repair_state["success_count"] = int(_repair_state["success_count"]) + len(repaired)
+        _repair_state["deferred_count"] = int(_repair_state.get("deferred_count") or 0) + len(deferred)
         tracked_count = len(_repair_targets)
         failed_count = sum(1 for entry in _history_cache.values() if not entry.ok)
     return {
@@ -751,6 +781,7 @@ def repair_recent_stock_bars_once(
         "repairedCodes": repaired,
         "failedCount": failed_count,
         "errors": errors,
+        "deferredCodes": deferred,
     }
 
 
@@ -795,6 +826,35 @@ def backfill_main_force_date(
         "main_force_ok": entry.main_force_ok, "error": entry.main_force_error or entry.error,
         "saved_1m": saved_1m, "saved_5m": saved_5m,
     }
+
+
+def _stored_today_bars_5m(code: str, trade_date: str) -> list[dict[str, Any]]:
+    """資料庫裡這檔 trade_date 已經存好的 5 分K：開高低收量來自 bars_5m（即時路徑每根走完就存、收盤後校正會重寫），
+    主力欄位來自 main_force_bars（有的話併上去）。讀不到就回空的，不影響原本流程。"""
+    try:
+        from stock_bars_5m_store import load_stock_bars_5m_on
+
+        bars = load_stock_bars_5m_on(code, trade_date)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[Stock KBar] %s 讀資料庫今天 5 分K 失敗: %s", code, exc)
+        return []
+    if not bars:
+        return []
+    try:
+        from main_force_store import load_main_force_bars
+
+        force = {int(row["ts"]): row for row in load_main_force_bars(code, "5m", trade_date=trade_date)}
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[Stock KBar] %s 讀資料庫主力副圖失敗: %s", code, exc)
+        force = {}
+    out: list[dict[str, Any]] = []
+    for bar in bars:
+        row = {**bar, "tick_count": 0}
+        extra = force.get(int(bar["ts"]))
+        if extra:
+            row.update({key: value for key, value in extra.items() if key not in ("trade_date", "ts")})
+        out.append(row)
+    return out
 
 
 def get_resilient_stock_bars(
@@ -864,12 +924,22 @@ def get_resilient_stock_bars(
             fast_kbars = True
 
     bars = _merge_bars(history, live, interval=interval, trade_date=trade_date)
-    # API 被讀取時也立即落盤，避免尚未等到背景收集週期就重啟而遺失。
-    try:
-        from main_force_store import save_main_force_bars
-        save_main_force_bars(code, interval, bars)
-    except Exception as exc:
-        logger.warning("[Stock Main Force] %s %s 永久保存失敗: %s", code, interval, exc)
+    # API 被讀取時也立即落盤，避免尚未等到背景收集週期就重啟而遺失（只存這次真的抓到／即時的，資料庫讀回來的不再寫回去）。
+    if bars:
+        try:
+            from main_force_store import save_main_force_bars
+            save_main_force_bars(code, interval, bars)
+        except Exception as exc:
+            logger.warning("[Stock Main Force] %s %s 永久保存失敗: %s", code, interval, exc)
+    # 2026-12-11 例行檢查：額度低於保留門檻時 _bootstrap_history 回空的「延後」，重啟後 Hub 也是空的 → 整晚 0 根，
+    # 網站一直重試。今天的 kbars 拿不到就先用資料庫存好的今天 5 分K 頂著（即時那幾根照樣蓋過去）。
+    # 1 分K 沒有存開高低收，只能等 kbars／即時。
+    stored_count = 0
+    if interval == "5m" and not history:
+        stored = _stored_today_bars_5m(code, trade_date)
+        if stored:
+            stored_count = len(stored)
+            bars = _merge_bars(stored, bars, interval=interval, trade_date=trade_date)
     return {
         "status": "ok",
         "code": code,
@@ -880,6 +950,7 @@ def get_resilient_stock_bars(
             "trade_date": trade_date,
             "history_1m": len(entry.bars_1m),
             "history_5m": len(entry.bars_5m),
+            "stored_5m": stored_count,
             "live_count": len(live),
             "fast_kbars": fast_kbars,
             "history_ok": entry.ok,
@@ -892,6 +963,6 @@ def get_resilient_stock_bars(
                 "retry_after_seconds": RETRY_AFTER_SECONDS if not entry.ok else SUCCESS_REFRESH_SECONDS,
             },
             "subscription": subscription,
-            "source": "shioaji_kbars+shioaji_ticks+realtime_hub",
+            "source": "shioaji_kbars+shioaji_ticks+realtime_hub" + ("+db_bars_5m" if stored_count else ""),
         },
     }

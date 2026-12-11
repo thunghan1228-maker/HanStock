@@ -135,7 +135,36 @@ class WarrantMainForceTests(unittest.TestCase):
             self.assertNotIn("2454", wmf._queued)
             out = wmf.warrant_main_force_payload("2454", 30, start=False)
             self.assertTrue(out["runtime"]["paused"])
+            self.assertIn("pausedReason", out["runtime"])
         wmf._runtime.pop("pausedReason", None)
+        wmf._runtime.pop("pausedUntil", None)
+
+    def test_plan_error_pauses_until_next_taipei_morning(self) -> None:
+        # 2026-12-11 例行檢查：晚上 20:03 碰到 register 等級，要停到隔天 08:00，不是只停 6 小時
+        now = datetime(2026, 12, 11, 20, 3, tzinfo=ZoneInfo("Asia/Taipei")).timestamp()
+        with patch.object(wmf, "_paused_until", 0.0):
+            wmf._note_error(RuntimeError('FinMind 權證分點 HTTP 400：{"msg":"Your level is register. Please update your user level"}'), now=now)
+            until = datetime(2026, 12, 12, 8, 0, tzinfo=ZoneInfo("Asia/Taipei")).timestamp()
+            self.assertEqual(wmf._paused_until, until)
+            self.assertTrue(wmf.plan_paused(until - 1))
+            self.assertFalse(wmf.plan_paused(until + 1))
+            reason = wmf._runtime["pausedReason"]
+            self.assertIn("register", reason)
+            self.assertIn("Sponsor", reason)
+            self.assertIn("12/12 08:00", reason)
+            self.assertNotIn("升級後會自己恢復", reason)   # 2026-12-11 例行檢查（複查）：升級後要等到那時候，不會馬上恢復，不能這樣寫
+            self.assertIn("最晚那時候", reason)
+            self.assertEqual(wmf._runtime["pausedUntil"], "2026-12-12T08:00+08:00")
+        # 凌晨 01:00 出錯：隔天 08:00（至少停 PLAN_PAUSE_SECONDS）
+        early = datetime(2026, 12, 12, 1, 0, tzinfo=ZoneInfo("Asia/Taipei")).timestamp()
+        self.assertEqual(wmf._plan_resume_at(early), datetime(2026, 12, 13, 8, 0, tzinfo=ZoneInfo("Asia/Taipei")).timestamp())
+        # 暫停過了：回應不再帶舊的暫停原因
+        with patch.object(wmf, "_paused_until", 0.0):
+            out = wmf.warrant_main_force_payload("2454", 30, start=False)
+            self.assertFalse(out["runtime"]["paused"])
+            self.assertNotIn("pausedReason", out["runtime"])
+        wmf._runtime.pop("pausedReason", None)
+        wmf._runtime.pop("pausedUntil", None)
 
     def test_other_errors_do_not_pause(self) -> None:
         with patch.object(wmf, "_paused_until", 0.0):

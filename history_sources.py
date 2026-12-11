@@ -23,7 +23,7 @@ from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
-from otc_index import ONE_MIN_MS, TW_TZ, is_regular_otc_session, taipei_trade_date
+from otc_index import ONE_MIN_MS, TW_TZ, is_close_match_minute, is_regular_otc_session, taipei_trade_date
 
 logger = logging.getLogger("hanstock.history_sources")
 FINMIND_DATA_URL = "https://api.finmindtrade.com/api/v4/data"
@@ -80,14 +80,18 @@ _finmind_permitted_datasets: list[str] = []
 _finmind_volume_unit_detected: Optional[str] = None
 _finmind_volume_calibration: Optional[dict[str, Any]] = None
 _yahoo_suffix_cache: dict[str, str] = {}
+# FinMind 回「Your level is register」（免費帳號不能用分 K 資料表）：今天剩下的時間都不再問 FinMind，直接 Yahoo；
+# 隔天再試一次（升級了就會自己恢復）。原本只停 10 分鐘，之後每檔又白打一次（2026-12-11 例行檢查）。
+_finmind_level_blocked_day: Optional[str] = None
 
 
 def _reset_runtime_state() -> None:
     """測試用：清掉斷路器、自動選到的資料集、成交量單位校準與 Yahoo 後綴快取。"""
     global _finmind_blocked_until, _finmind_dataset_override, _finmind_permitted_datasets
-    global _finmind_volume_unit_detected, _finmind_volume_calibration
+    global _finmind_volume_unit_detected, _finmind_volume_calibration, _finmind_level_blocked_day
     with _status_lock:
         _finmind_blocked_until = 0.0
+        _finmind_level_blocked_day = None
         _finmind_dataset_override = None
         _finmind_permitted_datasets = []
         _finmind_volume_unit_detected = None
@@ -150,6 +154,38 @@ def _finmind_blocked_seconds() -> float:
         return max(0.0, _finmind_blocked_until - time.monotonic())
 
 
+def _taipei_today() -> str:
+    return datetime.now(TW_TZ).strftime("%Y-%m-%d")
+
+
+def _is_level_error(error: Any) -> bool:
+    """FinMind 說帳號等級不夠（"Your level is register. Please update your user level"）。"""
+    text = f"{error} {getattr(error, 'body', '') or ''}".lower()
+    return "your level is" in text
+
+
+def _finmind_level_blocked_today() -> bool:
+    with _status_lock:
+        return _finmind_level_blocked_day == _taipei_today()
+
+
+def _note_level_block(error: Any) -> None:
+    global _finmind_level_blocked_day
+    day = _taipei_today()
+    with _status_lock:
+        already = _finmind_level_blocked_day == day
+        _finmind_level_blocked_day = day
+    if not already:
+        logger.warning("[HistorySources] FinMind 帳號等級不夠（%s），今天（%s）剩下的時間改成只走 Yahoo", str(error)[:120], day)
+
+
+def source_order() -> tuple[str, ...]:
+    """這一刻的來源順序：今天被 FinMind 說等級不夠就拿掉 FinMind（Yahoo 第一）。"""
+    if _finmind_level_blocked_today():
+        return tuple(name for name in SOURCE_ORDER if name != "finmind")
+    return SOURCE_ORDER
+
+
 def _tw_epoch(date_text: str, hour: int = 0, minute: int = 0, second: int = 0) -> int:
     moment = datetime.strptime(date_text, "%Y-%m-%d").replace(hour=hour, minute=minute, second=second, tzinfo=TW_TZ)
     return int(moment.timestamp())
@@ -165,15 +201,24 @@ def _lots(value: Any, unit: str = "shares") -> int:
     return max(0, int(number))
 
 
-def _make_bar(ts_ms: int, open_: Any, high: Any, low: Any, close: Any, volume_lots: int) -> Optional[dict[str, Any]]:
+def _make_bar(
+    ts_ms: int, open_: Any, high: Any, low: Any, close: Any, volume_lots: int, *, keep_close_match: bool = False,
+) -> Optional[dict[str, Any]]:
+    """keep_close_match=True（個股 1 分K）：13:30 那分鐘是收盤撮合（收盤價），要留下來給 aggregate_1m_to_5m 併進 13:25 那根；
+    Yahoo 那分鐘常常量是 0、只有收盤價，開高低缺就用收盤價補（2026-12-11 例行檢查：台積電 5 分K 最後一根停在 13:20、收 2020，官方收 2010）。"""
+    close_match = keep_close_match and is_close_match_minute(ts_ms)
+    if close_match:
+        open_, high, low = (close if value is None else value for value in (open_, high, low))
     try:
         values = [float(open_), float(high), float(low), float(close)]
     except (TypeError, ValueError):
         return None
     if any(value != value for value in values) or min(values) <= 0:
         return None
-    if not is_regular_otc_session(ts_ms):
+    if not is_regular_otc_session(ts_ms) and not close_match:
         return None
+    # Yahoo 價格是 float32（85.4000015258789）：台股價格最多兩位小數，四捨五入掉雜訊（2026-12-11 例行檢查）
+    values = [round(value, 2) for value in values]
     return {
         "ts": ts_ms, "open": values[0], "high": values[1], "low": values[2], "close": values[3],
         "volume": volume_lots, "tick_count": 1,
@@ -399,7 +444,7 @@ def fetch_finmind_minute_bars(
     token = _finmind_token()
     if not token:
         return []
-    if not ignore_block and _finmind_blocked_seconds() > 0:
+    if not ignore_block and (_finmind_blocked_seconds() > 0 or _finmind_level_blocked_today()):
         return []
     call = fetcher or _default_fetcher
     is_index = str(code).strip().upper() == OTC_INDEX_CODE
@@ -416,6 +461,8 @@ def fetch_finmind_minute_bars(
         _record("finmind", symbol=symbol, error=exc)
         if block_on_error:
             _finmind_block(exc)
+            if _is_level_error(exc):
+                _note_level_block(exc)
         raise
     bars = parse_finmind_minute_rows(rows, start_date, end_date)
     # 指數沒有成交量可比，不做單位校準。
@@ -442,7 +489,8 @@ def _yahoo_symbols(code: str, market: Optional[str]) -> list[str]:
     return [f"{code}.TW", f"{code}.TWO"]
 
 
-def parse_yahoo_chart(payload: Any, start_date: str, end_date: str) -> list[dict[str, Any]]:
+def parse_yahoo_chart(payload: Any, start_date: str, end_date: str, *, keep_close_match: bool = True) -> list[dict[str, Any]]:
+    """keep_close_match：個股 1 分K 留 13:30 收盤撮合那分鐘（預設）；櫃買指數、5 分K 週期傳 False 照舊（2026-12-11 例行檢查）。"""
     chart = payload.get("chart") if isinstance(payload, dict) else None
     if not isinstance(chart, dict):
         return []
@@ -471,7 +519,10 @@ def parse_yahoo_chart(payload: Any, start_date: str, end_date: str) -> list[dict
         def pick(values: list[Any]) -> Any:
             return values[index] if index < len(values) else None
 
-        bar = _make_bar(ts_ms, pick(opens), pick(highs), pick(lows), pick(closes), _lots(pick(volumes), "shares"))
+        bar = _make_bar(
+            ts_ms, pick(opens), pick(highs), pick(lows), pick(closes), _lots(pick(volumes), "shares"),
+            keep_close_match=keep_close_match,
+        )
         if bar:
             bars.append(bar)
     return _dedupe_sorted(bars)
@@ -491,6 +542,9 @@ def fetch_yahoo_minute_bars(
     市場別不確定時先試上市（.TW）再試上櫃（.TWO）。interval 可改 5m（指數有時只給 5 分 K）。"""
     call = fetcher or _default_fetcher
     code_key = str(code).strip().upper()
+    # 13:30 收盤撮合只給個股 1 分K 留；櫃買指數（^ 開頭）、5 分K 週期照舊（2026-12-11 例行檢查）
+    is_index = code_key == OTC_INDEX_CODE or code_key.startswith("^") or str(symbol or "").startswith("^")
+    keep_close_match = interval == "1m" and not is_index
     if symbol:
         symbols = [symbol]
     else:
@@ -509,7 +563,7 @@ def fetch_yahoo_minute_bars(
                     "interval": interval, "period1": str(_tw_epoch(chunk_start)),
                     "period2": str(_tw_epoch(chunk_end, 23, 59, 59)), "includePrePost": "false",
                 })
-                bars.extend(parse_yahoo_chart(payload, start_date, end_date))
+                bars.extend(parse_yahoo_chart(payload, start_date, end_date, keep_close_match=keep_close_match))
         except Exception as exc:  # noqa: BLE001
             last_error = exc
             continue
@@ -566,7 +620,8 @@ def fetch_minute_bars_chain(
     2026-09-23 永豐額度用完，收盤後校正走 FinMind 拿到了前兩天卻沒有「今天」（FinMind 當天的
     分 K 要晚一點才有），鏈在 FinMind 就停了，Yahoo 明明有今天的卻沒被問到，整天的 12空／
     創高黑龍全部是 0。"""
-    for index, name in enumerate(SOURCE_ORDER):
+    order = source_order()
+    for index, name in enumerate(order):
         try:
             bars = _fetch_source(name, code, start_date, end_date, market=market, fetcher=fetcher)
         except Exception as exc:  # noqa: BLE001
@@ -576,7 +631,7 @@ def fetch_minute_bars_chain(
             continue
         if _covers_day(bars, end_date) or not _is_weekday(end_date):
             return bars, name
-        for later in SOURCE_ORDER[index + 1:]:
+        for later in order[index + 1:]:
             try:
                 extra = _fetch_source(later, code, end_date, end_date, market=market, fetcher=fetcher)
             except Exception as exc:  # noqa: BLE001
@@ -610,10 +665,13 @@ def history_sources_status() -> dict[str, Any]:
         permitted = list(_finmind_permitted_datasets)
         volume_unit_detected = _finmind_volume_unit_detected
         volume_calibration = dict(_finmind_volume_calibration) if _finmind_volume_calibration else None
+        level_blocked_day = _finmind_level_blocked_day
     return {
-        "order": list(SOURCE_ORDER),
+        "order": list(source_order()),
         "finmind": {
             "configured": bool(_finmind_token()),
+            "levelBlockedDate": level_blocked_day,
+            "levelBlockedToday": level_blocked_day == _taipei_today(),
             "dataset": dataset_override or FINMIND_MINUTE_DATASET, "configuredDataset": FINMIND_MINUTE_DATASET,
             "datasetAutoSelected": dataset_override is not None, "maxDaysPerCall": FINMIND_MAX_DAYS_PER_CALL,
             "permittedDatasetCount": len(permitted),

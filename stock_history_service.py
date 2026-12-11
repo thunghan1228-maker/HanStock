@@ -17,8 +17,14 @@ from typing import Any, Callable, Optional
 from otc_index import TW_TZ, aggregate_1m_to_5m, normalize_kbars_1m, taipei_minute_of_day, taipei_trade_date
 from stock_bar_bootstrap import _default_hub, _default_service, _history_slots, _resolve_stock_contract
 from history_cache import HistoryCache
-from history_quota import history_quota
-from stock_bars_5m_store import load_stock_bars_5m_before, load_stock_bars_5m_on
+from history_quota import QUOTA_RESERVED, history_quota
+from stock_bars_5m_store import (
+    check_day_bars_5m,
+    load_official_daily_prices,
+    load_stock_bars_5m_before,
+    load_stock_bars_5m_on,
+    merge_fallback_bar,
+)
 from history_sources import fetch_minute_bars_chain, stock_market
 
 logger = logging.getLogger("hanstock.stock_history_service")
@@ -33,12 +39,22 @@ RETRY_AFTER_SECONDS = 30.0
 INTERACTIVE_RESERVE_BYTES = max(0, int(float(os.getenv("HANSTOCK_HISTORY_INTERACTIVE_RESERVE_MB", "100")) * 1_000_000))
 PRIORITY_INTERACTIVE = "interactive"
 PRIORITY_BACKFILL = "backfill"
+# 跟 interactive 一樣守保留額度，但「量不到剩多少」（usage() 從沒成功過）也當成不夠、直接走備援。
+# 收盤後校正新加的那幾百檔（逐筆股、只有價格對不上的）用這個：重新部署後 usage() 剛好失敗，
+# check_background 會放行，一晚就可能把最後那點額度燒光（2026-12-11 例行檢查）。
+PRIORITY_INTERACTIVE_STRICT = "interactive_strict"
+QUOTA_UNKNOWN = f"{QUOTA_RESERVED}: 量不到永豐剩餘額度，先走備援"
 
 
 def _quota_error(api: Any, priority: str) -> Optional[str]:
     if priority == PRIORITY_BACKFILL:
         return history_quota.check(api)
-    return history_quota.check_background(api, reserve_bytes=INTERACTIVE_RESERVE_BYTES)
+    error = history_quota.check_background(api, reserve_bytes=INTERACTIVE_RESERVE_BYTES)
+    if error or priority != PRIORITY_INTERACTIVE_STRICT or INTERACTIVE_RESERVE_BYTES <= 0:
+        return error
+    if (history_quota.last_usage or {}).get("remaining_bytes") is None:
+        return QUOTA_UNKNOWN
+    return None
 
 
 @dataclass
@@ -123,15 +139,18 @@ def _deferred_history(code: str, trade_date: str, start_date: str, now: float) -
     return _History5mEntry(trade_date, start_date, [], [], now, False, error)
 
 
-def _safe_bar(raw: Any) -> Optional[dict[str, Any]]:
+def _safe_bar(raw: Any, *, allow_close_match: bool = False) -> Optional[dict[str, Any]]:
+    """allow_close_match=True（1 分K）：留 13:30 那根收盤撮合（即時 Hub、Yahoo 都有），不然 1 分K 每天停在 13:29、
+    最後收盤價不對（2026-12-11 例行檢查）。5 分K 的收盤撮合已經併進 13:25 那根，不會有 13:30。"""
     if not isinstance(raw, dict):
         return None
     try:
         ts = int(raw.get("ts"))
-        open_ = float(raw.get("open"))
-        high = float(raw.get("high"))
-        low = float(raw.get("low"))
-        close = float(raw.get("close"))
+        # 價格四捨五入到兩位：Yahoo float32 雜訊（85.4000015258789）可能已經存進資料庫（2026-12-11 例行檢查）
+        open_ = round(float(raw.get("open")), 2)
+        high = round(float(raw.get("high")), 2)
+        low = round(float(raw.get("low")), 2)
+        close = round(float(raw.get("close")), 2)
         volume = max(0, int(raw.get("volume", 0) or 0))
         tick_count = max(0, int(raw.get("tick_count", 0) or 0))
     except (TypeError, ValueError, OverflowError):
@@ -139,7 +158,7 @@ def _safe_bar(raw: Any) -> Optional[dict[str, Any]]:
     if ts <= 0 or min(open_, high, low, close) <= 0:
         return None
     minute = taipei_minute_of_day(ts)
-    if not (9 * 60 <= minute < 13 * 60 + 30):
+    if not (9 * 60 <= minute < 13 * 60 + 30) and not (allow_close_match and minute == 13 * 60 + 30):
         return None
     return {
         "ts": ts,
@@ -213,7 +232,8 @@ def _fetch_history_once(
     try:
         # 一檔股票一天只做一次多日 kbars 查詢；normalize 不指定 trade_date，保留整段正式盤資料。
         kbars = api.kbars(contract=contract, start=start_date, end=trade_date)
-        bars_1m = normalize_kbars_1m(kbars, trade_date=None, include_current=False, now_ms=now_ms)
+        # keep_close_match：13:30 那根（收盤撮合）也留著，併進 13:25 那根（2026-12-11 例行檢查）
+        bars_1m = normalize_kbars_1m(kbars, trade_date=None, include_current=False, now_ms=now_ms, keep_close_match=True)
         bars_5m = aggregate_1m_to_5m(bars_1m, include_current=False, now_ms=now_ms)
     except Exception as exc:  # noqa: BLE001
         logger.warning("[Stock History5m] %s 多日 Kbars 失敗: %s", code, exc)
@@ -425,7 +445,7 @@ def _fetch_today_gap_once(
         return failed(f"找不到股票合約：{code}")
     try:
         kbars = api.kbars(contract=contract, start=trade_date, end=trade_date)
-        bars_1m = normalize_kbars_1m(kbars, trade_date=trade_date, include_current=False, now_ms=now_ms)
+        bars_1m = normalize_kbars_1m(kbars, trade_date=trade_date, include_current=False, now_ms=now_ms, keep_close_match=True)
         bars_5m = aggregate_1m_to_5m(bars_1m, include_current=False, now_ms=now_ms)
     except Exception as exc:  # noqa: BLE001
         logger.warning("[Stock History5m] %s 今日缺口 kbars 失敗: %s", code, exc)
@@ -539,6 +559,42 @@ def _db_today_5m(code: str, trade_date: str) -> list[dict[str, Any]]:
         return []
 
 
+def _is_fallback_source(source: Optional[str]) -> bool:
+    """FinMind／Yahoo 備援（含 "finmind+yahoo"）；永豐 kbars 是 "shioaji"。"""
+    return bool(source) and source != "shioaji"
+
+
+def _safe_bars_by_day(bars: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    by_day: dict[str, list[dict[str, Any]]] = {}
+    for raw in bars:
+        bar = _safe_bar(raw)
+        if bar is not None:
+            by_day.setdefault(taipei_trade_date(bar["ts"]), []).append(bar)
+    return by_day
+
+
+def _fallback_override_days(code: str, db_bars: list[dict[str, Any]], fallback_bars: list[dict[str, Any]]) -> set[str]:
+    """哪幾天可以讓備援蓋過資料庫：資料庫那天「有的那幾根」價格就跟官方日K對不上（例：12/11 09:00 重新部署漏掉開盤，
+    09:00 那根開 303、官方 306），而且備援自己那天的價格跟官方對得上（2026-12-11 例行檢查：沒對過備援就蓋，
+    備援也錯的話等於拿錯的換錯的）。其他天備援只補資料庫沒有的時間點；蓋的那幾天也是一根一根合（merge_fallback_bar）。"""
+    db_by_day = _safe_bars_by_day(db_bars)
+    fallback_by_day = _safe_bars_by_day(fallback_bars)
+    days = set(db_by_day) & set(fallback_by_day)
+    if not days:
+        return set()
+    try:
+        official = load_official_daily_prices(code, min(days), max(days))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[Stock History5m] %s 讀官方日K失敗: %s", code, exc)
+        return set()
+    return {
+        day for day in days
+        if official.get(day)
+        and check_day_bars_5m(db_by_day[day], official[day])["pricesOk"] is False
+        and check_day_bars_5m(fallback_by_day[day], official[day])["pricesOk"] is True
+    }
+
+
 def _db_today_covers(db_today: list[dict[str, Any]], live_first: Optional[int], now_ms: int) -> bool:
     """資料庫今天的 K 棒跟 Hub 的第一根（沒有 Hub 就跟現在）幾乎接得上（最多差一根）→ 缺口已經補了，不必再打 kbars。"""
     if not db_today:
@@ -626,8 +682,16 @@ def get_stock_history_bars_5m(
     # 2026-11-24 查到永豐「一次抓好幾天」的 kbars 過去每天都少收盤撮合那根（13:25～13:30，只剩 53 根、最後一根 13:20），
     # 資料庫裡收盤後校正存的那根是對的（54 根）——不讀資料庫的話 K 線圖、隔天 20MA 的種子、收盤後校正重算訊號都少算收盤價。
     db_bars = _db_history_5m(code, trade_date)
+    # 2026-12-11 例行檢查：永豐額度保留時歷史改走 Yahoo，Yahoo 那份原本整份蓋過資料庫（2317 12/11 13:25 那根被 Yahoo 單一分鐘蓋成 206.5，
+    # 官方收 206.0）。備援來源改成只補資料庫沒有的時間點；只有資料庫那天的價格本身就跟官方日K對不上時，那天才讓備援蓋過去。
+    entry_fill_only = _is_fallback_source(entry.source)
+    gap_fill_only = gap is not None and _is_fallback_source(gap.source)
+    override_days: set[str] = set()
+    if (entry_fill_only and entry.bars_5m) or (gap_fill_only and gap_bars):
+        fallback_bars = (list(entry.bars_5m) if entry_fill_only else []) + (gap_bars if gap_fill_only else [])
+        override_days = _fallback_override_days(code, db_bars + db_today, fallback_bars)
     merged: dict[int, dict[str, Any]] = {}
-    for source in (db_bars, db_today, entry.bars_5m, gap_bars, live):
+    for source, fill_only in ((db_bars, False), (db_today, False), (entry.bars_5m, entry_fill_only), (gap_bars, gap_fill_only), (live, False)):
         for raw in source:
             bar = _safe_bar(raw)
             if bar is None:
@@ -635,6 +699,12 @@ def get_stock_history_bars_5m(
             date_text = taipei_trade_date(bar["ts"])
             if not (start_date <= date_text <= trade_date):
                 continue
+            if fill_only and bar["ts"] in merged:
+                if date_text not in override_days:
+                    continue
+                # 2026-12-11 例行檢查：蓋過去的那天也不能整根換成 Yahoo——Yahoo 13:25 那根（13:30 收盤撮合那分鐘）量是 0，
+                # 收盤撮合的量會不見；一根一根合，量比較多的那根為準
+                bar = merge_fallback_bar(merged[bar["ts"]], bar)
             merged[bar["ts"]] = bar
 
     bars = [merged[ts] for ts in sorted(merged)][-MAX_HISTORY_5M:]
@@ -652,6 +722,8 @@ def get_stock_history_bars_5m(
             "db_today_5m": len(db_today),
             "history_ok": entry.ok,
             "history_source": entry.source if entry.bars_5m or not db_bars else "db_bars_5m",
+            "fallback_fill_only": entry_fill_only,
+            "db_days_price_mismatch": sorted(override_days),
             "error": entry.error,
             "today_gap": _gap_info(gap, len(gap_bars), live_first),
             "subscription": subscription,
@@ -727,9 +799,11 @@ def get_stock_history_bars_1m(
     gap = _today_gap_bars(code, trade_date, live_first, service=service, now_ms=now_value, monotonic_fn=monotonic_fn, fetch=fetch_gap, priority=priority)
     gap_bars = [bar for bar in gap.bars_1m if live_first is None or int(bar["ts"]) < live_first] if gap is not None else []
     merged: dict[int, dict[str, Any]] = {}
+    # 1 分K 沒有資料庫那份（只有歷史 kbars／備援、今日缺口、即時），不會有「備援蓋掉資料庫」的問題；
+    # 13:30 收盤撮合那根要留（2026-12-11 例行檢查）。
     for source in (entry.bars_1m, gap_bars, live):
         for raw in source:
-            bar = _safe_bar(raw)
+            bar = _safe_bar(raw, allow_close_match=True)
             if bar is None:
                 continue
             date_text = taipei_trade_date(bar["ts"])

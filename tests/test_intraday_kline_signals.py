@@ -39,6 +39,10 @@ def _isolated_bars_5m_store(monkeypatch):
     monkeypatch.setattr(module, "save_stock_bars_5m", lambda code, bars: 0)
     monkeypatch.setattr(module, "prune_stock_bars_5m", lambda *args, **kwargs: 0)
     monkeypatch.setattr(module, "bars_5m_coverage_complete", lambda code, trade_date: False)
+    # 2026-12-11：收盤後校正也掃 tick_scan_codes 多出來的那些；測試預設不帶（要測的自己覆蓋），也不碰資料庫
+    monkeypatch.setattr(module, "tick_scan_codes", lambda: frozenset())
+    monkeypatch.setattr(module, "bars_5m_coverage_report",
+                        lambda code, trade_date: {"structureOk": False, "pricesOk": None, "complete": False})
     monkeypatch.setattr(module, "load_stock_bars_5m_on", lambda code, trade_date: [])
     monkeypatch.setattr(module, "_last_reset_trade_date", None)
     monkeypatch.setattr(module, "_pending_bars_5m", {})
@@ -1277,3 +1281,209 @@ def test_ma20_turn_compares_with_three_bars_ago(monkeypatch):
         feed(c)       # 連著往下：20MA 比 3 根前低了
     assert kinds.count("ma20turnDown") == 1
     assert monitor._states["2330"].ma20_slope == "down"
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-11 例行檢查：收盤後校正也要掃 tick_scan_codes 多出來的那些（台積電只在股期標的、「其他」那組…），
+# 而且新掃的、只有價格對不上的，不能吃收盤後校正保留的永豐額度
+# ---------------------------------------------------------------------------
+
+def _priority_env(monkeypatch, *, groups, tick_scan, reports):
+    monkeypatch.setattr(module, "save_intraday_signals", lambda rows: rows)
+    monkeypatch.setattr(module, "load_daily_bars", lambda code, limit=1: [])
+    monkeypatch.setattr(module, "_monitor", None)
+    monkeypatch.setattr(module, "STOCK_GROUPS", groups)
+    monkeypatch.setattr(module, "tick_scan_codes", lambda: frozenset(tick_scan))
+    monkeypatch.setattr(module, "bars_5m_coverage_complete", lambda code, trade_date: reports[code]["complete"])
+    monkeypatch.setattr(module, "bars_5m_coverage_report", lambda code, trade_date: reports[code])
+    calls: list[tuple[str, str]] = []
+
+    def fake_history(code, *, calendar_days=3, service=None, hub=None, priority="interactive", **kwargs):
+        calls.append((code, priority))
+        return {"status": "ok", "bars": [bar(9, 0, 100, 102, 99, 101.5)]}
+
+    monkeypatch.setattr(stock_history_service, "get_stock_history_bars_5m", fake_history)
+    return calls
+
+
+def test_backfill_also_covers_tick_scan_codes_after_group_codes_without_duplicates(monkeypatch):
+    incomplete = {"structureOk": False, "pricesOk": None, "complete": False}
+    calls = _priority_env(
+        monkeypatch,
+        groups={"晶圓代工": [("2303", "聯電")], "股期標的": [("2330", "台積電"), ("2303", "聯電")]},
+        tick_scan={"2303", "2330", "8069"},
+        reports={"2303": incomplete, "2330": incomplete, "8069": incomplete},
+    )
+    result = module.backfill_today_kline_signals(trade_date="2026-09-18", delay=0)
+    assert [code for code, _ in calls] == ["2303", "2330", "8069"]   # 族群股先、逐筆股後，2303 只掃一次
+    assert result["codeCount"] == 3
+    assert result["extraCodeCount"] == 2
+
+
+def test_only_group_codes_with_missing_bars_may_use_the_correction_reserve(monkeypatch):
+    structure_missing = {"structureOk": False, "pricesOk": True, "complete": False}
+    price_mismatch = {"structureOk": True, "pricesOk": False, "complete": False}
+    calls = _priority_env(
+        monkeypatch,
+        groups={"記憶體": [("2408", "南亞科"), ("2344", "華邦電")]},
+        tick_scan={"2330"},
+        reports={"2408": price_mismatch, "2344": structure_missing, "2330": structure_missing},
+    )
+    result = module.backfill_today_kline_signals(trade_date="2026-09-18", delay=0)
+    assert dict(calls) == {"2344": "backfill", "2408": "interactive_strict", "2330": "interactive_strict"}
+    assert result["codesInteractive"] == 2
+
+
+def test_reserved_quota_never_spends_shioaji_for_new_checks_and_yahoo_fills_the_gap(monkeypatch):
+    """整合：額度剩 33 MB（保留門檻 100 MB），一檔族群股價格對不上、台積電少 13:25 → 都走 Yahoo、一次 kbars 都沒打；
+    台積電的 13:25 那根由 Yahoo 補上（收盤撮合價），族群股那天整天換成跟官方一樣的 Yahoo。"""
+    from types import SimpleNamespace
+
+    from history_quota import HistoryQuotaGate
+
+    kbars_calls: list[str] = []
+
+    class LowQuotaApi:
+        def usage(self):
+            return {"connections": 1, "bytes": 467_000_000, "limit_bytes": 500_000_000, "remaining_bytes": 33_000_000}
+
+        def kbars(self, **kwargs):
+            kbars_calls.append(kwargs.get("start"))
+            raise AssertionError("額度低於保留門檻，不該打永豐 kbars")
+
+    service = SimpleNamespace(api=LowQuotaApi(), state=SimpleNamespace(logged_in=True),
+                              ensure_stock_subscriptions=lambda codes: {"requested": list(codes), "failed": {}},
+                              _resolve_stock_contract=lambda code: object())
+    hub = SimpleNamespace(get_live_bars=lambda code: [], get_live_bars_1m=lambda code: [])
+
+    def session(open_first: float, close_last: float, *, last=True):
+        out, minute = [], 9 * 60
+        while minute <= 13 * 60 + (25 if last else 20):
+            price = open_first if minute == 9 * 60 else 100.0
+            out.append({"ts": ts(minute // 60, minute % 60), "open": price, "high": max(price, 100.5), "low": 99.5,
+                        "close": close_last if minute == 13 * 60 + 25 else 100.0, "volume": 10})
+            minute += 5
+        return out
+
+    stored = {"2408": session(97.0, 100.0), "2330": session(100.0, 100.0, last=False)}
+    yahoo = {"2408": session(100.0, 100.0), "2330": session(100.0, 99.5)}
+    official = {"2408": {"open": 100.0, "high": 100.5, "low": 99.5, "close": 100.0},
+                "2330": {"open": 100.0, "high": 100.5, "low": 99.5, "close": 99.5}}
+
+    def chain(code, start, end, *, market=None, fetcher=None):
+        # Yahoo 1 分K：每根 5 分K 拆成一分鐘一根就夠了（aggregate 會再併回來）
+        return [dict(b, tick_count=1) for b in yahoo[code]], "yahoo"
+
+    stock_history_service.clear_stock_history_cache()
+    monkeypatch.setattr(stock_history_service, "history_quota", HistoryQuotaGate())
+    monkeypatch.setattr(stock_history_service, "INTERACTIVE_RESERVE_BYTES", 100_000_000)
+    monkeypatch.setattr(stock_history_service, "fetch_minute_bars_chain", chain)
+    monkeypatch.setattr(stock_history_service, "stock_market", lambda code: "TSE")
+    monkeypatch.setattr(stock_history_service, "load_stock_bars_5m_before", lambda code, trade_date, limit: [])
+    monkeypatch.setattr(stock_history_service, "load_stock_bars_5m_on", lambda code, trade_date: stored[code])
+    monkeypatch.setattr(stock_history_service, "load_official_daily_prices",
+                        lambda code, start, end: {"2026-09-18": official[code]})
+    now_ms = ts(20, 30)   # 週五晚上 20:30（跟這次檢查同一個時間）
+    real_history = stock_history_service.get_stock_history_bars_5m
+    saved: dict[str, list[dict]] = {}
+
+    def history(code, **kwargs):
+        return real_history(code, now_ms=now_ms, **kwargs)
+
+    monkeypatch.setattr(stock_history_service, "get_stock_history_bars_5m", history)
+    monkeypatch.setattr(module, "save_stock_bars_5m", lambda code, bars: saved.setdefault(code, bars) and len(bars))
+    monkeypatch.setattr(module, "save_intraday_signals", lambda rows: rows)
+    monkeypatch.setattr(module, "load_daily_bars", lambda code, limit=1: [])
+    monkeypatch.setattr(module, "_monitor", None)
+    monkeypatch.setattr(module, "STOCK_GROUPS", {"記憶體": [("2408", "南亞科")]})
+    monkeypatch.setattr(module, "tick_scan_codes", lambda: frozenset({"2330"}))
+    reports = {"2408": {"structureOk": True, "pricesOk": False, "complete": False},
+               "2330": {"structureOk": False, "pricesOk": True, "complete": False}}
+    monkeypatch.setattr(module, "bars_5m_coverage_complete", lambda code, trade_date: False)
+    monkeypatch.setattr(module, "bars_5m_coverage_report", lambda code, trade_date: reports[code])
+
+    result = module.backfill_today_kline_signals(service=service, hub=hub, trade_date="2026-09-18", delay=0)
+
+    stock_history_service.clear_stock_history_cache()
+    assert kbars_calls == []
+    assert result["failures"] == []
+    assert len(saved["2330"]) == 54 and saved["2330"][-1]["close"] == 99.5          # Yahoo 補上 13:25 收盤撮合那根
+    assert saved["2330"][0]["open"] == 100.0
+    assert len(saved["2408"]) == 54 and saved["2408"][0]["open"] == 100.0           # 那天價格對不上 → 整天用 Yahoo（跟官方一樣）
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-11 例行檢查（審查）：逐筆股（不在族群）收盤後校正只修 K 棒，不刪／不存 K 線訊號、不動偵測狀態。
+# 即時路徑只對族群股跑 K 線訊號（market_data_hub industry_group_codes），不然收盤後 20MA 轉折、盤中選股
+# 會冒出一堆不在族群裡的股票。
+# ---------------------------------------------------------------------------
+
+def _spy_signal_side_effects(monkeypatch):
+    touched: dict[str, list[str]] = {"deleted": [], "reset": [], "replayed": []}
+    monkeypatch.setattr(module, "delete_kline_signals_for_ticker",
+                        lambda trade_date, code: touched["deleted"].append(code) or 0)
+    real_reset = IntradayKlineSignalMonitor.reset_for_backfill
+    real_on_bar = IntradayKlineSignalMonitor.on_bar_completed
+
+    def reset(self, code, *args, **kwargs):
+        touched["reset"].append(code)
+        return real_reset(self, code, *args, **kwargs)
+
+    def on_bar(self, code, *args, **kwargs):
+        touched["replayed"].append(code)
+        return real_on_bar(self, code, *args, **kwargs)
+
+    monkeypatch.setattr(IntradayKlineSignalMonitor, "reset_for_backfill", reset)
+    monkeypatch.setattr(IntradayKlineSignalMonitor, "on_bar_completed", on_bar)
+    return touched
+
+
+def test_extra_tick_scan_codes_get_bars_stored_but_signals_are_never_touched(monkeypatch):
+    incomplete = {"structureOk": False, "pricesOk": None, "complete": False}
+    calls = _priority_env(monkeypatch, groups={"記憶體": [("2408", "南亞科")]}, tick_scan={"2330", "6173"},
+                          reports={"2408": incomplete, "2330": incomplete, "6173": incomplete})
+    saved_bars: dict[str, list[dict]] = {}
+    monkeypatch.setattr(module, "save_stock_bars_5m", lambda code, bars: saved_bars.setdefault(code, list(bars)) and len(bars))
+    touched = _spy_signal_side_effects(monkeypatch)
+
+    result = module.backfill_today_kline_signals(trade_date="2026-09-18", delay=0)
+
+    assert [code for code, _ in calls] == ["2408", "2330", "6173"]      # 逐筆股照樣抓、照樣存 K 棒
+    assert sorted(saved_bars) == ["2330", "2408", "6173"]
+    assert touched["deleted"] == ["2408"]                               # 只有族群股的訊號被刪掉重算
+    assert set(touched["reset"]) == {"2408"}
+    assert set(touched["replayed"]) == {"2408"}
+    assert result["extraCodeCount"] == 2
+    assert result["failures"] == []
+
+
+def test_complete_extra_codes_are_not_replayed(monkeypatch):
+    complete = {"structureOk": True, "pricesOk": True, "complete": True}
+    calls = _priority_env(monkeypatch, groups={"記憶體": [("2408", "南亞科")]}, tick_scan={"2330"},
+                          reports={"2408": complete, "2330": complete})
+    loaded: list[str] = []
+    monkeypatch.setattr(module, "load_stock_bars_5m_on",
+                        lambda code, trade_date: loaded.append(code) or [bar(9, 0, 100, 102, 99, 101.5)])
+    touched = _spy_signal_side_effects(monkeypatch)
+
+    result = module.backfill_today_kline_signals(trade_date="2026-09-18", delay=0)
+
+    assert calls == []                      # 都完整：不打任何歷史
+    assert loaded == ["2408"]
+    assert touched["deleted"] == ["2408"]
+    assert set(touched["replayed"]) == {"2408"}
+    assert result["codesSkippedComplete"] == 2
+
+
+def test_local_only_replays_group_codes_only(monkeypatch):
+    calls = _priority_env(monkeypatch, groups={"記憶體": [("2408", "南亞科")]}, tick_scan={"2330"},
+                          reports={"2408": {"complete": False}, "2330": {"complete": False}})
+    loaded: list[str] = []
+    monkeypatch.setattr(module, "load_stock_bars_5m_on", lambda code, trade_date: loaded.append(code) or [])
+    touched = _spy_signal_side_effects(monkeypatch)
+
+    result = module.backfill_today_kline_signals(trade_date="2026-09-18", delay=0, local_only=True)
+
+    assert calls == [] and loaded == ["2408"]
+    assert touched["deleted"] == []
+    assert result["codeCount"] == 1 and result["extraCodeCount"] == 0

@@ -37,6 +37,7 @@ from typing import Any
 from database import get_connection, initialize_database
 from heilong_backtest import FEE_PCT, TAX_PCT, _schema as _heilong_schema
 from price_adjust import adjust_bars, load_events
+from single_flight import single_flight
 
 logger = logging.getLogger(__name__)
 TW_TZ = timezone(timedelta(hours=8))
@@ -1136,7 +1137,14 @@ def _attach_revenue(rows: list[dict[str, Any]]) -> None:
 
 def payload(view: str, raw: dict[str, Any] | None = None, *, day: str | None = None, week: int | None = None,
             lists: str | None = None, stars: str | None = None) -> dict[str, Any]:
-    """前端要的：view＝picks（選股）／perf（實績）／today（今天）／rules（模組說明）。"""
+    """前端要的：view＝picks（選股）／perf（實績）／today（今天）／rules（模組說明）。
+    2026-12-11 例行檢查：同樣的查詢同時來好幾個只算一次（收盤後特徵表換新時一個要將近 2 分鐘），其他的等它。"""
+    key = ("picker", view, tuple(sorted((str(k), str(v)) for k, v in (raw or {}).items())), day, week, lists, stars)
+    return single_flight(key, lambda: _payload(view, raw, day=day, week=week, lists=lists, stars=stars))
+
+
+def _payload(view: str, raw: dict[str, Any] | None = None, *, day: str | None = None, week: int | None = None,
+             lists: str | None = None, stars: str | None = None) -> dict[str, Any]:
     p = normalize_params(raw)
     if view not in ("picks", "perf", "today", "rules"):
         raise ValueError("view 只能是 picks／perf／today／rules")

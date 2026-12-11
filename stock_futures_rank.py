@@ -33,6 +33,13 @@ logger = logging.getLogger("hanstock.stock_futures_rank")
 TW_TZ = timezone(timedelta(hours=8))
 
 DAILY_URL = "https://openapi.taifex.com.tw/v1/DailyMarketReportFut"
+# 2026-12-11 例行檢查：開放資料晚上或隔天早上才換新的一天（12-11 19:58 還是 12-10），首頁「股期成交量前 30」收盤後一直是前一天。
+# 改成先抓期交所網站的每日行情下載（futDataDown，全部商品，收盤後不久就有；Worker 抓台指期日K 用的同一個），抓不到再用開放資料。
+# 下載檔欄位順序跟開放資料一樣（日期、契約、到期月份…交易時段），轉成開放資料的欄位名後共用 parse_daily。
+CSV_URL = "https://www.taifex.com.tw/cht/3/futDataDown"
+CSV_KEYS = ("Date", "Contract", "ContractMonth(Week)", "Open", "High", "Low", "Last", "Change", "%", "Volume", "SettlementPrice",
+            "OpenInterest", "BestBid", "BestAsk", "HistoricalHigh", "HistoricalLow", "TradingHalt", "TradingSession")
+CSV_MIN_OI_RATIO = 0.5   # 一半以上的契約要有未沖銷量才算公布完整（太早抓可能還沒有）
 LISTS_URL = "https://www.taifex.com.tw/cht/2/stockLists"
 LISTS_REFRESH_SECONDS = 12 * 3600
 LARGE_URL = "https://www.taifex.com.tw/cht/3/largeTraderFutDown?queryStartDate={start}&queryEndDate={end}"
@@ -205,6 +212,51 @@ def _fetch_csv(url: str, timeout: int = 60) -> str:
         return response.read().decode("cp950", errors="replace")
 
 
+def _post_csv(url: str, body: str, timeout: int = 60) -> str:
+    import urllib.request
+
+    request = urllib.request.Request(url, data=body.encode("ascii"), method="POST", headers={
+        "content-type": "application/x-www-form-urlencoded", "referer": "https://www.taifex.com.tw/cht/3/dlFutDailyMarketView",
+        "User-Agent": "Mozilla/5.0 (compatible; HanStock/1.0)", "Accept-Language": "zh-TW,zh;q=0.9"})
+    with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
+        return response.read().decode("cp950", errors="replace")
+
+
+def parse_daily_csv(text: str) -> list[dict[str, Any]]:
+    """期交所每日行情下載檔（CSV）→ 開放資料 DailyMarketReportFut 一樣的欄位（日期改成 YYYYMMDD）。"""
+    out = []
+    for line in text.splitlines():
+        cells = [c.strip() for c in line.split(",")]
+        if len(cells) < len(CSV_KEYS) or not re.fullmatch(r"\d{4}/\d{2}/\d{2}", cells[0]):
+            continue
+        row = dict(zip(CSV_KEYS, cells))
+        row["Date"] = cells[0].replace("/", "")
+        out.append(row)
+    return out
+
+
+def target_day(now: datetime) -> str:
+    """該有資料的那一天：交易日 13:50 以後是今天，不然是前一個交易日。"""
+    from trading_days import previous_trading_day
+
+    today = now.date()
+    if is_trading_day(today) and now.time().replace(tzinfo=None) >= PUBLISH_AFTER:
+        return today.isoformat()
+    return previous_trading_day(today).isoformat()
+
+
+def fetch_daily_csv(day: str, mapping: dict[str, dict[str, Any]], poster: Callable[[str, str], str] | None = None) -> tuple[str | None, list[dict[str, Any]]]:
+    """網站下載檔指定那一天（全部商品）；還沒公布（沒有那天、或未沖銷量還沒出來）回 (None, [])。"""
+    slash = day.replace("-", "/").replace("/", "%2F")
+    body = f"down_type=1&commodity_id=all&commodity_id2=&queryStartDate={slash}&queryEndDate={slash}"
+    got_day, rows = parse_daily(parse_daily_csv((poster or _post_csv)(CSV_URL, body)), mapping)
+    if got_day != day or not rows:
+        return None, []
+    if sum(1 for r in rows if r["oi"] is not None) < len(rows) * CSV_MIN_OI_RATIO:
+        return None, []
+    return got_day, rows
+
+
 def save(trade_date: str, rows: list[dict[str, Any]]) -> int:
     initialize_database()
     now = datetime.now(TW_TZ).isoformat(timespec="seconds")
@@ -229,11 +281,23 @@ def stored_dates(limit: int = 5) -> list[str]:
 
 
 def collect_once(fetcher: Callable[[str], Any] | None = None, text_fetcher: Callable[[str], str] | None = None,
-                 csv_fetcher: Callable[[str], str] | None = None, now: datetime | None = None) -> dict[str, Any]:
+                 csv_fetcher: Callable[[str], str] | None = None, now: datetime | None = None,
+                 poster: Callable[[str, str], str] | None = None) -> dict[str, Any]:
     mapping = contracts(text_fetcher)
-    day, rows = parse_daily((fetcher or _default_fetcher)(DAILY_URL), mapping)
-    result: dict[str, Any] = {"date": day, "saved": save(day, rows) if day and rows else 0}
     now = now or datetime.now(TW_TZ)
+    day, rows, source, csv_note = None, [], "openapi", None
+    if poster is not None or fetcher is None:   # 只換開放資料來源的呼叫（測試）不去打真的下載檔
+        try:   # 2026-12-11 例行檢查：先抓網站下載檔（收盤後不久就有），沒有或抓不到才用開放資料（晚上／隔天才換）
+            day, rows = fetch_daily_csv(target_day(now), mapping, poster)
+            if rows:
+                source = "csv"
+            else:
+                csv_note = "下載檔還沒有這天"
+        except Exception as error:  # noqa: BLE001
+            csv_note = f"{type(error).__name__}: {error}"[:200]
+    if not rows:
+        day, rows = parse_daily((fetcher or _default_fetcher)(DAILY_URL), mapping)
+    result: dict[str, Any] = {"date": day, "saved": save(day, rows) if day and rows else 0, "source": source, **({"csv": csv_note} if csv_note else {})}
     start = (now.date() - timedelta(days=LARGE_LOOKBACK_DAYS)).strftime("%Y/%m/%d").replace("/", "%2F")
     end = now.date().strftime("%Y/%m/%d").replace("/", "%2F")
     try:
@@ -325,7 +389,12 @@ LIVE_CACHE_SECONDS = 15
 MONTH_LETTERS = "ABCDEFGHIJKL"
 LIVE_KINDS = ("4", "5", "8", "9")
 _live_lock = threading.Lock()
-_live_cache: dict[str, Any] = {"at": 0.0, "data": None}
+_live_cache: dict[str, Any] = {"at": 0.0, "data": None, "ttl": LIVE_CACHE_SECONDS}
+# 2026-12-11 例行檢查：期交所 MIS 擋 Railway（HTTP 520）時這個端點每次都要等 3～8 秒、回錯誤，首頁股期那欄沒有即時近月。
+# → MIS 一檔都沒給時改問台灣版 Yahoo 近一（跟股期看板同一個 _yahoo_quotes：W<代號>&、每 50 檔一批、只收日盤時段的成交），
+#   只問最新一天成交量前 LIVE_YAHOO_MAX 個契約（首頁只顯示前 30）；備援的結果、失敗的結果都留 30 秒（MIS 失敗本身 txf_mis 會擋 60 秒不再打）。
+LIVE_YAHOO_MAX = 150
+LIVE_FALLBACK_CACHE_SECONDS = 30
 
 
 def _post_json(url: str, body: dict[str, Any], timeout: int = 10) -> Any:
@@ -378,9 +447,37 @@ def parse_live(payload: Any, now: datetime | None = None) -> dict[str, dict[str,
     return out
 
 
-def live_payload(fetcher: Callable[[str, dict[str, Any]], Any] | None = None) -> dict[str, Any]:
+def _yahoo_contracts(limit: int = LIVE_YAHOO_MAX) -> list[str]:
+    """Yahoo 備援要問的契約：最新一天成交量前 limit 個（沒有存過就用標的清單）。"""
+    try:
+        initialize_database()
+        with get_connection() as connection:
+            _schema(connection)
+            rows = connection.execute(
+                """SELECT contract FROM stock_futures_daily WHERE trade_date = (SELECT MAX(trade_date) FROM stock_futures_daily)
+                   ORDER BY volume DESC, contract LIMIT ?""", (limit,)).fetchall()
+        if rows:
+            return [str(r["contract"]) for r in rows]
+    except Exception:  # noqa: BLE001
+        pass
+    return sorted(contracts())[:limit]
+
+
+def _yahoo_live(now: datetime) -> dict[str, dict[str, Any]]:
+    """Yahoo 近一 → 跟 parse_live 一樣的格式（多一個 source＝yahoo）；漲跌幅用參考價算（Yahoo 沒給）。量不給（日盤時段的量含前一晚夜盤）。"""
+    from stock_futures_board import _yahoo_quotes
+
+    out = {}
+    for cid, q in _yahoo_quotes(_yahoo_contracts(), now).items():
+        last, ref = q.get("last"), q.get("ref")
+        out[cid] = {**q, "pct": round((last / ref - 1) * 100, 2) if last and ref else None}
+    return out
+
+
+def live_payload(fetcher: Callable[[str, dict[str, Any]], Any] | None = None,
+                 yahoo: Callable[[datetime], dict[str, dict[str, Any]]] | None = None) -> dict[str, Any]:
     with _live_lock:
-        if _live_cache["data"] is not None and time.monotonic() - _live_cache["at"] < LIVE_CACHE_SECONDS:
+        if _live_cache["data"] is not None and time.monotonic() - _live_cache["at"] < _live_cache.get("ttl", LIVE_CACHE_SECONDS):
             return _live_cache["data"]
     quotes: dict[str, dict[str, Any]] = {}
     errors = []
@@ -390,14 +487,25 @@ def live_payload(fetcher: Callable[[str, dict[str, Any]], Any] | None = None) ->
             quotes.update(parse_live((fetcher or _mis_kind)(LIVE_URL, body)))
         except Exception as error:  # noqa: BLE001
             errors.append(f"{kind}: {type(error).__name__}")
+    source, ttl = "taifex_mis", LIVE_CACHE_SECONDS
+    if not quotes and (yahoo is not None or fetcher is None):   # 只換 MIS 來源的呼叫（測試）不去打真的 Yahoo
+        source, ttl = "yahoo", LIVE_FALLBACK_CACHE_SECONDS
+        try:
+            quotes = (yahoo or _yahoo_live)(datetime.now(TW_TZ))
+        except Exception as error:  # noqa: BLE001
+            errors.append(f"yahoo: {type(error).__name__}: {error}"[:200])
     if not quotes:
         logger.info("股期即時報價抓不到：%s", errors)
-        return {"status": "error", "message": "期交所即時報價暫時抓不到", "quotes": {}}
+        data = {"status": "error", "message": "期交所即時報價暫時抓不到", "quotes": {}, "errors": errors,
+                "fetchedAt": datetime.now(TW_TZ).isoformat(timespec="seconds")}
+        with _live_lock:
+            _live_cache.update({"at": time.monotonic(), "data": data, "ttl": LIVE_FALLBACK_CACHE_SECONDS})
+        return data
     traded = [q["time"] for q in quotes.values() if q["last"] is not None and q["time"]]
     data = {"status": "ok", "quotes": quotes, "count": len(quotes), "asOf": max(traded) if traded else None, "errors": errors,
-            "fetchedAt": datetime.now(TW_TZ).isoformat(timespec="seconds")}
+            "source": source, "fetchedAt": datetime.now(TW_TZ).isoformat(timespec="seconds")}
     with _live_lock:
-        _live_cache.update({"at": time.monotonic(), "data": data})
+        _live_cache.update({"at": time.monotonic(), "data": data, "ttl": ttl})
     return data
 
 

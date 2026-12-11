@@ -32,6 +32,7 @@ from typing import Any
 import heilong_picker
 from chips_daily import _COMMON_STOCK, _lots, _schema as _chips_schema, _streak
 from database import get_connection, initialize_database
+from single_flight import single_flight
 from trend_high import div_factor, load_dividends
 
 K = 1.4
@@ -233,8 +234,12 @@ def payload() -> dict[str, Any]:
     with _lock:
         if _cache["key"] == key and _cache["payload"] is not None:
             return _cache["payload"]
-    out = compute(panel, dividends=load_dividends(), inst=inst)
-    out["loadedAt"] = panel.loaded_at
-    with _lock:
-        _cache["key"], _cache["payload"] = key, out
-    return out
+
+    def build() -> dict[str, Any]:   # 2026-12-11 例行檢查：同一份同時只算一次（收盤後大家一起來）
+        out = compute(panel, dividends=load_dividends(), inst=inst)
+        out["loadedAt"] = panel.loaded_at
+        with _lock:
+            _cache["key"], _cache["payload"] = key, out
+        return out
+
+    return single_flight(("momentum_pulse", key), build)

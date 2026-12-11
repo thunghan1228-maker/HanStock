@@ -339,6 +339,13 @@ class QuoteService:
                 result["failed"].update(shared.get("failed", {}))
                 result["shared_capacity"] = shared.get("capacity", 0)
                 result["capacity"] = self._stock_subscription_limit + result["shared_capacity"]
+        # 2026-12-11 例行檢查：已經在主連線上的股票也要回共享連線的容量（之前只有溢出時才填，同一時間 2374 回 190、2330 回 784）
+        if shared_stock_pool_enabled():
+            pool = _shared_pool_service()   # 不建立、不登入，只看已經開好的共享連線
+            if pool is not None:
+                try: result["shared_capacity"] = int(pool.shared_capacity())
+                except Exception: pass  # noqa: BLE001
+            result["capacity"] = self._stock_subscription_limit + result["shared_capacity"]
         with self._stock_lock: result["main_active_count"]=len(self._stock_subscriptions)
         result["active_count"]=result["main_active_count"]+len(self._shared_stock_codes())
         return result

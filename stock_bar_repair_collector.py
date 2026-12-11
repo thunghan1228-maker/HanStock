@@ -38,6 +38,11 @@ def backfill_pause_reason() -> str | None:
     return _pause_reason
 
 
+def repair_collector_running() -> bool:
+    """巡檢執行緒真的有啟動（狀態頁原本寫死 stockBarAutoRepairEnabled=false，執行緒明明在跑；2026-12-11 例行檢查）。"""
+    return _started
+
+
 def _backfill_gate(service) -> str | None:
     global _pause_reason, _pause_logged_at
     if service is None:

@@ -1,15 +1,21 @@
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
 import database
-from database import get_connection, initialize_database
+from database import get_connection, initialize_database, save_bars
 from otc_index import OTC_INDEX_HUB_CODE, TW_TZ
 from otc_index_store import save_index_bars_5m
 from stock_bars_5m_store import (
     bars_5m_coverage_complete,
+    bars_5m_coverage_report,
+    check_day_bars_5m,
+    coverage_reports_for_day,
+    merge_fallback_bar,
+    prices_match,
+    tick_size,
     load_stock_bars_5m_before,
     load_stock_bars_5m_on,
     prune_stock_bars_5m,
@@ -139,6 +145,116 @@ class StockBars5mStoreTests(unittest.TestCase):
         save_stock_bars_5m("2330", self._full_session_bars(17))  # 完整的是前一天，不是要問的那天
         self.assertFalse(bars_5m_coverage_complete("2330", "2026-09-18"))
 
+    # ---- 2026-12-11 例行檢查：根數齊了還要跟官方日K（bars_1d）對價格 ----
+
+    def _official(self, code: str, day: int, *, open_=100.0, high=101.0, low=99.0, close=100.0, volume=999_999):
+        # 跟 official_daily_bars 一樣：bar_time 是 UTC 午夜；量故意比 5 分K加總大很多（官方含盤後定價、鉅額）
+        save_bars("bars_1d", code, [{"time": datetime(2026, 9, day, tzinfo=timezone.utc), "open": open_, "high": high,
+                                     "low": low, "close": close, "volume": volume}])
+
+    def test_full_session_matching_official_prices_is_complete_even_if_volume_is_far_lower(self):
+        save_stock_bars_5m("2330", self._full_session_bars(18))
+        self._official("2330", 18)
+        report = bars_5m_coverage_report("2330", "2026-09-18")
+        self.assertTrue(report["complete"])
+        self.assertTrue(report["pricesOk"])
+        self.assertTrue(bars_5m_coverage_complete("2330", "2026-09-18"))
+
+    def test_missing_opening_minutes_are_caught_by_the_official_open_and_high(self):
+        # 12/11 2408：09:00 那根開 303、官方開 306；根數 54 根一根不少，原本會被當成完整、收盤後校正整檔跳過
+        save_stock_bars_5m("2408", self._full_session_bars(18))
+        self._official("2408", 18, open_=103.0, high=104.0)
+        report = bars_5m_coverage_report("2408", "2026-09-18")
+        self.assertTrue(report["structureOk"])
+        self.assertFalse(report["pricesOk"])
+        self.assertFalse(report["complete"])
+        self.assertTrue(any("09:00 開盤" in p for p in report["problems"]))
+        self.assertTrue(any("最高" in p for p in report["problems"]))
+        self.assertFalse(bars_5m_coverage_complete("2408", "2026-09-18"))
+
+    def test_last_close_and_low_must_match_the_official_close_and_low(self):
+        save_stock_bars_5m("2330", self._full_session_bars(18))
+        self._official("2330", 18, close=98.0, low=98.0)
+        report = bars_5m_coverage_report("2330", "2026-09-18")
+        self.assertFalse(report["complete"])
+        self.assertTrue(any("13:25 收盤" in p for p in report["problems"]))
+
+    def test_one_tick_difference_is_tolerated(self):
+        save_stock_bars_5m("2330", self._full_session_bars(18))
+        # 100 元以上升降單位 0.5、100 元以下 0.1：各差一個單位
+        self._official("2330", 18, open_=100.5, high=101.5, low=98.9, close=100.5)
+        self.assertTrue(bars_5m_coverage_complete("2330", "2026-09-18"))
+
+    def test_without_an_official_bar_only_the_bar_grid_is_checked(self):
+        save_stock_bars_5m("2330", self._full_session_bars(18))
+        self._official("2330", 18, open_=0.0, high=0.0, low=0.0, close=0.0)   # 官方當天沒成交（0）＝沒得比
+        report = bars_5m_coverage_report("2330", "2026-09-18")
+        self.assertTrue(report["complete"])
+        self.assertIsNone(report["pricesOk"])
+        self.assertFalse(report["officialAvailable"])
+
+    def test_missing_last_bar_is_a_structure_problem_not_a_price_problem(self):
+        # 台積電 12/07～12/11：53 根、少 13:25 那根（收盤價對不上），有的那幾根本身沒錯 → 備援只補缺的那根，不整天蓋掉
+        bars = self._full_session_bars(18)[:-1]
+        save_stock_bars_5m("2330", bars)
+        self._official("2330", 18, close=97.0, low=97.0)
+        report = bars_5m_coverage_report("2330", "2026-09-18")
+        self.assertFalse(report["structureOk"])
+        self.assertTrue(report["pricesOk"])
+        self.assertFalse(report["complete"])
+        self.assertEqual(report["missing"], 1)
+        self.assertIn("13:25", report["problems"][0])
+
+    def test_tick_size_table(self):
+        self.assertEqual([tick_size(p) for p in (9.9, 10, 49.95, 50, 99.9, 100, 499.5, 500, 999, 1000, 2010)],
+                         [0.01, 0.05, 0.05, 0.1, 0.1, 0.5, 0.5, 1.0, 1.0, 5.0, 5.0])
+        self.assertTrue(prices_match(85.4000015258789, 85.4))
+        self.assertFalse(prices_match(2020, 2010))
+        self.assertTrue(prices_match(2015, 2010))
+
+    def test_day_reports_for_many_codes_use_one_query_per_table(self):
+        save_stock_bars_5m("2330", self._full_session_bars(18))
+        save_stock_bars_5m("2408", self._full_session_bars(18))
+        save_stock_bars_5m("2317", self._full_session_bars(18)[:-1])
+        self._official("2330", 18)
+        self._official("2408", 18, open_=103.0)
+        reports = coverage_reports_for_day("2026-09-18", ["2330", "2408", "2317", "9999"])
+        self.assertEqual(sorted(reports), ["2317", "2330", "2408", "9999"])
+        self.assertTrue(reports["2330"]["complete"])
+        self.assertFalse(reports["2408"]["complete"])
+        self.assertFalse(reports["2317"]["complete"])
+        self.assertEqual(reports["9999"]["barCount"], 0)
+        # 跟一檔一檔查的結果一樣
+        for code in ("2330", "2408", "2317"):
+            self.assertEqual(reports[code]["complete"], bars_5m_coverage_complete(code, "2026-09-18"))
+
+    def test_pure_check_handles_empty_and_unsorted_input(self):
+        self.assertFalse(check_day_bars_5m([])["complete"])
+        bars = list(reversed(self._full_session_bars(18)))
+        self.assertTrue(check_day_bars_5m(bars, {"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0})["complete"])
+
+    # ---- 2026-12-11 例行檢查（審查）：Yahoo 補的 13:25 那根量是 0，只標記、不算不完整 ----
+
+    def test_zero_volume_close_bar_is_flagged_but_still_complete(self):
+        bars = self._full_session_bars(18)
+        bars[-1]["volume"] = 0
+        official = {"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0}
+        report = check_day_bars_5m(bars, official)
+        self.assertTrue(report["complete"])            # 收盤後校正照舊跳過（Yahoo 也補不了量）
+        self.assertTrue(report["closeVolumeZero"])
+        self.assertFalse(check_day_bars_5m(self._full_session_bars(18), official)["closeVolumeZero"])
+        no_volume = [{k: v for k, v in bar.items() if k != "volume"} for bar in self._full_session_bars(18)]
+        self.assertFalse(check_day_bars_5m(no_volume, official)["closeVolumeZero"])   # 沒給量＝不知道，不標
+
+    def test_day_reports_carry_the_close_volume_flag(self):
+        bars = self._full_session_bars(18)
+        bars[-1]["volume"] = 0
+        save_stock_bars_5m("2330", bars)
+        save_stock_bars_5m("2408", self._full_session_bars(18))
+        reports = coverage_reports_for_day("2026-09-18", ["2330", "2408"])
+        self.assertTrue(reports["2330"]["closeVolumeZero"])
+        self.assertFalse(reports["2408"]["closeVolumeZero"])
+        self.assertTrue(bars_5m_coverage_report("2330", "2026-09-18")["closeVolumeZero"])
 
     def test_load_on_returns_only_that_days_bars_oldest_first(self):
         save_stock_bars_5m("2330", [_bar(17, 13, 25, 90.0), _bar(18, 9, 0, 100.0), _bar(18, 9, 5, 101.0), _bar(19, 9, 0, 110.0)])
@@ -150,6 +266,35 @@ class StockBars5mStoreTests(unittest.TestCase):
         save_stock_bars_5m("2330", [_bar(17, 9, 0, 100.0)])
         self.assertEqual(load_stock_bars_5m_on("2330", "2026-09-18"), [])
         self.assertEqual(load_stock_bars_5m_on("9999", "2026-09-18"), [])
+
+
+class MergeFallbackBarTests(unittest.TestCase):
+    """2026-12-11 例行檢查（審查）：資料庫那天價格錯、改用 Yahoo 那天時，一根一根怎麼合。"""
+
+    DB = {"ts": 1, "open": 303.5, "high": 303.5, "low": 303.0, "close": 303.0, "volume": 1965, "tick_count": 0}
+
+    def test_zero_volume_fallback_keeps_the_db_bar_and_its_volume(self):
+        # 2408 12/11 13:25：Yahoo 只有 13:30 那分鐘（量 0、收 303）；資料庫有收盤撮合 1965 張
+        yahoo = {"ts": 1, "open": 303.0, "high": 303.0, "low": 303.0, "close": 303.0, "volume": 0}
+        self.assertEqual(merge_fallback_bar(self.DB, yahoo), self.DB)
+
+    def test_zero_volume_fallback_still_corrects_the_close(self):
+        yahoo = {"ts": 1, "open": 302.0, "high": 302.0, "low": 302.0, "close": 302.0, "volume": 0}
+        merged = merge_fallback_bar(self.DB, yahoo)
+        self.assertEqual((merged["open"], merged["high"], merged["low"], merged["close"], merged["volume"]),
+                         (303.5, 303.5, 302.0, 302.0, 1965))
+
+    def test_bar_with_more_volume_wins(self):
+        db_open = {"ts": 1, "open": 303.0, "high": 304.0, "low": 301.0, "close": 301.0, "volume": 879}
+        yahoo_open = {"ts": 1, "open": 306.0, "high": 307.5, "low": 301.0, "close": 301.0, "volume": 2575}
+        self.assertEqual(merge_fallback_bar(db_open, yahoo_open), yahoo_open)     # 資料庫漏了開盤那幾分鐘
+        self.assertEqual(merge_fallback_bar(yahoo_open, db_open), yahoo_open)
+        tie = dict(yahoo_open, volume=879)
+        self.assertEqual(merge_fallback_bar(db_open, tie), tie)                   # 一樣多：用備援（已跟官方對過）
+
+    def test_no_db_bar_takes_the_fallback(self):
+        yahoo = {"ts": 1, "open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0, "volume": 0}
+        self.assertEqual(merge_fallback_bar(None, yahoo), yahoo)
 
 
 if __name__ == "__main__":

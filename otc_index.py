@@ -166,6 +166,11 @@ def is_regular_otc_session(ts_ms: int) -> bool:
     return 9 * 60 <= minute < 13 * 60 + 30
 
 
+def is_close_match_minute(ts_ms: int) -> bool:
+    """13:30 那一分鐘（個股收盤撮合）；is_regular_otc_session 不含它，櫃買指數也還在用，所以另開一個（2026-12-11 例行檢查）。"""
+    return taipei_minute_of_day(ts_ms) == 13 * 60 + 30
+
+
 def _safe_float(value: Any) -> Optional[float]:
     if value is None:
         return None
@@ -194,10 +199,13 @@ def normalize_kbars_1m(
     trade_date: Optional[str] = None,
     include_current: bool = False,
     now_ms: Optional[int] = None,
+    keep_close_match: bool = False,
 ) -> list[dict[str, Any]]:
     """把 Shioaji KBars 物件正規化成正式交易時段、bar-start 1 分 K。
 
     支援物件屬性（kbars.ts / Open ...）或 Mapping。
+    keep_close_match=True（只給個股用）：多留 13:30 那根（收盤撮合），aggregate_1m_to_5m 會把它併進 13:25 那根
+    （2026-12-11 例行檢查：台積電 5 分K 每天少最後一根）。櫃買指數照舊不留。
     """
     if kbars is None:
         return []
@@ -229,7 +237,9 @@ def normalize_kbars_1m(
 
     for i in range(size):
         minute_ts = shioaji_kbar_close_to_start_ms(timestamps[i])
-        if minute_ts is None or not is_regular_otc_session(minute_ts):
+        if minute_ts is None:
+            continue
+        if not is_regular_otc_session(minute_ts) and not (keep_close_match and is_close_match_minute(minute_ts)):
             continue
         if trade_date and taipei_trade_date(minute_ts) != trade_date:
             continue

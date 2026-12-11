@@ -25,6 +25,7 @@ from typing import Any
 
 import dividend_adjust
 import heilong_picker
+from single_flight import single_flight
 
 logger = logging.getLogger(__name__)
 
@@ -115,8 +116,12 @@ def payload() -> dict[str, Any]:
     with _lock:
         if _cache["key"] == panel.key and _cache["payload"] is not None:
             return _cache["payload"]
-    out = compute(panel, dividends=load_dividends())
-    out["loadedAt"] = panel.loaded_at
-    with _lock:
-        _cache["key"], _cache["payload"] = panel.key, out
-    return out
+
+    def build() -> dict[str, Any]:   # 2026-12-11 例行檢查：同一份同時只算一次（收盤後大家一起來）
+        out = compute(panel, dividends=load_dividends())
+        out["loadedAt"] = panel.loaded_at
+        with _lock:
+            _cache["key"], _cache["payload"] = panel.key, out
+        return out
+
+    return single_flight(("trend_high", panel.key), build)

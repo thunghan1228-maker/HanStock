@@ -162,41 +162,208 @@ LAST_BAR_START = (13, 25)  # 最後一根5分K是13:25~13:30，收盤前最後�
 FULL_SESSION_BAR_SECONDS = 5 * 60
 
 
-def bars_5m_coverage_complete(code: str, trade_date: str) -> bool:
-    """trade_date 當天這檔股票的 5 分 K 是不是從開盤（09:00）到收盤前最後一根（13:25）都有、
-    中間沒有缺根。完整代表即時路徑當天全程都有正常追蹤到、基準沒有算錯（沒有晚訂閱），
-    收盤後校正可以直接信任即時算出的訊號、跳過這檔的歷史 kbars 重抓——全市場逐檔重抓
-    很吃永豐的歷史流量額度，大多數股票即時路徑其實整天都追得到，值得先看有沒有必要再抓。
-    """
+FULL_SESSION_BAR_COUNT = 54   # 09:00～13:25 起始，每 5 分鐘一根
+
+
+def tick_size(price: float) -> float:
+    """台股個股升降單位（ETF 更細，用這個只會比較寬鬆）。"""
+    price = abs(float(price))
+    if price < 10:
+        return 0.01
+    if price < 50:
+        return 0.05
+    if price < 100:
+        return 0.1
+    if price < 500:
+        return 0.5
+    if price < 1000:
+        return 1.0
+    return 5.0
+
+
+def prices_match(value: float, official: float) -> bool:
+    """差在一個升降單位或 0.1% 以內就算一樣（浮點雜訊、Yahoo float32 都吃得下）。"""
+    tolerance = max(tick_size(official), abs(float(official)) * 0.001)
+    return abs(float(value) - float(official)) <= tolerance + 1e-9
+
+
+def _official_prices(row: Any) -> dict[str, float] | None:
+    try:
+        prices = {key: float(row[key]) for key in ("open", "high", "low", "close")}
+    except (KeyError, IndexError, TypeError, ValueError):
+        return None
+    # 當天沒成交（官方給 0）就沒得比
+    return prices if min(prices.values()) > 0 else None
+
+
+def load_official_daily_prices(code: str, start_date: str, end_date: str) -> dict[str, dict[str, float]]:
+    """官方日K（bars_1d）的開高低收，{交易日: {...}}；只讀價格，不看成交量。"""
     code = str(code).strip().upper()
     if not code:
-        return False
+        return {}
     initialize_database()
     with get_connection() as connection:
-        row = connection.execute(
-            """SELECT COUNT(*) AS n, MIN(bar_time) AS first_bt, MAX(bar_time) AS last_bt
-               FROM bars_5m WHERE stock_code = ? AND bar_time >= ? AND bar_time < ? || 'z'""",
-            (code, str(trade_date)[:10], str(trade_date)[:10]),
-        ).fetchone()
-    count = int(row["n"] or 0)
-    if count == 0 or not row["first_bt"] or not row["last_bt"]:
-        return False
+        rows = connection.execute(
+            """SELECT bar_time, open, high, low, close FROM bars_1d
+               WHERE stock_code = ? AND bar_time >= ? AND bar_time < ? || 'z'""",
+            (code, str(start_date)[:10], str(end_date)[:10]),
+        ).fetchall()
+    out: dict[str, dict[str, float]] = {}
+    for row in rows:
+        prices = _official_prices(row)
+        if prices is not None:
+            out[str(row["bar_time"])[:10]] = prices
+    return out
+
+
+def check_day_bars_5m(bars: list[dict[str, Any]], official: dict[str, float] | None = None) -> dict[str, Any]:
+    """一檔股票「一天」的 5 分K 夠不夠完整（純函式，不碰資料庫）。
+
+    2026-12-11 例行檢查：原本只看根數和第一根／最後一根的時間，12/11 09:00 重新部署漏掉開盤那幾分鐘的股票
+    （09:00 那根開 303、官方開 306）也算完整，收盤後校正就整檔跳過不重抓。現在多跟官方日K對價格：
+    09:00 那根的開盤、當天最高／最低、13:25 那根的收盤，差超過一個升降單位（或 0.1%）就算不完整。
+    不看成交量：官方日K的量含盤後定價、鉅額交易，5 分K加總本來就會比較少。
+
+    structureOk：09:00～13:25 每一根都在。pricesOk：True／False，沒有官方日K可比時 None。
+    只拿「在的那幾根」比價格（缺 09:00 就不比開盤、缺 13:25 就不比收盤、根數不齊不比高低），
+    所以 pricesOk=False 代表「有的那幾根本身就錯」，跟「少幾根」分得開。"""
+    rows: dict[int, dict[str, Any]] = {}
+    for bar in bars or []:
+        try:
+            rows[int(bar["ts"])] = bar
+        except (KeyError, TypeError, ValueError):
+            continue
+    problems: list[str] = []
+    if not rows:
+        return {"barCount": 0, "structureOk": False, "pricesOk": None, "complete": False, "problems": ["當天沒有 5 分K"],
+                "missing": FULL_SESSION_BAR_COUNT}
+    first_ts = min(rows)
+    day = datetime.fromtimestamp(first_ts / 1000, TW_TZ)
+    open_ts = int(day.replace(hour=SESSION_OPEN[0], minute=SESSION_OPEN[1], second=0, microsecond=0).timestamp() * 1000)
+    last_ts = int(day.replace(hour=LAST_BAR_START[0], minute=LAST_BAR_START[1], second=0, microsecond=0).timestamp() * 1000)
+    expected = range(open_ts, last_ts + 1, FULL_SESSION_BAR_SECONDS * 1000)
+    missing = [ts for ts in expected if ts not in rows]
+    structure_ok = not missing
+    if missing:
+        labels = [datetime.fromtimestamp(ts / 1000, TW_TZ).strftime("%H:%M") for ts in missing[:4]]
+        problems.append(f"少 {len(missing)} 根（{'、'.join(labels)}{'…' if len(missing) > 4 else ''}）")
+
+    # 13:25 那根量是 0：Yahoo 13:30 收盤撮合那分鐘只有收盤價、量一律 0，備援補的就會這樣（價格對、收盤撮合的量沒了）。
+    # 只是標記、不算「不完整」（收盤後校正照舊跳過，Yahoo 也補不了），給週一永豐重建工具挑出來重抓（2026-12-11 例行檢查）。
+    close_volume = rows[last_ts].get("volume") if last_ts in rows else None
     try:
-        first = datetime.fromisoformat(str(row["first_bt"]))
-        last = datetime.fromisoformat(str(row["last_bt"]))
-    except ValueError:
-        return False
-    if first.tzinfo is None:
-        first = first.replace(tzinfo=TW_TZ)
-    if last.tzinfo is None:
-        last = last.replace(tzinfo=TW_TZ)
-    expected_first = first.replace(hour=SESSION_OPEN[0], minute=SESSION_OPEN[1], second=0, microsecond=0)
-    expected_last = first.replace(hour=LAST_BAR_START[0], minute=LAST_BAR_START[1], second=0, microsecond=0)
-    if first != expected_first or last != expected_last:
-        return False
-    # first/last 對得上、又是規律的5分鐘網格，數量對了就代表中間沒有缺根（bar_time是主鍵不會重複）。
-    expected_count = int((last - first).total_seconds() // FULL_SESSION_BAR_SECONDS) + 1
-    return count == expected_count
+        close_volume_zero = close_volume is not None and float(close_volume) <= 0
+    except (TypeError, ValueError):
+        close_volume_zero = False
+
+    prices_ok: bool | None = None
+    if official:
+        prices_ok = True
+        checks: list[tuple[str, float, float]] = []
+        if open_ts in rows:
+            checks.append(("09:00 開盤", float(rows[open_ts]["open"]), official["open"]))
+        if last_ts in rows:
+            checks.append(("13:25 收盤", float(rows[last_ts]["close"]), official["close"]))
+        if structure_ok:
+            checks.append(("最高", max(float(bar["high"]) for bar in rows.values()), official["high"]))
+            checks.append(("最低", min(float(bar["low"]) for bar in rows.values()), official["low"]))
+        for label, value, expected_value in checks:
+            if not prices_match(value, expected_value):
+                prices_ok = False
+                problems.append(f"{label} {round(value, 2):g}，官方 {round(expected_value, 2):g}")
+    return {
+        "barCount": len(rows), "structureOk": structure_ok, "pricesOk": prices_ok,
+        "complete": structure_ok and prices_ok is not False, "problems": problems, "missing": len(missing),
+        "closeVolumeZero": close_volume_zero,
+    }
+
+
+def merge_fallback_bar(base: dict[str, Any] | None, fallback: dict[str, Any]) -> dict[str, Any]:
+    """資料庫那天價格跟官方對不上、改用備援（Yahoo）那份時，同一根 5 分K 怎麼合（2026-12-11 例行檢查）。
+
+    兩份都只是「少收到一些成交」的版本（資料庫漏的是重新部署前那幾分鐘），量比較多的那根看到的成交比較完整，用它；
+    一樣多就用備援（它那天的價格已經跟官方對過）。備援這根量是 0、資料庫那根有量：那是 Yahoo 13:30 收盤撮合那分鐘
+    （只有收盤價、量一律 0），資料庫那根留著（收盤撮合的量在這裡，2408 12/11 是 1965 張），只把收盤價換成備援的、
+    高低價把它包進來。不然整根換成 Yahoo 的，13:25 的量就變 0。"""
+    if base is None:
+        return dict(fallback)
+    try:
+        base_volume = float(base.get("volume") or 0)
+        fallback_volume = float(fallback.get("volume") or 0)
+    except (TypeError, ValueError):
+        return dict(fallback)
+    if fallback_volume <= 0 < base_volume:
+        close = float(fallback["close"])
+        return {**base, "high": max(float(base["high"]), close), "low": min(float(base["low"]), close), "close": close}
+    if fallback_volume >= base_volume:
+        return dict(fallback)
+    return dict(base)
+
+
+def bars_5m_coverage_report(code: str, trade_date: str) -> dict[str, Any]:
+    """資料庫裡這檔 trade_date 的 5 分K 跟官方日K 比一次（見 check_day_bars_5m）。"""
+    code = str(code).strip().upper()
+    day = str(trade_date)[:10]
+    if not code:
+        return {"code": code, "tradeDate": day, **check_day_bars_5m([])}
+    bars = load_stock_bars_5m_on(code, day)
+    try:
+        official = load_official_daily_prices(code, day, day).get(day)
+    except Exception:  # noqa: BLE001 — 日K讀不到就只看根數，跟以前一樣
+        official = None
+    return {"code": code, "tradeDate": day, "officialAvailable": official is not None, **check_day_bars_5m(bars, official)}
+
+
+def bars_5m_coverage_complete(code: str, trade_date: str) -> bool:
+    """trade_date 當天這檔股票的 5 分 K 是不是從開盤（09:00）到收盤前最後一根（13:25）都有、
+    中間沒有缺根，而且（官方日K已經有的話）開高低收對得上官方。完整代表即時路徑當天全程都有正常追蹤到、
+    基準沒有算錯（沒有晚訂閱），收盤後校正可以直接信任即時算出的訊號、跳過這檔的歷史 kbars 重抓——全市場逐檔重抓
+    很吃永豐的歷史流量額度，大多數股票即時路徑其實整天都追得到，值得先看有沒有必要再抓。
+    """
+    return bool(bars_5m_coverage_report(code, trade_date)["complete"])
+
+
+def coverage_reports_for_day(trade_date: str, codes: Any = None) -> dict[str, dict[str, Any]]:
+    """一天、很多檔一次對：整天的 5 分K、官方日K 各查一次（重建工具的試算用，不用一檔查兩次）。"""
+    day = str(trade_date)[:10]
+    wanted = {str(code).strip().upper() for code in codes} if codes is not None else None
+    initialize_database()
+    by_code: dict[str, list[dict[str, Any]]] = {}
+    official: dict[str, dict[str, float]] = {}
+    with get_connection() as connection:
+        rows = connection.execute(
+            """SELECT stock_code, bar_time, open, high, low, close, volume FROM bars_5m
+               WHERE bar_time >= ? AND bar_time < ? || 'z' AND stock_code != ?""",
+            (day, day, OTC_INDEX_HUB_CODE),
+        ).fetchall()
+        daily_rows = connection.execute(
+            "SELECT stock_code, open, high, low, close FROM bars_1d WHERE bar_time >= ? AND bar_time < ? || 'z'",
+            (day, day),
+        ).fetchall()
+    for row in rows:
+        code = str(row["stock_code"]).strip().upper()
+        if wanted is not None and code not in wanted:
+            continue
+        try:
+            moment = datetime.fromisoformat(str(row["bar_time"]))
+        except ValueError:
+            continue
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=TW_TZ)
+        by_code.setdefault(code, []).append({
+            "ts": int(moment.timestamp() * 1000), "open": float(row["open"]), "high": float(row["high"]),
+            "low": float(row["low"]), "close": float(row["close"]), "volume": int(row["volume"] or 0),
+        })
+    for row in daily_rows:
+        prices = _official_prices(row)
+        if prices is not None:
+            official[str(row["stock_code"]).strip().upper()] = prices
+    targets = wanted if wanted is not None else set(by_code)
+    return {
+        code: {"code": code, "tradeDate": day, "officialAvailable": code in official,
+               **check_day_bars_5m(by_code.get(code, []), official.get(code))}
+        for code in sorted(targets)
+    }
 
 
 def prune_stock_bars_5m(keep_calendar_days: int = KEEP_CALENDAR_DAYS, today: str | None = None) -> int:

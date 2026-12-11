@@ -25,6 +25,7 @@ from dividend_adjust import adjust as adjust_dividends, score_events as load_div
 from heilong_backtest import (
     LOOKBACK_CALENDAR_DAYS, MA_PERIODS, OFFICIAL_HI_PERIODS, _load_bars, _schema as _heilong_schema, collector_status as _heilong_status, official_parts,
 )
+from single_flight import single_flight
 from stock_groups import SPECIAL_GROUP_NAMES, STOCK_GROUPS
 from trading_days import is_trading_day
 
@@ -133,6 +134,10 @@ def _load() -> dict[str, Any]:
     with _lock:
         if _cache["key"] == key and _cache["data"] is not None:
             return _cache["data"]
+    return single_flight(("ma_rank", key), lambda: _load_fresh(key))   # 2026-12-11 例行檢查：同一份同時只讀一次
+
+
+def _load_fresh(key: Any) -> dict[str, Any]:
     groups_of, names = _universe()
     codes = sorted(groups_of)
     with get_connection() as connection:
