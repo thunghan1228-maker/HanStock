@@ -185,7 +185,8 @@ class EmptyHub:
 
 class FuturesBarTests(unittest.TestCase):
     def setUp(self) -> None:
-        feature = patch.dict(os.environ, {"SHIOAJI_STOCK_FUTURES_ENABLED": "true"})
+        # 2026-12-11：永豐期貨總開關（SHIOAJI_FUTURES_ENABLED）預設關、改走期交所 MIS；這裡測的是永豐 Kbars 那條路，要明確打開
+        feature = patch.dict(os.environ, {"SHIOAJI_STOCK_FUTURES_ENABLED": "true", "SHIOAJI_FUTURES_ENABLED": "true"})
         feature.start()
         self.addCleanup(feature.stop)
         clear_futures_bar_bootstrap_cache()

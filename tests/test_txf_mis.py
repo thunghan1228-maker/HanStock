@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import gzip
 import io
 import json
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
+import database
+import futures_mis_history
 import txf_mis as module
 
 
@@ -21,6 +26,84 @@ class FakeResponse(io.BytesIO):
 class TxfMisTests(unittest.TestCase):
     def setUp(self) -> None:
         module._cache.clear()
+        module._fail.update({"at": float("-inf"), "error": ""})
+        # chart_1m 會把 1 分K 寫穿進資料庫（2026-12-11）：測試用暫存資料庫
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.db_patch = patch.object(database, "DATABASE_PATH", Path(self.temp_dir.name) / "test.db")
+        self.db_patch.start()
+        futures_mis_history._written.clear()
+
+    def tearDown(self) -> None:
+        module._fail.update({"at": float("-inf"), "error": ""})
+        self.db_patch.stop()
+        self.temp_dir.cleanup()
+
+    def test_failure_backs_off_for_a_minute(self) -> None:
+        """2026-12-11 審查：期交所擋 Railway 時，打失敗一次就 60 秒內全部不再打（整類、臺指期、1 分K 都一樣），直接丟 MisBackoffError。"""
+        calls: list[str] = []
+
+        def blocked(request, timeout=0):
+            calls.append(request.full_url)
+            raise OSError("HTTP Error 520")
+
+        with patch.object(module.urllib.request, "urlopen", blocked):
+            with self.assertRaises(OSError):
+                module.quote_list("0", "ALL", "4")
+            for call in (lambda: module.quote_list("0", "ALL", "5"), lambda: module.quote_list("0", "TXF"), lambda: module.chart_1m("TXFL6-F")):
+                with self.assertRaises(module.MisBackoffError):
+                    call()
+        self.assertEqual(len(calls), 1)
+        module._fail["at"] -= module.FAIL_BACKOFF_SECONDS + 1                     # 60 秒過了：再試
+        ok = {"RtCode": "0", "RtData": {"QuoteList": [{"SymbolID": "TXFL6-F", "CLastPrice": "36554.00"}]}}
+        with patch.object(module.urllib.request, "urlopen", lambda request, timeout=0: FakeResponse(json.dumps(ok).encode("utf-8"))):
+            self.assertEqual(module.quote_list("0", "TXF"), ok)
+
+    def test_tmf_and_mxf_are_proxied_with_kind_1(self) -> None:
+        """2026-12-11：期貨不走永豐了，微型台指、小型台指也代打（KindID 1，原本 TMF 會 422）。"""
+        calls: list[dict] = []
+
+        def fake_urlopen(request, timeout=0):
+            calls.append(json.loads(request.data.decode("utf-8")))
+            return FakeResponse(json.dumps({"RtCode": "0", "RtData": {"QuoteList": [{"SymbolID": "TMFL6-F", "CLastPrice": "36543.00"}]}}).encode("utf-8"))
+
+        with patch.object(module.urllib.request, "urlopen", fake_urlopen):
+            tmf = module.quote_list("0", "tmf")
+            module.quote_list("1", "TMF")
+            module.quote_list("0", "MXF")
+            module.quote_list("0", "TMF")                               # 4 秒內用快取
+        self.assertEqual(tmf["RtData"]["QuoteList"][0]["SymbolID"], "TMFL6-F")
+        self.assertEqual([(c["CID"], c["KindID"], c["MarketType"]) for c in calls], [("TMF", "1", "0"), ("TMF", "1", "1"), ("MXF", "1", "0")])
+
+    def test_requests_gzip_and_reads_both_compressed_and_plain(self) -> None:
+        body = {"RtCode": "0", "RtData": {"QuoteList": [{"SymbolID": "TXFL6-F", "CLastPrice": "36554.00"}]}}
+        headers: list[str | None] = []
+
+        def fake_urlopen(request, timeout=0):
+            headers.append(request.get_header("Accept-encoding"))
+            raw = json.dumps(body).encode("utf-8")
+            return FakeResponse(gzip.compress(raw) if len(headers) == 1 else raw)
+
+        with patch.object(module.urllib.request, "urlopen", fake_urlopen):
+            self.assertEqual(module.quote_list("0"), body)               # gzip 回來的要解壓縮
+            module._cache.clear()
+            self.assertEqual(module.quote_list("0"), body)               # 沒壓縮也照讀
+        self.assertEqual(headers, ["gzip", "gzip"])
+
+    def test_chart_writes_through_to_history_store(self) -> None:
+        """2026-12-11：每次抓到 1 分K 就寫進資料庫（前幾天的 K 線不再查永豐 Kbars）；寫不進去也不影響代打。"""
+        payload = {"RtCode": "0", "RtData": {"Quote": {"CDate": "20261211"}, "Field": ["T", "O", "H", "L", "C", "V"],
+                                             "Ticks": [["084600", "37500", "37540", "37321", "37386", "1352"], ["084700", "37369", "37480", "37367", "37433", "447"]]}}
+
+        def fake_urlopen(request, timeout=0):
+            return FakeResponse(gzip.compress(json.dumps(payload).encode("utf-8")))
+
+        with patch.object(module.urllib.request, "urlopen", fake_urlopen):
+            module.chart_1m("TXFL6-F")
+        day = futures_mis_history.stored_bars("TXF", 0, 2**62)
+        self.assertEqual([b["close"] for b in day], [37386.0, 37433.0])
+        with patch.object(module.urllib.request, "urlopen", fake_urlopen), \
+                patch.object(futures_mis_history, "record_chart", side_effect=RuntimeError("disk full")):
+            self.assertEqual(module.chart_1m("TMFL6-F")["RtData"]["Ticks"][0][0], "084600")
 
     def test_market_param_and_cache(self) -> None:
         calls: list[dict] = []

@@ -84,6 +84,11 @@ def get_sf_snapshots(cids: Iterable[str]) -> dict[str, Any]:
     wanted = normalize_cids(cids)
     if not wanted:
         raise ValueError("要給股期商品代號（兩個英文字母＋F，例 PJF、QFF）")
+    from quote_features import SHIOAJI_FUTURES_DISABLED_MESSAGE, shioaji_futures_enabled
+
+    if not shioaji_futures_enabled():
+        # 2026-12-11：期貨不走永豐了；端點那層已經先回 410，這裡再擋一次（不拿共享連線、不打 Snapshot）
+        return {"status": "disabled", "enabled": False, "reason": SHIOAJI_FUTURES_DISABLED_MESSAGE, "quotes": {}}
     key = ",".join(wanted)
     with _lock:
         hit = _cache.get(key)

@@ -186,6 +186,7 @@ class FakeQuote(SimpleNamespace):
 
 ENV = {
     "SHIOAJI_STOCK_FUTURES_ENABLED": "true",
+    "SHIOAJI_FUTURES_ENABLED": "true",   # 2026-12-11：永豐期貨總開關預設關；這裡測的是永豐股期服務本身
     "SHIOAJI_API_KEY": "fake-key",
     "SHIOAJI_SECRET_KEY": "fake-secret",
     "SHIOAJI_STOCK_FUTURES_POOL_SIZE": "2",

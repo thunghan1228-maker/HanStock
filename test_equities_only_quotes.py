@@ -66,7 +66,7 @@ class EquitiesOnlyQuotesTests(unittest.TestCase):
         self.assertEqual(broker.mock_calls, [])
         self.assertEqual(hub.mock_calls, [])
 
-    @patch.dict(os.environ, {"SHIOAJI_STOCK_FUTURES_ENABLED": "false"})
+    @patch.dict(os.environ, {"SHIOAJI_STOCK_FUTURES_ENABLED": "false", "SHIOAJI_FUTURES_ENABLED": "true"})   # 2026-12-11：永豐期貨總開關打開時的舊路徑
     def test_existing_market_index_chart_is_unaffected(self):
         clear_futures_bar_bootstrap_cache()
         broker = FakeService()
@@ -77,7 +77,7 @@ class EquitiesOnlyQuotesTests(unittest.TestCase):
         clear_futures_bar_bootstrap_cache()
 
 
-    @patch.dict(os.environ, {"SHIOAJI_STOCK_FUTURES_ENABLED": "false"})
+    @patch.dict(os.environ, {"SHIOAJI_STOCK_FUTURES_ENABLED": "false", "SHIOAJI_FUTURES_ENABLED": "true"})   # 2026-12-11：永豐期貨總開關打開時的舊路徑
     def test_index_page_stock_futures_history_only_when_allowed(self):
         """首頁的台積電期等三檔：功能關著時只查歷史 Kbars（allow_stock_history），不訂閱即時、也不碰股期服務。"""
         from types import SimpleNamespace

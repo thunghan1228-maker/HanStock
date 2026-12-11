@@ -332,14 +332,27 @@ def _post_json(url: str, body: dict[str, Any], timeout: int = 10) -> Any:
     import json
     import urllib.request
 
+    from txf_mis import read_json
+
+    # 2026-12-11：要 gzip（整類股期 934 KB → 81 KB），read_json 會解壓縮，沒壓縮的也照樣讀
     request = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), method="POST", headers={
-        "content-type": "application/json", "origin": "https://mis.taifex.com.tw", "referer": "https://mis.taifex.com.tw/futures/", "user-agent": "Mozilla/5.0"})
+        "content-type": "application/json", "origin": "https://mis.taifex.com.tw", "referer": "https://mis.taifex.com.tw/futures/", "user-agent": "Mozilla/5.0",
+        "accept-encoding": "gzip"})
     with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
-        return json.loads(response.read().decode("utf-8"))
+        return read_json(response)
+
+
+def _mis_kind(url: str, body: dict[str, Any]) -> Any:
+    """2026-12-11：跟 txf_mis 整類代打（cid＝ALL，自選股、股期看板都用）共用同一份快取，同一類不再各打一次期交所。
+    那邊只留每個商品近月那一列（期交所照到期月排；12-11 實測 4／5／8／9 四類都沒有排錯的），這裡再挑近月結果一樣。"""
+    from txf_mis import quote_list
+
+    return quote_list(str(body.get("MarketType") or "0"), "ALL", str(body.get("KindID") or ""))
 
 
 def parse_live(payload: Any, now: datetime | None = None) -> dict[str, dict[str, Any]]:
-    """{股期代號: 近月即時 {last, ref, diff, pct, volume, time, symbol}}；還沒成交的 last 是 None。"""
+    """{股期代號: 近月即時 {last, ref, diff, pct, volume, time, date, symbol}}；還沒成交的 last 是 None。
+    date＝期交所的 CDate（YYYY-MM-DD，2026-12-11 加：股期看板要完整的時間，收盤後那一列是哪一天的白天盤）。"""
     year_digit = (now or datetime.now(TW_TZ)).year % 10
     best: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
     for r in ((payload or {}).get("RtData") or {}).get("QuoteList") or [] if isinstance(payload, dict) else []:
@@ -354,10 +367,12 @@ def parse_live(payload: Any, now: datetime | None = None) -> dict[str, dict[str,
     out = {}
     for contract, (_key, r) in best.items():
         clock = str(r.get("CTime") or "").strip()
+        day = str(r.get("CDate") or "").strip()
         out[contract] = {
             "last": _float(r.get("CLastPrice")), "ref": _float(r.get("CRefPrice")), "diff": _float(r.get("CDiff")),
             "pct": _float(r.get("CDiffRate")), "volume": _int(r.get("CTotalVolume")),
             "time": f"{clock[:2]}:{clock[2:4]}:{clock[4:6]}" if re.fullmatch(r"\d{6}", clock) else None,
+            "date": f"{day[:4]}-{day[4:6]}-{day[6:]}" if re.fullmatch(r"\d{8}", day) else None,
             "symbol": str(r.get("SymbolID")),
         }
     return out
@@ -372,7 +387,7 @@ def live_payload(fetcher: Callable[[str, dict[str, Any]], Any] | None = None) ->
     for kind in LIVE_KINDS:
         body = {"MarketType": "0", "SymbolType": "F", "KindID": kind, "CID": "", "ExpireMonth": "", "RowSize": "全部", "PageNo": "", "SortColumn": "", "AscDesc": "A"}
         try:
-            quotes.update(parse_live((fetcher or _post_json)(LIVE_URL, body)))
+            quotes.update(parse_live((fetcher or _mis_kind)(LIVE_URL, body)))
         except Exception as error:  # noqa: BLE001
             errors.append(f"{kind}: {type(error).__name__}")
     if not quotes:
