@@ -3,6 +3,9 @@
 Shioaji 歷史 1 分 Kbars 負責補齊服務啟動前資料，MarketDataHub 的
 即時期貨 Tick 聚合負責目前 K 棒；同 timestamp 一律以即時資料覆蓋。
 期貨使用自己的日盤／夜盤時段，絕不套用股票 09:00～13:30 規則。
+
+2026-12-11：永豐期貨總開關（quote_features.shioaji_futures_enabled，預設關）關著時，get_resilient_futures_bars
+一律改給期交所 MIS 自己存的 1 分K（futures_mis_history），下面的永豐路徑完全不會走到。
 """
 
 from __future__ import annotations
@@ -669,7 +672,7 @@ def get_resilient_futures_bars(
     requested_code = str(futures_code).strip().upper()
     # Day-only contracts are stock futures in this API. Do not let old clients
     # consume broker history calls after the optional product is disabled.
-    from quote_features import STOCK_FUTURES_DISABLED_MESSAGE, stock_futures_enabled
+    from quote_features import STOCK_FUTURES_DISABLED_MESSAGE, shioaji_futures_enabled, stock_futures_enabled
 
     if not _has_night_session(requested_code) and not stock_futures_enabled() and not allow_stock_history:
         return {
@@ -678,6 +681,14 @@ def get_resilient_futures_bars(
             "requested_code": requested_code, "code": requested_code,
             "interval": interval, "bar_count": 0, "bars": [],
         }
+    if not shioaji_futures_enabled():
+        # 2026-12-11 使用者：期貨全部不走永豐（帳號期貨量少、永豐可能關期貨 API，每日查詢額度也快用完）→ 不管哪個代號
+        # （TXFR1／MXFR1／TMFR1／股期 R1、allow_stock_history、live_refresh 都一樣）都不碰 _resolve_contract、api.kbars、
+        # 當盤重抓、ensure_extra_futures_subscription，也不碰報價服務／Hub：改給期交所 MIS 自己存的 1 分K（同一個回應格式）。
+        from futures_mis_history import get_bars
+
+        return get_bars(requested_code, interval, history_days=history_days, live_refresh=live_refresh, now_ms=now_ms,
+                        monotonic_fn=monotonic_fn)
     now_value = now_ms if now_ms is not None else int(datetime.now(TW_TZ).timestamp() * 1000)
     current_window = _session_window(now_value, requested_code)
     default_days = 180 if interval == "1d" else 7

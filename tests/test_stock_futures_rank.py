@@ -147,14 +147,16 @@ class StockFuturesRankTests(unittest.TestCase):
         rows = {"RtData": {"QuoteList": [
             {"SymbolID": "CDF-S", "CLastPrice": "2000"},                                                      # 現貨那列不算
             {"SymbolID": "CDFA7-F", "CLastPrice": "1990", "CDiffRate": "-0.5", "CTime": "090000"},             # 2027/01
-            {"SymbolID": "CDFL6-F", "CLastPrice": "1981.00", "CRefPrice": "1996", "CDiff": "-15.00", "CDiffRate": "-0.75", "CTotalVolume": "1417", "CTime": "090133"},
+            {"SymbolID": "CDFL6-F", "CLastPrice": "1981.00", "CRefPrice": "1996", "CDiff": "-15.00", "CDiffRate": "-0.75", "CTotalVolume": "1417", "CTime": "090133",
+             "CDate": "20291123"},
             {"SymbolID": "QFFL6-F", "CLastPrice": "", "CRefPrice": "1996", "CDiffRate": "0.00", "CTotalVolume": "", "CTime": ""},   # 還沒成交
             {"SymbolID": "ZZFA0-F", "CLastPrice": "10", "CTime": "090000"}, {"SymbolID": "ZZFL9-F", "CLastPrice": "9", "CTime": "090000"},   # 跨十年
             {"SymbolID": "CDFL6/A7-F", "CLastPrice": "9"},                                                     # 價差不算
         ]}}
         got = module.parse_live(rows, now=datetime(2029, 11, 23, 9, 0, tzinfo=TW))
-        self.assertEqual(got["CDF"], {"last": 1981.0, "ref": 1996.0, "diff": -15.0, "pct": -0.75, "volume": 1417, "time": "09:01:33", "symbol": "CDFL6-F"})
-        self.assertEqual((got["QFF"]["last"], got["QFF"]["time"]), (None, None))
+        self.assertEqual(got["CDF"], {"last": 1981.0, "ref": 1996.0, "diff": -15.0, "pct": -0.75, "volume": 1417, "time": "09:01:33",
+                                      "date": "2029-11-23", "symbol": "CDFL6-F"})   # 2026-12-11：股期看板要完整時間（CDate）
+        self.assertEqual((got["QFF"]["last"], got["QFF"]["time"], got["QFF"]["date"]), (None, None, None))
         self.assertEqual(got["ZZF"]["symbol"], "ZZFL9-F")                       # 2029/12 比 2030/01 近
         self.assertEqual(module.parse_live({"oops": 1}), {})
 
@@ -176,6 +178,47 @@ class StockFuturesRankTests(unittest.TestCase):
             raise OSError("down")
         self.assertEqual(module.live_payload(down)["status"], "error")
         module._live_cache.update({"at": 0.0, "data": None})
+
+    def test_live_payload_default_shares_txf_mis_whole_kind_cache(self) -> None:
+        """2026-12-11：沒給 fetcher 就走 txf_mis 整類代打（cid＝ALL），跟自選股共用同一份快取，期交所少打一半。"""
+        import txf_mis
+
+        module._live_cache.update({"at": 0.0, "data": None})
+        calls = []
+
+        def quote_list(market, cid, kind=None):
+            calls.append((market, cid, kind))
+            return {"RtData": {"QuoteList": [{"SymbolID": "CDFL6-F", "CLastPrice": "2010", "CDiffRate": "0.1", "CTime": "134459", "CDate": "20261211"}]}}
+
+        with patch.object(txf_mis, "quote_list", quote_list):
+            data = module.live_payload()
+        self.assertEqual(calls, [("0", "ALL", k) for k in ("4", "5", "8", "9")])
+        self.assertEqual((data["quotes"]["CDF"]["date"], data["quotes"]["CDF"]["time"]), ("2026-12-11", "13:44:59"))
+        module._live_cache.update({"at": 0.0, "data": None})
+
+    def test_post_json_asks_for_gzip_and_decompresses(self) -> None:
+        import gzip
+        import io
+        import json
+
+        class Resp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        seen = []
+        body = {"RtCode": "0", "RtData": {"QuoteList": [{"SymbolID": "CDFL6-F"}]}}
+
+        def urlopen(request, timeout=0):
+            seen.append(request.get_header("Accept-encoding"))
+            return Resp(gzip.compress(json.dumps(body).encode("utf-8")) if len(seen) == 1 else json.dumps(body).encode("utf-8"))
+
+        with patch("urllib.request.urlopen", urlopen):
+            self.assertEqual(module._post_json(module.LIVE_URL, {"KindID": "4"}), body)   # gzip
+            self.assertEqual(module._post_json(module.LIVE_URL, {"KindID": "4"}), body)   # 沒壓縮也照讀
+        self.assertEqual(seen, ["gzip", "gzip"])
 
     def test_due(self) -> None:
         fri = lambda h, m: datetime(2026, 11, 20, h, m, tzinfo=TW)   # noqa: E731

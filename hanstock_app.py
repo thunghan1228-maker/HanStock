@@ -235,7 +235,9 @@ def get_hub_futures_bars(
     days: int = Query(default=5, ge=1, le=7),
     live: bool = Query(default=False),
 ) -> dict[str, Any]:
-    """live=1（只對台積電期、聯電期、台灣50期）：當盤用永豐 Kbars 每 60 秒重抓，含夜盤 17:25～05:00（期交所 MIS 擋後端時網站用）。"""
+    """live=1（只對台積電期、聯電期、台灣50期）：當盤用永豐 Kbars 每 60 秒重抓，含夜盤 17:25～05:00（期交所 MIS 擋後端時網站用）。
+    2026-12-11：SHIOAJI_FUTURES_ENABLED 沒打開（預設）時，不管哪個代號、allow_stock_history、live=1，
+    get_resilient_futures_bars 都在碰永豐之前就改給期交所 MIS 自己存的 1 分K（futures_mis_history，source＝taifex_mis_store）。"""
     code = str(futures_code).strip().upper()
     if code not in FUTURES_BAR_CODES and not _is_stock_futures_r1(code):
         raise HTTPException(status_code=422, detail=f"只支援 {', '.join(sorted(FUTURES_BAR_CODES))} 和其他股票期貨近月（兩個英文字母＋FR1）：{futures_code}")

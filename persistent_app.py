@@ -172,6 +172,9 @@ async def _persistent_lifespan(fastapi_app):
             from stock_futures_board import start_stock_futures_close_grabber
 
             start_stock_futures_close_grabber()  # 股期看板：收盤後、夜盤前自己抓幾次，記下 13:45 白天盤收盤那筆（2026-12-09）
+            from futures_mis_history import start_futures_history_collector
+
+            start_futures_history_collector()  # 期貨 1 分K（期交所 MIS）：13:47、05:02 收整盤存起來，啟動後先收一次——前幾天的 K 線不再查永豐 Kbars（2026-12-11）
             from macro_calendar import start_macro_calendar_collector
 
             start_macro_calendar_collector()  # 國際大事行事曆：TradingView 經濟日曆每小時更新公布值（2026-10-10 使用者）
@@ -1099,7 +1102,8 @@ def get_group_daily_changes_endpoint(days: int = Query(3, ge=1, le=10)) -> dict[
 @app.get("/api/hub/stock-futures-board")
 def get_stock_futures_board_endpoint() -> Any:
     """股票期貨價格板（2026-10-16 使用者：首頁「股票期貨排名(155)」照老師用股期價格算）：
-    族群裡有股期的標的各取標準型 R1 近月的成交價／漲跌幅，加台指期 R1；永豐 Snapshot 一次抓一批，不佔訂閱名額，60 秒快取。"""
+    族群裡有股期的標的各取標準型近月的成交價／漲跌幅，加台指期近月；60 秒快取。
+    2026-12-11 起全部用期交所 MIS（不碰永豐 Snapshot）；收盤後給白天盤收盤（session＝day-close）。"""
     from stock_futures_board import get_stock_futures_board
 
     try:
@@ -1826,7 +1830,12 @@ def get_eps_board(season: str | None = Query(None, pattern=r"^20[0-9]{2}Q[1-4]$"
 
 @app.get("/api/hub/sf-snapshots")
 def get_sf_snapshots_endpoint(cids: str = Query("")) -> Any:
-    """股期近月報價（永豐 Snapshot，2026-12-03 自選股放股期近月）：cids＝PJF,QFF,…（兩個英文字母＋F），各取近月連續合約 R1，一次一批，15 秒快取。"""
+    """股期近月報價（永豐 Snapshot，2026-12-03 自選股放股期近月）：cids＝PJF,QFF,…（兩個英文字母＋F），各取近月連續合約 R1，一次一批，15 秒快取。
+    2026-12-11：期貨不走永豐了（SHIOAJI_FUTURES_ENABLED 沒打開就回 410，連共享連線都不拿）；股期報價改用 /api/hub/txf-mis（cid＝ALL＋kind、TMF）。"""
+    from quote_features import SHIOAJI_FUTURES_DISABLED_MESSAGE, shioaji_futures_enabled
+
+    if not shioaji_futures_enabled():
+        return JSONResponse({"status": "disabled", "enabled": False, "reason": SHIOAJI_FUTURES_DISABLED_MESSAGE, "quotes": {}}, status_code=410)
     from stock_futures_snapshots import get_sf_snapshots
 
     try:
@@ -1840,7 +1849,7 @@ def get_sf_snapshots_endpoint(cids: str = Query("")) -> Any:
 @app.get("/api/hub/txf-mis")
 def get_txf_mis(market: str = Query("0"), cid: str = Query("TXF"), kind: str = Query("")) -> dict[str, Any]:
     """期交所 MIS 報價代打（tw-groups 的 Worker 直接打期交所被回 HTTP 520 時改走這裡）；原樣回期交所的 JSON。
-    cid＝TXF（臺指期）／CDF（台積電期）／CCF（聯電期）／NYF（台灣50ETF期），2026-11-30 首頁加後三個；
+    cid＝TXF（臺指期）／CDF（台積電期）／CCF（聯電期）／NYF（台灣50ETF期），2026-11-30 首頁加後三個；2026-12-11 加 TMF（微型臺指）、MXF（小型臺指）；
     2026-12-03 起其他股期（兩個英文字母＋F）也代打，kind＝4 股票期貨、5 ETF 期貨、8 小型股票期貨、9 小型 ETF 期貨；
     cid＝ALL＋kind：那一類全部股期、每個商品只回近月那一列（自選股一次拿幾十檔股期報價）。"""
     from fastapi import HTTPException
@@ -1866,6 +1875,14 @@ def get_txf_mis_chart(symbol: str = Query(...)) -> dict[str, Any]:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=502, detail=f"期交所 MIS 讀不到：{exc}") from exc
+
+
+@app.get("/api/hub/futures-mis-history/status")
+def get_futures_mis_history_status() -> dict[str, Any]:
+    """期貨 1 分K（期交所 MIS）收集狀態：要收哪些商品、上一次收的結果（2026-12-11）。"""
+    from futures_mis_history import collector_status
+
+    return {"status": "ok", **collector_status()}
 
 
 @app.get("/api/hub/obs-weekly")

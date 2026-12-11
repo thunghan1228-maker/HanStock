@@ -147,11 +147,14 @@ def has_stock_futures(code: str) -> bool:
 # ---------------------------------------------------------------------------
 # 股票期貨種類（2026-10-16 使用者：K 線圖要標「有股期」「有小型股期」）
 # 掃一遍永豐期貨合約，記下每檔標的有沒有標準型股期、小型股期；合約一天才變一次，幾小時掃一次就好。
+# 2026-12-11：期貨不走永豐了 → 改看期交所股票期貨標的清單（每口股數分標準型／小型），永豐期貨合約只在總開關打開時當備援。
 # ---------------------------------------------------------------------------
 FUTURES_KIND_REFRESH_SECONDS = max(600, int(os.getenv("HANSTOCK_FUTURES_KIND_SECONDS", "21600")))
 _futures_kinds: dict[str, dict[str, bool]] = {}
 _futures_kinds_status: dict[str, Any] = {"lastRunAt": None, "underlyings": 0, "mini": 0, "error": None}
 _futures_kinds_last_run: Optional[float] = None
+_futures_kinds_taifex_failed_at: float = float("-inf")
+FUTURES_KIND_TAIFEX_RETRY_SECONDS = 600
 
 
 def _is_mini_futures(contract: Any) -> bool:
@@ -180,39 +183,78 @@ def _iter_futures_contracts(futures: Any) -> Iterable[Any]:
     return out
 
 
-def refresh_futures_kinds(*, service: Any = None, force: bool = False) -> dict[str, Any]:
-    global _futures_kinds_last_run
+def _kinds_from_taifex(mapping: dict[str, dict[str, Any]]) -> dict[str, dict[str, bool]]:
+    """期交所股票期貨標的清單 {股期代號: {code, name, shares}}：每口 2000 股（ETF 10000 單位）＝標準型，100 股（小型 ETF 1000 單位）＝小型。"""
+    kinds: dict[str, dict[str, bool]] = {}
+    for info in (mapping or {}).values():
+        underlying = str((info or {}).get("code") or "").strip().upper()
+        shares = _int_or_none((info or {}).get("shares")) or 0
+        if not underlying or shares <= 0:
+            continue
+        entry = kinds.setdefault(underlying, {"regular": False, "mini": False})
+        entry["regular" if shares >= 2000 else "mini"] = True
+    return kinds
+
+
+def _kinds_from_shioaji(service: Any) -> tuple[dict[str, dict[str, bool]], Optional[str]]:
+    resolved_service = service if service is not None else _default_service()
+    api = getattr(resolved_service, "api", None)
+    futures = getattr(getattr(api, "Contracts", None), "Futures", None)
+    if futures is None:
+        return {}, "api 未登入或期貨合約還沒下載"
+    kinds: dict[str, dict[str, bool]] = {}
+    for contract in _iter_futures_contracts(futures):
+        underlying = str(getattr(contract, "underlying_code", "") or "").strip().upper()
+        if not underlying or not underlying[:4].isdigit():
+            continue   # 指數、商品期貨沒有股票標的
+        entry = kinds.setdefault(underlying, {"regular": False, "mini": False})
+        entry["mini" if _is_mini_futures(contract) else "regular"] = True
+    return kinds, (None if kinds else "期貨合約裡找不到股票期貨")
+
+
+def refresh_futures_kinds(*, service: Any = None, force: bool = False,
+                          taifex_contracts: Optional[Callable[[], dict[str, dict[str, Any]]]] = None) -> dict[str, Any]:
+    """2026-12-11：期貨不走永豐了 → 「有股期／有小型股期」改看期交所股票期貨標的清單（stock_futures_rank.contracts，12 小時快取）；
+    永豐期貨合約（api.Contracts.Futures）只在期交所讀不到、而且永豐期貨總開關打開（SHIOAJI_FUTURES_ENABLED）時才用。"""
+    global _futures_kinds_last_run, _futures_kinds_taifex_failed_at
     now = time.monotonic()
     if not force and _futures_kinds_last_run is not None and now - _futures_kinds_last_run < FUTURES_KIND_REFRESH_SECONDS:
         with _cache_lock:
             return dict(_futures_kinds_status)
-    status: dict[str, Any] = {"lastRunAt": datetime.now(TW_TZ).isoformat(timespec="seconds"), "underlyings": 0, "mini": 0, "error": None}
-    try:
-        resolved_service = service if service is not None else _default_service()
-        api = getattr(resolved_service, "api", None)
-        futures = getattr(getattr(api, "Contracts", None), "Futures", None)
-        if futures is None:
-            status["error"] = "api 未登入或期貨合約還沒下載"
-        else:
-            kinds: dict[str, dict[str, bool]] = {}
-            for contract in _iter_futures_contracts(futures):
-                underlying = str(getattr(contract, "underlying_code", "") or "").strip().upper()
-                if not underlying or not underlying[:4].isdigit():
-                    continue   # 指數、商品期貨沒有股票標的
-                entry = kinds.setdefault(underlying, {"regular": False, "mini": False})
-                entry["mini" if _is_mini_futures(contract) else "regular"] = True
-            if kinds:
-                _futures_kinds_last_run = now
-                status["underlyings"] = len(kinds)
-                status["mini"] = sum(1 for entry in kinds.values() if entry["mini"])
-                with _cache_lock:
-                    _futures_kinds.clear()
-                    _futures_kinds.update(kinds)
-            else:
-                status["error"] = "期貨合約裡找不到股票期貨"
-    except Exception as exc:  # noqa: BLE001
-        status["error"] = f"{type(exc).__name__}: {exc}"[:200]
-        logger.warning("[Eligibility] 股票期貨種類查詢失敗: %s", exc)
+    status: dict[str, Any] = {"lastRunAt": datetime.now(TW_TZ).isoformat(timespec="seconds"), "underlyings": 0, "mini": 0, "error": None,
+                              "source": None}
+    kinds: dict[str, dict[str, bool]] = {}
+    if not force and taifex_contracts is None and now - _futures_kinds_taifex_failed_at < FUTURES_KIND_TAIFEX_RETRY_SECONDS:
+        # 背景每分鐘跑一次；期交所那個網頁逾時 30 秒，抓不到 10 分鐘內不再試
+        status["error"] = "期交所股票期貨標的剛剛抓不到，稍後再試"
+    else:
+        try:
+            if taifex_contracts is None:
+                from stock_futures_rank import contracts as taifex_contracts  # noqa: N813
+            kinds = _kinds_from_taifex(taifex_contracts())
+            status["source"] = "taifex"
+            if not kinds:
+                status["error"] = "期交所股票期貨標的清單是空的"
+        except Exception as exc:  # noqa: BLE001
+            _futures_kinds_taifex_failed_at = now
+            status["error"] = f"期交所股票期貨標的抓不到：{type(exc).__name__}: {exc}"[:200]
+            logger.warning("[Eligibility] 期交所股票期貨標的抓不到: %s", exc)
+    if not kinds:
+        from quote_features import shioaji_futures_enabled
+
+        if shioaji_futures_enabled():
+            try:
+                kinds, error = _kinds_from_shioaji(service)
+                status.update({"error": error, "source": "shioaji"})
+            except Exception as exc:  # noqa: BLE001
+                status["error"] = f"{type(exc).__name__}: {exc}"[:200]
+                logger.warning("[Eligibility] 股票期貨種類查詢失敗: %s", exc)
+    if kinds:
+        _futures_kinds_last_run = now
+        status.update({"underlyings": len(kinds), "mini": sum(1 for entry in kinds.values() if entry["mini"]), "error": None})
+        with _cache_lock:
+            _futures_kinds.clear()
+            _futures_kinds.update(kinds)
     with _cache_lock:
         _futures_kinds_status.update(status)
         return dict(_futures_kinds_status)

@@ -34,6 +34,7 @@ class HistoryCacheTests(unittest.TestCase):
             stocks._store_entry('new', entry())
             self.assertNotIn('old', stocks._repair_targets)
 
+    @patch.dict('os.environ', {'SHIOAJI_FUTURES_ENABLED': 'true'})   # 2026-12-11：測的是永豐 Kbars 那條路（總開關預設關、會改走期交所 MIS）
     def test_new_futures_session_releases_old_contract_snapshot(self):
         futures.clear_futures_bar_bootstrap_cache()
         old_key = ('TXFR1', ts(8, 45) - 86400000, 7)

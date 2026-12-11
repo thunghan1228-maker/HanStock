@@ -10,6 +10,16 @@ import disposition_stocks as module
 import persistent_app
 
 TODAY = date(2026, 9, 22)
+_taifex_offline = patch("stock_futures_rank.contracts", side_effect=OSError("測試不連期交所"))
+
+
+def setUpModule():
+    # 2026-12-11：股期種類改看期交所標的清單（網路）；warm_trading_eligibility 的測試不要真的去連期交所
+    _taifex_offline.start()
+
+
+def tearDownModule():
+    _taifex_offline.stop()
 
 
 class ParsingTests(unittest.TestCase):

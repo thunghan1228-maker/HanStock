@@ -3,8 +3,17 @@
 老師的 155 在 08:45～09:00 股票還沒開盤就有漲跌（10/16 08:52 PCB +3.24%），所以用的是股票期貨本身的價格；
 空方線切在當下台指期漲跌附近（10/15 08:48 切在 -1.06% 和 -1.17% 之間，那天開盤前台指期約 -1.1%）。
 
-做法：族群（不算排名的除外）裡有股票期貨的標的，每檔取標準型股期 R1 近月合約，用永豐 Snapshot 一次抓一批成交價／漲跌幅，
-外加台指期 R1（收盤後給白天盤最後一筆，不給夜盤）；不佔即時訂閱名額（共享連線的訂閱幾乎被全市場現貨逐筆用滿）。快取 60 秒，老師的機器人也是幾分鐘才更新一次。
+做法：族群（不算排名的除外）裡有股票期貨的標的，每檔取標準型股期近月，一次抓一批成交價／漲跌幅，
+外加台指期近月（收盤後給白天盤最後一筆，不給夜盤）。快取 60 秒，老師的機器人也是幾分鐘才更新一次。
+
+2026-12-11 使用者：永豐可能因為這個帳號期貨成交量少，限制／關掉期貨行情 API，每日查詢額度也快用完（官方也不准拿 Snapshot 當即時報價輪詢）→
+改用期交所 MIS，完全不碰永豐：
+- 標的 → 股期代號：期交所「股票期貨標的」清單（stock_futures_rank.contracts()），每檔取標準型（每口 2000 股；ETF 10000 單位），
+  小型（100 股；小型 ETF 1000 單位）不算（台積電 2330 → CDF、不是 QFF；台灣50 0050 → NYF、不是 SRF）；清單也存進資料庫，期交所網站讀不到時用上一份。
+- 股期報價：期交所 MIS 整類（股票期貨、ETF 期貨…）日盤近月那一列（stock_futures_rank.live_payload，跟自選股共用快取）。
+- 台指期：MIS 臺指期日盤近月那一列（txf_mis.quote_list）。MIS 日盤那一列在收盤後（夜盤時間）就是白天盤收盤，標 day-close。
+- 2026-12-11 審查：MIS 擋 Railway（HTTP 520）時，MIS 沒給的股期／台指期改問台灣版 Yahoo 的期貨「近一」（W<商品代號>&、台指期 WTX&），
+  只收日盤時段的成交（Yahoo 夜盤時段給的是夜盤價，看板要白天盤）；兩邊都讀不到就給上一份好的看板（stale），不回 503。
 """
 
 from __future__ import annotations
@@ -18,15 +27,19 @@ from typing import Any, Callable, Iterable, Optional
 logger = logging.getLogger("hanstock.stock_futures_board")
 TW_TZ = timezone(timedelta(hours=8))
 CACHE_SECONDS = 60
-CONTRACT_RECHECK_SECONDS = 1800      # 近月合約半小時重查一次（換月）
-CONTRACT_FAIL_RETRY_SECONDS = 600    # 找不到合約的標的 10 分鐘內不重查
-SNAPSHOT_CHUNK = 200
 
 _lock = threading.Lock()
 _fetch_lock = threading.Lock()
-_cache: dict[str, Any] = {"at": 0.0, "value": None}
-_contracts: dict[str, tuple[Any, float]] = {}
-_contract_failures: dict[str, float] = {}
+# good＝上一份算成功的看板：MIS、Yahoo 都讀不到時給它（標 stale），不回 503；連上一份都沒有就記失敗時間，60 秒內不重算（2026-12-11 審查）
+_cache: dict[str, Any] = {"at": 0.0, "value": None, "good": None, "failedAt": float("-inf"), "error": ""}
+FAIL_BACKOFF_SECONDS = 60
+YAHOO_URL = "https://tw.stock.yahoo.com/_td-stock/api/resource/StockServices.stockList;symbols="
+YAHOO_CHUNK = 50               # Yahoo 一次超過 70 檔回 HTTP 400（tw-groups Worker 12-11 實測），每 50 檔一批
+YAHOO_TIMEOUT_SECONDS = 6
+_yahoo_state: dict[str, float] = {"failedAt": float("-inf")}
+SF_MAP_KEY = "sf_contract_map"   # 標的 → 標準型股期代號（2026-12-11：期交所網站讀不到時用上一份）
+_map_state: dict[str, Any] = {"map": None, "failedAt": float("-inf")}
+CONTRACT_MAP_RETRY_SECONDS = 600
 _tx_day: dict[str, Any] = {"quote": None, "loaded": False}   # 白天盤最後一筆台指期：收盤後（夜盤時間）空方線用它，老師收盤那份是照日盤收盤畫的
 TX_DAY_KEY = "tx_day_quote"   # 也存進資料庫：晚上重新部署、週末重啟後還拿得到白天盤收盤（2026-10-17）
 # 個股股期也一樣（2026-12-08 使用者對老師 19:56「收」的 155）：下午 3 點以後永豐 Snapshot 有幾檔的漲跌變成 0（國巨成交 6958 口還是 0.00%、
@@ -128,6 +141,10 @@ def _with_day_close(quotes: dict[str, Any], clock: datetime, mono: float) -> dic
         return quotes
     out = dict(quotes)
     for code, quote in _sf_day["quotes"].items():
+        live = out.get(code)
+        # 2026-12-11：MIS 日盤那一列收盤後就是白天盤收盤；比記下來的新（例：白天後端沒在跑、沒記到）就用 MIS 的，一樣舊就用記下來的
+        if live is not None and live.get("session") in ("day", "day-close") and str(live.get("time") or "") > str(quote.get("time") or ""):
+            continue
         out[code] = dict(quote, session="day-close")
     return out
 
@@ -196,177 +213,292 @@ def _quote_from_snapshot(snapshot: Any) -> Optional[dict[str, Any]]:
     }
 
 
-def _resolve(api: Any, code: str, resolver: Callable[[Any, str, str], Any], now: float) -> Any:
-    hit = _contracts.get(code)
-    if hit and now - hit[1] < CONTRACT_RECHECK_SECONDS:
-        return hit[0]
-    failed_at = _contract_failures.get(code)
-    if failed_at and now - failed_at < CONTRACT_FAIL_RETRY_SECONDS:
-        return None
-    try:
-        contract = resolver(api, code, "regular")
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("[Futures Board] %s 找不到股期近月合約：%s", code, exc)
-        _contract_failures[code] = now
-        return hit[0] if hit else None
-    _contracts[code] = (contract, now)
-    _contract_failures.pop(code, None)
-    return contract
-
-
-def _tx_contract(api: Any) -> Any:
-    """台指期近月（R1）：不同版本的 Shioaji 取法不一樣，一個一個試。"""
-    futures = getattr(getattr(api, "Contracts", None), "Futures", None)
-    if futures is None:
-        return None
-    for getter in (
-        lambda: futures.TXF.TXFR1,
-        lambda: futures.TXF["TXFR1"],
-        lambda: futures["TXFR1"],
-    ):
+def standard_contracts(mapping: dict[str, dict[str, Any]]) -> dict[str, str]:
+    """期交所股票期貨標的清單 {股期代號: {code, name, shares}} → {標的代號: 標準型股期代號}。
+    標準型＝每口 2000 股（ETF 期貨 10000 單位）；小型股期 100 股、小型 ETF 期貨 1000 單位不算（2026-12-11）。"""
+    best: dict[str, tuple[int, str]] = {}
+    for cid, info in (mapping or {}).items():
+        code = str((info or {}).get("code") or "").strip().upper()
         try:
-            contract = getter()
-        except Exception:  # noqa: BLE001
+            shares = int((info or {}).get("shares") or 0)
+        except (TypeError, ValueError):
+            shares = 0
+        if not code or shares < 2000:
             continue
-        if contract is not None:
-            return contract
-    return None
+        cid = str(cid).strip().upper()
+        current = best.get(code)
+        if current is None or shares > current[0] or (shares == current[0] and cid < current[1]):
+            best[code] = (shares, cid)
+    return {code: cid for code, (_shares, cid) in best.items()}
 
 
-def _pick_tx(quote: dict[str, Any]) -> dict[str, Any]:
-    """白天盤就記下來直接用；夜盤時間改給白天最後一筆（記憶體沒有就讀資料庫；都沒有才照樣給夜盤，標 session=night）。"""
-    if quote.get("session") == "day":
-        changed = (_tx_day.get("quote") or {}).get("time") != quote.get("time")
+def _contract_map(contracts_of: Optional[Callable[[], dict[str, dict[str, Any]]]] = None) -> dict[str, str]:
+    """標的 → 標準型股期代號；期交所網站讀不到時用記憶體／資料庫裡上一份（標的清單一天才變一次）。
+    讀不到 10 分鐘內不再試（那個網頁逾時 30 秒，不要每分鐘的看板都卡住）。"""
+    mapping: dict[str, str] = {}
+    if contracts_of is not None or time.monotonic() - _map_state.get("failedAt", float("-inf")) >= CONTRACT_MAP_RETRY_SECONDS:
+        if contracts_of is None:
+            from stock_futures_rank import contracts as contracts_of  # noqa: N813
+        try:
+            mapping = standard_contracts(contracts_of())
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[Futures Board] 期交所股票期貨標的清單抓不到：%s", exc)
+            _map_state["failedAt"] = time.monotonic()
+    if mapping:
+        if mapping != _map_state.get("map"):
+            _map_state["map"] = mapping
+            _save_meta(SF_MAP_KEY, mapping)
+        return mapping
+    if _map_state.get("map"):
+        return _map_state["map"]
+    saved = _load_meta(SF_MAP_KEY)
+    if isinstance(saved, dict) and saved:
+        _map_state["map"] = {str(k): str(v) for k, v in saved.items()}
+        return _map_state["map"]
+    raise RuntimeError("期交所股票期貨標的清單抓不到，也沒有上一份")
+
+
+def _quote_from_mis(entry: Optional[dict[str, Any]], clock: datetime) -> Optional[dict[str, Any]]:
+    """MIS 日盤近月那一列（stock_futures_rank.parse_live 的格式）→ 看板報價。
+    session：交易日 08:45～15:00、而且是今天的成交＝day；之外（收盤後到隔天開盤前、休市日）這一列就是白天盤收盤＝day-close。"""
+    from trading_days import is_trading_day
+
+    if not entry:
+        return None
+    last = _num(entry.get("last"))
+    if not last or last <= 0:
+        return None
+    ref = _num(entry.get("ref"))
+    change = _num(entry.get("diff"))
+    if change is None and ref:
+        change = round(last - ref, 4)
+    reference = ref if ref else (last - change if change is not None else None)
+    rate = _num(entry.get("pct"))
+    if rate is None and reference:
+        rate = (last / reference - 1) * 100
+    day, hms = str(entry.get("date") or ""), str(entry.get("time") or "")
+    stamp = f"{day}T{hms}+08:00" if len(day) == 10 and len(hms) == 8 else clock.isoformat(timespec="seconds")
+    hm = clock.strftime("%H:%M")
+    live_day = is_trading_day(clock) and SF_DAY_FROM <= hm < SF_DAY_UNTIL and day == clock.date().isoformat()
+    symbol = str(entry.get("symbol") or "")
+    return {
+        "price": last,
+        "change": change,
+        "changePct": round(rate, 3) if rate is not None else None,
+        "reference": reference,
+        "volume": _num(entry.get("volume")),
+        "time": stamp,
+        "session": "day" if live_day else "day-close",
+        "futuresCode": symbol[:-2] if symbol.endswith("-F") else symbol,
+        **({"source": entry["source"]} if entry.get("source") else {}),
+    }
+
+
+def _untraded_quote(entry: Optional[dict[str, Any]], clock: datetime) -> Optional[dict[str, Any]]:
+    """2026-12-11 審查：08:45 開盤後還沒成交的股期（MIS 05:00 就清掉日盤成交價）原本整檔沒報價，前端會改用現股漲跌、或整檔不算，
+    08:45～09:00 的 155 名次跟原本不一樣。原本永豐 Snapshot 給的是昨天最後一筆，前端照 2026-10-22 的規則（時間不是今天）當 0.00%。
+    → 白天盤時間（交易日 08:45～15:00）MIS 有這一列、有參考價、還沒成交的：給參考價、漲跌 0、時間＝前一個交易日收盤，前端一樣當 0.00%。
+    白天盤時間以外不給（收盤後用記下來的白天盤收盤，這筆不能蓋掉它）。"""
+    from trading_days import is_trading_day, previous_trading_day
+
+    if not entry or _num(entry.get("last")):
+        return None
+    ref = _num(entry.get("ref"))
+    hm = clock.strftime("%H:%M")
+    if not ref or ref <= 0 or not (is_trading_day(clock) and SF_DAY_FROM <= hm < SF_DAY_UNTIL):
+        return None
+    symbol = str(entry.get("symbol") or "")
+    return {
+        "price": ref, "change": 0.0, "changePct": 0.0, "reference": ref, "volume": 0.0,
+        "time": f"{previous_trading_day(clock).isoformat()}T13:45:00+08:00", "session": "day-close",
+        "futuresCode": symbol[:-2] if symbol.endswith("-F") else symbol, "untraded": True,
+    }
+
+
+def yahoo_symbol(cid: str) -> str:
+    """商品代號 → 台灣版 Yahoo 期貨「近一」代號（跟 tw-groups Worker 的 yahooFutSym 一樣）：台指期 WTX&、小台 WMT&、微台 WTM&、股期 W<商品代號>&。"""
+    cid = str(cid or "").strip().upper()
+    return {"TXF": "WTX&", "MXF": "WMT&", "TMF": "WTM&"}.get(cid, "W" + cid + "&")
+
+
+def _yahoo_num(value: Any) -> Optional[float]:
+    raw = value.get("raw") if isinstance(value, dict) else value
+    if raw is None or str(raw).strip() in ("", "-"):
+        return None
+    return _num(str(raw).replace(",", ""))
+
+
+def parse_yahoo(rows: Any, cid_of_symbol: dict[str, str], clock: datetime) -> dict[str, dict[str, Any]]:
+    """Yahoo StockServices.stockList → {商品代號: 跟 stock_futures_rank.parse_live 一樣的格式}，_quote_from_mis 直接用。
+    只收日盤時段（台北 08:00～14:00）的最新成交：Yahoo 只給最新那一盤，夜盤時段給的是夜盤價，看板要的是白天盤；
+    量不給（Yahoo 日盤時段的量含前一晚夜盤，不是日盤那一盤的）；時間在未來的不要（Yahoo 夜盤日期會往後挪）。"""
+    out: dict[str, dict[str, Any]] = {}
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict):
+            continue
+        cid = cid_of_symbol.get(str(row.get("symbol") or ""))
+        price = _yahoo_num(row.get("price"))
+        try:
+            stamp = datetime.fromisoformat(str(row.get("regularMarketTime") or "").replace("Z", "+00:00")).astimezone(TW_TZ)
+        except ValueError:
+            continue
+        if not cid or not price or price <= 0 or stamp > clock + timedelta(minutes=2) or not ("08:00" <= stamp.strftime("%H:%M") < "14:00"):
+            continue
+        ref = _yahoo_num(row.get("regularMarketPreviousClose"))
+        change = _yahoo_num(row.get("change"))
+        out[cid] = {
+            "last": price, "ref": ref, "diff": change if change is not None else (round(price - ref, 4) if ref else None), "pct": None,
+            "volume": None, "time": stamp.strftime("%H:%M:%S"), "date": stamp.date().isoformat(), "symbol": cid, "source": "yahoo",
+        }
+    return out
+
+
+def _yahoo_quotes(cids: Iterable[str], clock: datetime) -> dict[str, dict[str, Any]]:
+    """MIS 讀不到／沒給的股期、台指期問台灣版 Yahoo（非官方介面，實測是即時價），每 50 檔一批；讀不到 60 秒內不再問。全部失敗丟例外。"""
+    import urllib.parse
+    import urllib.request
+
+    from txf_mis import read_json
+
+    wanted = sorted({str(c).strip().upper() for c in cids if c})
+    if not wanted:
+        return {}
+    if time.monotonic() - _yahoo_state["failedAt"] < FAIL_BACKOFF_SECONDS:
+        raise RuntimeError("Yahoo 期貨報價剛剛讀不到，60 秒內不再問")
+    cid_of_symbol = {yahoo_symbol(cid): cid for cid in wanted}
+    symbols = sorted(cid_of_symbol)
+    out: dict[str, dict[str, Any]] = {}
+    for start in range(0, len(symbols), YAHOO_CHUNK):
+        chunk = symbols[start:start + YAHOO_CHUNK]
+        request = urllib.request.Request(YAHOO_URL + ",".join(urllib.parse.quote(s, safe="") for s in chunk),
+                                         headers={"user-agent": "Mozilla/5.0", "accept": "application/json", "accept-encoding": "gzip"})
+        try:
+            with urllib.request.urlopen(request, timeout=YAHOO_TIMEOUT_SECONDS) as response:  # noqa: S310
+                out.update(parse_yahoo(read_json(response), cid_of_symbol, clock))
+        except Exception as exc:  # noqa: BLE001
+            _yahoo_state["failedAt"] = time.monotonic()
+            logger.warning("[Futures Board] Yahoo 期貨報價讀不到：%s", exc)
+            if not out:
+                raise
+            break   # 前面那幾批有拿到就先用；後面的這次不問了
+    return out
+
+
+def _live_quotes() -> dict[str, dict[str, Any]]:
+    """期交所 MIS 全部股期（4 股票期貨、5 ETF 期貨、8／9 小型）日盤近月；15 秒快取、跟自選股的整類代打共用。"""
+    from stock_futures_rank import live_payload
+
+    data = live_payload()
+    if data.get("status") != "ok":
+        raise RuntimeError(str(data.get("message") or "期交所股期報價抓不到"))
+    return data.get("quotes") or {}
+
+
+def _tx_live() -> Optional[dict[str, Any]]:
+    """台指期日盤近月那一列（MIS getQuoteList CID=TXF，4 秒快取、跟首頁台指期代打共用）。"""
+    from stock_futures_rank import parse_live
+    from txf_mis import quote_list
+
+    return parse_live(quote_list("0", "TXF")).get("TXF")
+
+
+def _pick_tx(quote: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    """白天盤就記下來直接用；夜盤時間改給白天最後一筆。
+    2026-12-11 改 MIS：收盤後 MIS 日盤那一列就是白天盤收盤（標 day-close），比記下來的新就記下來、用它；
+    抓不到才給記下來的（記憶體沒有就讀資料庫），都沒有回 None。"""
+    if _tx_day.get("quote") is None and not _tx_day.get("loaded"):
+        _tx_day.update({"quote": _load_tx_day(), "loaded": True})
+    saved = _tx_day.get("quote")
+    if quote is not None and quote.get("session") in ("day", "day-close"):
+        if saved and quote.get("session") == "day-close" and str(saved.get("time") or "") > str(quote.get("time") or ""):
+            return dict(saved, session="day-close")
+        changed = (saved or {}).get("time") != quote.get("time") or (saved or {}).get("price") != quote.get("price")
         _tx_day.update({"quote": dict(quote), "loaded": True})
         if changed:
             _save_tx_day(quote)
         return quote
-    if _tx_day.get("quote") is None and not _tx_day.get("loaded"):
-        _tx_day.update({"quote": _load_tx_day(), "loaded": True})
-    saved = _tx_day.get("quote")
     if saved:
         return dict(saved, session="day-close")
     return quote
 
 
-def _match_snapshot(snapshots: list[Any], chunk: list[tuple[str, Any]], index: int, contract: Any) -> Any:
-    by_code = {str(getattr(s, "code", "") or "").strip().upper(): s for s in snapshots}
-    snap = (by_code.get(str(getattr(contract, "code", "") or "").strip().upper())
-            or by_code.get(str(getattr(contract, "target_code", "") or "").strip().upper()))
-    if snap is None and len(snapshots) == len(chunk):
-        snap = snapshots[index]
-    return snap
-
-
-def _product_ids(contract: Any) -> list[str]:
-    """合約代號 → 股期商品代號（兩個英文字母＋F，例 FTFR1／FTFL6 → FTF）。"""
-    out: list[str] = []
-    for raw in (getattr(contract, "code", ""), getattr(contract, "target_code", "")):
-        code = str(raw or "").strip().upper()
-        for cid in (code[:3], code[:2] + "F"):
-            if len(cid) == 3 and cid[:2].isalpha() and cid[2] == "F" and cid not in out:
-                out.append(cid)
-    return out
-
-
-def _fallback_quotes(api: Any, missing: dict[str, Any], lookup: Callable[[Any, str], Any]) -> dict[str, Any]:
-    """2026-12-09：華通、威剛、碩禾、富采、信昌電、元晶用 futures_by_underlying 找到的合約抓不到 Snapshot，
-    用商品代號近月（FTFR1…，跟自選股的股期報價同一條路）卻抓得到 → 沒報價的用商品代號再抓一次。"""
-    pairs: list[tuple[str, Any]] = []
-    for code, contract in missing.items():
-        for cid in _product_ids(contract):
-            try:
-                alt = lookup(api, cid + "R1")
-            except Exception:  # noqa: BLE001
-                alt = None
-            if alt is not None:
-                pairs.append((code, alt))
-                break
-    out: dict[str, Any] = {}
-    if not pairs:
-        return out
-    try:
-        snapshots = list(api.snapshots([contract for _code, contract in pairs]) or [])
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("[Futures Board] 補抓 Snapshot 失敗：%s", exc)
-        return out
-    for index, (code, contract) in enumerate(pairs):
-        snap = _match_snapshot(snapshots, pairs, index, contract)
-        quote = _quote_from_snapshot(snap) if snap is not None else None
-        if quote is not None:
-            quote["futuresCode"] = str(getattr(contract, "target_code", "") or getattr(contract, "code", "") or "")
-            out[code] = quote
-    return out
-
-
 def compute_board(
-    api: Any,
     codes: Iterable[str],
     *,
-    resolver: Optional[Callable[[Any, str, str], Any]] = None,
-    lookup: Optional[Callable[[Any, str], Any]] = None,
+    contracts_of: Optional[Callable[[], dict[str, dict[str, Any]]]] = None,
+    live_quotes: Optional[Callable[[], dict[str, dict[str, Any]]]] = None,
+    tx_live: Optional[Callable[[], Optional[dict[str, Any]]]] = None,
+    yahoo_quotes: Optional[Callable[[Iterable[str], datetime], dict[str, dict[str, Any]]]] = None,
     now: Optional[float] = None,
 ) -> dict[str, Any]:
-    if resolver is None:
-        from stock_futures_service import resolve_front_month_contract as resolver  # noqa: N813
+    """2026-12-11：全部用期交所 MIS（不碰永豐），MIS 沒給的問 Yahoo。payload 形狀照舊：status、requested、resolved、count、noQuote、quotes、tx、generatedAt。"""
     now = time.time() if now is None else now
+    clock = datetime.fromtimestamp(now, TW_TZ)
     wanted = [str(c).strip().upper() for c in codes]
-    contract_of: dict[str, Any] = {}
-    for code in wanted:
-        contract = _resolve(api, code, resolver, now)
-        if contract is not None:
-            contract_of[code] = contract
-    tx = _tx_contract(api)
+    mapping = _contract_map(contracts_of)
+    cid_of = {code: mapping[code] for code in wanted if code in mapping}
 
-    pairs: list[tuple[str, Any]] = list(contract_of.items())
-    if tx is not None:
-        pairs.append(("__TX__", tx))
+    errors: list[str] = []
+    try:
+        live = (live_quotes or _live_quotes)()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[Futures Board] 期交所股期報價失敗：%s", exc)
+        errors.append(f"quotes: {type(exc).__name__}: {exc}"[:200])
+        live = None
     quotes: dict[str, Any] = {}
-    tx_quote = None
-    failed_chunks = 0
-    for start in range(0, len(pairs), SNAPSHOT_CHUNK):
-        chunk = pairs[start:start + SNAPSHOT_CHUNK]
+    for code, cid in cid_of.items():
+        entry = (live or {}).get(cid)
+        quote = _quote_from_mis(entry, clock) or _untraded_quote(entry, clock)
+        if quote is not None:
+            quotes[code] = quote
+    try:
+        tx_entry = (tx_live or _tx_live)()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[Futures Board] 期交所台指期報價失敗：%s", exc)
+        errors.append(f"tx: {type(exc).__name__}: {exc}"[:200])
+        tx_entry = None
+    # 2026-12-11 審查：MIS 整個讀不到、或沒有那一列的，改問 Yahoo（MIS 有那一列、只是還沒成交的不問：上面已經給 0%／收盤後用記下來的）
+    missing = {code: cid for code, cid in cid_of.items() if code not in quotes and cid not in (live or {})}
+    yahoo_used = 0
+    if missing or tx_entry is None:
         try:
-            snapshots = list(api.snapshots([contract for _code, contract in chunk]) or [])
+            yahoo = (yahoo_quotes or _yahoo_quotes)(sorted(set(missing.values()) | ({"TXF"} if tx_entry is None else set())), clock)
         except Exception as exc:  # noqa: BLE001
-            logger.warning("[Futures Board] Snapshot 失敗：%s", exc)
-            failed_chunks += 1
-            continue
-        for index, (code, contract) in enumerate(chunk):
-            snap = _match_snapshot(snapshots, chunk, index, contract)
-            quote = _quote_from_snapshot(snap) if snap is not None else None
-            if quote is None:
-                continue
-            if code == "__TX__":
-                tx_quote = _pick_tx(quote)
-            else:
-                quote["futuresCode"] = str(getattr(contract, "target_code", "") or getattr(contract, "code", "") or "")
+            errors.append(f"yahoo: {type(exc).__name__}: {exc}"[:200])
+            yahoo = {}
+        for code, cid in missing.items():
+            quote = _quote_from_mis(yahoo.get(cid), clock)
+            if quote is not None:
                 quotes[code] = quote
-    if pairs and failed_chunks * SNAPSHOT_CHUNK >= len(pairs):
-        raise RuntimeError("股期 Snapshot 全部失敗")
-    missing = {code: contract for code, contract in contract_of.items() if code not in quotes}
-    if missing:
-        if lookup is None:
-            from futures_bar_bootstrap import _lookup_api_contract as lookup  # noqa: N813
-        quotes.update(_fallback_quotes(api, missing, lookup))
-    no_quote = {code: str(getattr(contract, "code", "") or "") for code, contract in contract_of.items() if code not in quotes}
-    if no_quote:
-        logger.info("[Futures Board] 有合約、沒報價：%s", no_quote)
-    quotes = _with_day_close(quotes, datetime.fromtimestamp(now, TW_TZ), time.monotonic())
+                yahoo_used += 1
+        if tx_entry is None and yahoo.get("TXF"):
+            tx_entry = yahoo["TXF"]
+            yahoo_used += 1
+    tx_quote = _pick_tx(_quote_from_mis(tx_entry, clock))
+    no_quote = {code: cid for code, cid in cid_of.items() if code not in quotes}
+    if no_quote and live is not None:
+        logger.info("[Futures Board] 有股期、沒報價：%s", no_quote)
+    quotes = _with_day_close(quotes, clock, time.monotonic())
+    if live is None and not quotes:
+        raise RuntimeError("期交所股期報價全部抓不到：" + "; ".join(errors))
     return {
         "status": "ok",
         "requested": len(wanted),
-        "resolved": len(contract_of),
+        "resolved": len(cid_of),
         "count": len(quotes),
-        "noQuote": no_quote,   # 找得到合約、白天抓不到報價的（合約代號），之後查問題用
+        "noQuote": no_quote,   # 有標準型股期、抓不到報價的（股期代號），之後查問題用
         "quotes": quotes,
         "tx": tx_quote,
+        "source": "taifex_mis",
+        **({"yahoo": yahoo_used} if yahoo_used else {}),   # 幾筆是 Yahoo 補的（那幾筆 quote 也有 source＝yahoo）
+        **({"errors": errors} if errors else {}),
         "generatedAt": datetime.now(TW_TZ).isoformat(timespec="seconds"),
     }
 
 
 # 2026-12-09：白天盤收盤那筆是「有人來問看板」時順便記的——13:40 之後沒人問，13:40～13:45 的成交（例 亞光期 13:42 114）就沒記到，
 # 收盤後顯示成 0%。所以收盤後、15:00 夜盤開始前，後端自己抓幾次，把 13:45 收盤那筆記下來（也存進資料庫）。
+# 2026-12-11：看板改期交所 MIS 後，這裡抓的也是 MIS（get_stock_futures_board → compute_board），不碰永豐。
 SF_CLOSE_GRABS = ("13:46", "13:52", "14:30", "14:56")
 _grab_state: dict[str, Any] = {"running": False, "done": set()}
 
@@ -407,19 +539,45 @@ def start_stock_futures_close_grabber() -> bool:
     return True
 
 
+def _recent_failure(now_mono: float) -> Optional[str]:
+    """沒有上一份可給、剛剛又算失敗：60 秒內直接丟同一個錯（不要每個請求都再打一輪期交所／Yahoo）。"""
+    if _cache["value"] is None and now_mono - _cache["failedAt"] < FAIL_BACKOFF_SECONDS:
+        return str(_cache["error"] or "股期看板剛剛算不出來")
+    return None
+
+
 def get_stock_futures_board() -> dict[str, Any]:
     now_mono = time.monotonic()
     with _lock:
         if _cache["value"] is not None and now_mono - _cache["at"] < CACHE_SECONDS:
             return _cache["value"]
+        failed = _recent_failure(now_mono)
+    if failed:
+        raise RuntimeError(failed)
     with _fetch_lock:   # 同時好幾個請求只抓一次
         with _lock:
             if _cache["value"] is not None and time.monotonic() - _cache["at"] < CACHE_SECONDS:
                 return _cache["value"]
-        from stock_futures_service import get_stock_futures_quote_service
-
-        api = get_stock_futures_quote_service().snapshot_api()
-        value = compute_board(api, board_underlyings())
+            failed = _recent_failure(time.monotonic())
+        if failed:
+            raise RuntimeError(failed)
+        # 2026-12-11：期交所 MIS，不再拿永豐共享連線（snapshot_api）抓股期 Snapshot
+        try:
+            value = compute_board(board_underlyings())
+        except Exception as exc:
+            # 2026-12-11 審查：MIS、Yahoo 都讀不到 → 給上一份好的（stale＝True，generatedAt 是那一份算的時間），一樣快取 60 秒；
+            # 連上一份都沒有才往上丟（端點回 503），記下失敗時間，60 秒內不重算
+            with _lock:
+                good = _cache["good"]
+                if good is None:
+                    _cache.update({"failedAt": time.monotonic(), "error": f"{type(exc).__name__}: {exc}"[:300]})
+            if good is None:
+                raise
+            logger.warning("[Futures Board] 這次算不出來，先給上一份（%s）：%s", good.get("generatedAt"), exc)
+            value = dict(good, stale=True, staleError=f"{type(exc).__name__}: {exc}"[:200])
+        else:
+            with _lock:
+                _cache["good"] = value
         with _lock:
             _cache.update({"at": time.monotonic(), "value": value})
         return value

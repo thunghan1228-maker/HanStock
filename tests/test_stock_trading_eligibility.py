@@ -3,6 +3,17 @@ from unittest.mock import patch
 
 import stock_trading_eligibility as module
 
+_taifex_offline = patch("stock_futures_rank.contracts", side_effect=OSError("測試不連期交所"))
+
+
+def setUpModule():
+    # 2026-12-11：股期種類改看期交所標的清單（網路）；warm_trading_eligibility 的測試不要真的去連期交所
+    _taifex_offline.start()
+
+
+def tearDownModule():
+    _taifex_offline.stop()
+
 
 class FakeContract:
     def __init__(self, margin_trading_balance=1, short_selling_balance=1, day_trade="Yes"):
@@ -493,14 +504,45 @@ class FuturesKindsTests(unittest.TestCase):
 
         return SimpleNamespace(category=category, name=name, underlying_code=underlying, unit=unit)
 
+    @staticmethod
+    def _taifex_down():
+        raise OSError("taifex down")
+
+    def test_marks_kinds_from_taifex_list_without_shioaji(self):
+        """2026-12-11：期貨不走永豐 → 看期交所股票期貨標的清單（每口 2000 股／ETF 10000＝標準型，100／1000＝小型），不碰永豐期貨合約。"""
+        from types import SimpleNamespace
+
+        class Exploding:
+            @property
+            def Contracts(self):  # noqa: N802
+                raise AssertionError("不可以讀永豐期貨合約")
+
+        mapping = {
+            "CDF": {"code": "2330", "shares": 2000}, "QFF": {"code": "2330", "shares": 100}, "DHF": {"code": "2317", "shares": 2000},
+            "UOF": {"code": "1303", "shares": 100}, "NYF": {"code": "0050", "shares": 10000}, "SRF": {"code": "0050", "shares": 1000},
+        }
+        status = module.refresh_futures_kinds(service=SimpleNamespace(api=Exploding()), force=True, taifex_contracts=lambda: mapping)
+        self.assertEqual((status["error"], status["source"], status["underlyings"], status["mini"]), (None, "taifex", 4, 3))
+        self.assertEqual(module.stock_futures_kinds("2330"), {"regular": True, "mini": True})
+        self.assertEqual(module.stock_futures_kinds("2317"), {"regular": True, "mini": False})
+        self.assertEqual(module.stock_futures_kinds("1303"), {"regular": False, "mini": True})
+        self.assertEqual(module.stock_futures_kinds("0050"), {"regular": True, "mini": True})
+        self.assertEqual(module.stock_futures_kinds("1101"), {"regular": False, "mini": False})
+
     def test_marks_regular_and_mini_stock_futures(self):
+        """期交所讀不到、而且永豐期貨總開關打開時，才退回永豐期貨合約。"""
+        import os
+        from unittest.mock import patch
+
         service = self._service([
             self._contract("CDF", "台積電期貨", "2330"), self._contract("QFF", "小型台積電期貨", "2330"),
             self._contract("DHF", "鴻海期貨", "2317"), self._contract("XYZ", "某股期", "1303", unit=100),
             self._contract("TXF", "臺股期貨", ""), self._contract("MXF", "小型臺指", "#001"),
         ])
-        status = module.refresh_futures_kinds(service=service, force=True)
+        with patch.dict(os.environ, {"SHIOAJI_FUTURES_ENABLED": "true"}):
+            status = module.refresh_futures_kinds(service=service, force=True, taifex_contracts=self._taifex_down)
         self.assertIsNone(status["error"])
+        self.assertEqual(status["source"], "shioaji")
         self.assertEqual(status["underlyings"], 3)
         self.assertEqual(status["mini"], 2)
         self.assertEqual(module.stock_futures_kinds("2330"), {"regular": True, "mini": True})
@@ -509,10 +551,16 @@ class FuturesKindsTests(unittest.TestCase):
         self.assertEqual(module.stock_futures_kinds("1101"), {"regular": False, "mini": False})
 
     def test_unknown_until_contracts_scanned(self):
+        import os
         from types import SimpleNamespace
+        from unittest.mock import patch
 
         self.assertIsNone(module.stock_futures_kinds("2330"))
-        status = module.refresh_futures_kinds(service=SimpleNamespace(api=None), force=True)
+        with patch.dict(os.environ, {"SHIOAJI_FUTURES_ENABLED": "false"}):
+            status = module.refresh_futures_kinds(service=SimpleNamespace(api=None), force=True, taifex_contracts=self._taifex_down)
+        self.assertIn("期交所", status["error"])                                     # 永豐期貨關著：不退回永豐
+        with patch.dict(os.environ, {"SHIOAJI_FUTURES_ENABLED": "true"}):
+            status = module.refresh_futures_kinds(service=SimpleNamespace(api=None), force=True, taifex_contracts=self._taifex_down)
         self.assertIn("未登入", status["error"])
         self.assertIsNone(module.stock_futures_kinds("2330"))
 

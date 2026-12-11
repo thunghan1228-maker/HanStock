@@ -1,9 +1,10 @@
-"""股票期貨價格板（首頁股票期貨排名(155) 用）。"""
+"""股票期貨價格板（首頁股票期貨排名(155) 用）。2026-12-11 起全部用期交所 MIS，不碰永豐。"""
 
 from __future__ import annotations
 
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -11,25 +12,35 @@ from unittest.mock import patch
 import database
 import stock_futures_board as module
 
-
-class FakeFutures:
-    def __init__(self, tx):
-        self.TXF = SimpleNamespace(TXFR1=tx)
-
-
-class FakeApi:
-    def __init__(self, snaps, tx=None):
-        self._snaps = snaps
-        self.calls = []
-        self.Contracts = SimpleNamespace(Futures=FakeFutures(tx))
-
-    def snapshots(self, contracts):
-        self.calls.append([c.code for c in contracts])
-        return [self._snaps[c.code] for c in contracts if c.code in self._snaps]
+# 期交所股票期貨標的清單（stock_futures_rank.contracts() 的格式）：標準型 2000 股／ETF 10000 單位，小型 100 股／小型 ETF 1000 單位
+CONTRACTS = {
+    "CDF": {"code": "2330", "name": "台積電", "shares": 2000}, "QFF": {"code": "2330", "name": "台積電", "shares": 100},
+    "NYF": {"code": "0050", "name": "元大台灣50", "shares": 10000}, "SRF": {"code": "0050", "name": "元大台灣50", "shares": 1000},
+    "DHF": {"code": "2317", "name": "鴻海", "shares": 2000}, "LXF": {"code": "2327", "name": "國巨", "shares": 2000},
+    "VRF": {"code": "6442", "name": "光聖", "shares": 2000}, "UOF": {"code": "1303", "name": "南亞", "shares": 100},
+}
 
 
-def contract(code, target):
-    return SimpleNamespace(code=code, target_code=target)
+def at(day: int, h: int, m: int) -> float:
+    return datetime(2026, 12, day, h, m, tzinfo=module.TW_TZ).timestamp()
+
+
+def live(cid: str, last, ref, pct, date="2026-12-11", time="13:44:59", diff=None, month="L6"):
+    """stock_futures_rank.parse_live 的格式（MIS 日盤近月那一列）。"""
+    return {"last": last, "ref": ref, "diff": diff if diff is not None else (round(last - ref, 2) if last and ref else None), "pct": pct,
+            "volume": 100, "time": time, "date": date, "symbol": f"{cid}{month}-F"}
+
+
+def board(codes, quotes, tx=None, now=None, contracts=None, yahoo=None):
+    return module.compute_board(codes, contracts_of=lambda: CONTRACTS if contracts is None else contracts,
+                                live_quotes=lambda: quotes, tx_live=lambda: tx, now=now,
+                                **({"yahoo_quotes": yahoo} if yahoo is not None else {}))
+
+
+def yahoo_row(symbol, price, prev, when, change=None):
+    """台灣版 Yahoo StockServices.stockList 的一列（12-11 實測的格式：數字是 {raw, fmt}、時間是 UTC）。"""
+    return {"symbol": symbol, "price": {"raw": str(price), "fmt": f"{price:,}"}, "change": {"raw": str(change if change is not None else round(price - prev, 2))},
+            "regularMarketPreviousClose": {"raw": str(prev)}, "regularMarketTime": when, "volume": "16878"}
 
 
 class StockFuturesBoardTests(unittest.TestCase):
@@ -37,70 +48,196 @@ class StockFuturesBoardTests(unittest.TestCase):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.db_patch = patch.object(database, "DATABASE_PATH", Path(self.temp_dir.name) / "test.db")
         self.db_patch.start()
-        module._contracts.clear()
-        module._contract_failures.clear()
-        module._cache.update({"at": 0.0, "value": None})
+        module._map_state.update({"map": None, "failedAt": float("-inf")})
+        module._cache.update({"at": 0.0, "value": None, "good": None, "failedAt": float("-inf"), "error": ""})
         module._tx_day.update({"quote": None, "loaded": False})
         module._sf_day.update({"date": None, "quotes": {}, "loaded": False, "savedAt": float("-inf")})
+        module._yahoo_state["failedAt"] = float("-inf")
+        # 預設 Yahoo 什麼都沒有（測試不能真的連網路）；要 Yahoo 的測試自己給 yahoo=
+        self.yahoo_calls: list[list[str]] = []
+        self.real_yahoo = module._yahoo_quotes
+        self.yahoo_patch = patch.object(module, "_yahoo_quotes", lambda cids, clock: self.yahoo_calls.append(list(cids)) or {})
+        self.yahoo_patch.start()
 
     def tearDown(self) -> None:
+        self.yahoo_patch.stop()
         self.db_patch.stop()
         self.temp_dir.cleanup()
 
-    def test_snapshot_prices_and_tx(self) -> None:
-        contracts = {"2330": contract("CDFR1", "CDFK6"), "2317": contract("DHFR1", "DHFK6")}
-        tx = contract("TXFR1", "TXFK6")
-        snaps = {
-            "CDFR1": SimpleNamespace(code="CDFR1", close=1515.0, change_price=15.0, change_rate=1.0, total_volume=1200, ts=1792119000000000000),
-            "DHFR1": SimpleNamespace(code="DHFR1", close=200.0, change_price=-4.0, change_rate=None, total_volume=50, ts=0),
-            "TXFR1": SimpleNamespace(code="TXFR1", close=23000.0, change_price=-230.0, change_rate=-0.99, total_volume=1, ts=0),
+    def test_standard_contracts_skip_minis(self) -> None:
+        mapping = module.standard_contracts(CONTRACTS)
+        self.assertEqual(mapping["2330"], "CDF")          # 不是小型台積電期 QFF
+        self.assertEqual(mapping["0050"], "NYF")          # 不是小型台灣50期 SRF
+        self.assertNotIn("1303", mapping)                 # 只有小型股期的不算
+        self.assertEqual(module.standard_contracts({"XXF": {"code": "9999", "shares": None}}), {})
+
+    def test_mis_prices_and_tx(self) -> None:
+        quotes = {
+            "CDF": live("CDF", 2010.0, 2008.0, 0.1, time="10:00:01"), "QFF": live("QFF", 2018.0, 2008.0, 0.5, time="10:00:01"),
+            "NYF": live("NYF", 86.15, 85.85, 0.35, time="09:59:58"), "SRF": live("SRF", 86.5, 85.85, 0.76, time="09:59:58"),
+            "LXF": live("LXF", 360.0, 362.5, None, diff=-2.5, time="09:58:00"),
         }
-        api = FakeApi(snaps, tx=tx)
-
-        def resolver(_api, code, _mode):
-            if code not in contracts:
-                raise ValueError("無股期")
-            return contracts[code]
-
-        out = module.compute_board(api, ["2330", "2317", "1101"], resolver=resolver, now=1000.0)
-        self.assertEqual(out["status"], "ok")
-        self.assertEqual(out["requested"], 3)
-        self.assertEqual(out["resolved"], 2)
-        self.assertEqual(out["quotes"]["2330"]["changePct"], 1.0)
-        self.assertEqual(out["quotes"]["2330"]["futuresCode"], "CDFK6")
-        self.assertAlmostEqual(out["quotes"]["2317"]["changePct"], -1.961, places=3)   # 沒給漲跌幅就用參考價算
-        self.assertEqual(out["tx"]["changePct"], -0.99)
+        tx = live("TXF", 36554.0, 38968.0, -6.19, time="10:00:02")
+        out = board(["2330", "0050", "2327", "2317", "1101"], quotes, tx, now=at(11, 10, 0))
+        self.assertEqual((out["status"], out["requested"], out["resolved"], out["count"]), ("ok", 5, 4, 3))
+        cdf = out["quotes"]["2330"]
+        self.assertEqual((cdf["price"], cdf["changePct"], cdf["futuresCode"], cdf["session"]), (2010.0, 0.1, "CDFL6", "day"))
+        self.assertEqual(cdf["time"], "2026-12-11T10:00:01+08:00")                     # 完整時間：前端拿前 10 個字比日期
+        self.assertEqual(out["quotes"]["0050"]["futuresCode"], "NYFL6")                # 標準型，不是 SRF
+        self.assertAlmostEqual(out["quotes"]["2327"]["changePct"], -0.69, places=2)    # 沒給漲跌幅就用參考價算
+        self.assertEqual(out["noQuote"], {"2317": "DHF"})                              # 有股期、MIS 沒那一列
         self.assertNotIn("1101", out["quotes"])
-        self.assertEqual(len(api.calls), 1)                                            # 一批抓完
+        self.assertEqual((out["tx"]["price"], out["tx"]["change"], out["tx"]["changePct"], out["tx"]["session"]), (36554.0, -2414.0, -6.19, "day"))
+        self.assertEqual(out["tx"]["time"], "2026-12-11T10:00:02+08:00")
+        self.assertEqual(out["source"], "taifex_mis")
 
-    def test_missing_snapshot_falls_back_to_product_r1(self) -> None:
-        # 2026-12-09：華通等幾檔 futures_by_underlying 給的合約抓不到 Snapshot，用商品代號 FTFR1 補抓
-        contracts = {"2313": contract("FT1R1", "FT1L6"), "2330": contract("CDFR1", "CDFL6"), "3714": contract("QB1R1", "QB1L6")}
-        snaps = {
-            "CDFR1": SimpleNamespace(code="CDFR1", close=1515.0, change_price=15.0, change_rate=1.0, total_volume=1200, ts=0),
-            "FTFL6": SimpleNamespace(code="FTFL6", close=214.0, change_price=-9.5, change_rate=-4.25, total_volume=3434, ts=0),
-        }
+    def test_not_traded_yet_counts_as_zero(self) -> None:
+        """2026-12-11 審查：08:45 開盤後還沒成交的股期（MIS 05:00 清掉日盤成交價）：給參考價、漲跌 0、時間＝前一個交易日，
+        前端照 2026-10-22 的規則當 0.00%（原本永豐 Snapshot 給昨天最後一筆也是這樣），不能整檔沒報價（前端會改用現股、或整檔不算）。"""
+        untraded = {"CDF": live("CDF", None, 2008.0, 0.0, time=None)}
+        out = board(["2330"], untraded, None, now=at(11, 8, 46))
+        q = out["quotes"]["2330"]
+        self.assertEqual((q["price"], q["change"], q["changePct"], q["untraded"]), (2008.0, 0.0, 0.0, True))
+        self.assertEqual(q["time"][:10], "2026-12-10")                                   # 前一個交易日：前端當 0.00%
+        self.assertEqual((out["noQuote"], out["tx"]), ({}, None))
+        self.assertEqual(module._sf_day["quotes"], {})                                   # 不是今天的成交，不記成白天盤
+        self.assertEqual(self.yahoo_calls, [["TXF"]])                                    # MIS 有那一列就不問 Yahoo（台指期這次沒給才問）
+        self.assertEqual(board(["2330"], untraded, None, now=at(11, 7, 0))["quotes"], {})   # 白天盤時間以外不給（收盤後用記下來的收盤）
+        self.assertEqual(board(["2330"], untraded, None, now=at(14, 8, 46))["quotes"]["2330"]["time"][:10], "2026-12-11")   # 星期一：上星期五
 
-        class Api(FakeApi):
-            def snapshots(self, contracts):
-                self.calls.append([c.code for c in contracts])
-                return [self._snaps[k] for c in contracts for k in (c.code, c.target_code) if k in self._snaps][:len(contracts)]
+    def test_mis_blocked_falls_back_to_yahoo(self) -> None:
+        """2026-12-11 審查：期交所擋 Railway（HTTP 520）時，MIS 沒給的股期、台指期問台灣版 Yahoo，不能整個 503。"""
+        def down():
+            raise OSError("HTTP Error 520")
 
-        api = Api(snaps)
-        looked = []
+        asked: list[list[str]] = []
 
-        def lookup(_api, code):
-            looked.append(code)
-            return {"FTFR1": contract("FTFR1", "FTFL6")}.get(code)
+        def yahoo(cids, clock):
+            asked.append(list(cids))
+            rows = [yahoo_row("WCDF&", 2026, 2008, "2026-12-11T02:00:01Z"), yahoo_row("WTX&", 36700, 36522, "2026-12-11T02:00:02Z"),
+                    yahoo_row("WLXF&", 330.5, 367, "2026-12-10T05:42:00Z")]                                   # 國巨期 Yahoo 最新是昨天：不是今天的
+            return module.parse_yahoo(rows, {module.yahoo_symbol(c): c for c in cids}, clock)
 
-        out = module.compute_board(api, ["2313", "2330", "3714"], resolver=lambda a, c, m: contracts[c], lookup=lookup, now=1000.0)
-        self.assertEqual(out["quotes"]["2313"]["changePct"], -4.25)
-        self.assertEqual(out["quotes"]["2313"]["futuresCode"], "FTFL6")
-        self.assertEqual(out["quotes"]["2330"]["changePct"], 1.0)
-        self.assertNotIn("3714", out["quotes"])                     # 兩條路都抓不到
-        self.assertEqual(out["noQuote"], {"3714": "QB1R1"})
-        self.assertIn("FTFR1", looked)
-        self.assertNotIn("CDFR1", looked)                           # 有報價的不用補抓
+        out = module.compute_board(["2330", "2327"], contracts_of=lambda: CONTRACTS, live_quotes=down, tx_live=down, yahoo_quotes=yahoo, now=at(11, 10, 0))
+        self.assertEqual(asked, [["CDF", "LXF", "TXF"]])
+        cdf = out["quotes"]["2330"]
+        self.assertEqual((cdf["price"], cdf["change"], cdf["session"], cdf["source"], cdf["time"]), (2026.0, 18.0, "day", "yahoo", "2026-12-11T10:00:01+08:00"))
+        self.assertAlmostEqual(cdf["changePct"], 0.896, places=3)
+        self.assertIsNone(cdf["volume"])                                                 # Yahoo 日盤時段的量含前一晚夜盤，不給
+        self.assertEqual(out["quotes"]["2327"]["session"], "day-close")
+        self.assertEqual((out["tx"]["price"], out["tx"]["change"], out["tx"]["session"]), (36700.0, 178.0, "day"))
+        self.assertEqual((out["status"], out["yahoo"], len(out["errors"])), ("ok", 3, 2))
+        self.assertIn("2330", module._sf_day["quotes"])                                  # Yahoo 的今天日盤一樣記下來，收盤後用
+
+    def test_mis_partial_only_missing_go_to_yahoo(self) -> None:
+        asked: list[list[str]] = []
+        quotes = {"CDF": live("CDF", 2010.0, 2008.0, 0.1, time="10:00:01")}               # 鴻海期（DHF）MIS 沒那一列
+        board(["2330", "2317"], quotes, live("TXF", 36554.0, 38968.0, -6.19, time="10:00:02"), now=at(11, 10, 0),
+              yahoo=lambda cids, clock: asked.append(list(cids)) or {})
+        self.assertEqual(asked, [["DHF"]])
+
+    def test_parse_yahoo_only_day_session(self) -> None:
+        """Yahoo 只給最新那一盤：夜盤時段的是夜盤價（看板要白天盤）不收；時間在未來的（Yahoo 夜盤日期往後挪）不收；名單外的不收。"""
+        clock = datetime(2026, 12, 11, 19, 54, tzinfo=module.TW_TZ)
+        rows = [yahoo_row("WTX&", 36995, 36522, "2026-12-11T11:54:16Z"),                 # 19:54 夜盤：不收
+                yahoo_row("WLXF&", 330.5, 367, "2026-12-11T05:42:00Z", change=-36.5),     # 13:42 白天盤（國巨期沒有夜盤）
+                yahoo_row("WCDF&", 2026, 2008, "2026-12-12T02:00:00Z"),                   # 明天：不收
+                yahoo_row("WZZF&", 10, 9, "2026-12-11T05:00:00Z"), "bad", {"symbol": "WCCF&", "price": {"raw": "-"}}]
+        out = module.parse_yahoo(rows, {module.yahoo_symbol(c): c for c in ("TXF", "LXF", "CDF", "CCF")}, clock)
+        self.assertEqual(list(out), ["LXF"])
+        self.assertEqual(out["LXF"], {"last": 330.5, "ref": 367.0, "diff": -36.5, "pct": None, "volume": None, "time": "13:42:00",
+                                      "date": "2026-12-11", "symbol": "LXF", "source": "yahoo"})
+        self.assertEqual([module.yahoo_symbol(c) for c in ("TXF", "MXF", "tmf", "CDF")], ["WTX&", "WMT&", "WTM&", "WCDF&"])
+
+    def test_yahoo_requests_in_chunks_and_backs_off(self) -> None:
+        import gzip
+        import io
+        import json
+
+        urls: list[str] = []
+
+        class Resp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def ok(request, timeout=0):
+            urls.append(request.full_url)
+            self.assertEqual(request.get_header("Accept-encoding"), "gzip")
+            return Resp(gzip.compress(json.dumps([yahoo_row("WCDF&", 2026, 2008, "2026-12-11T02:00:01Z")]).encode("utf-8")))
+
+        cids = ["TXF"] + [f"{chr(65 + i // 26)}{chr(65 + i % 26)}F" for i in range(119)]
+        clock = datetime(2026, 12, 11, 10, 0, 5, tzinfo=module.TW_TZ)
+        with patch("urllib.request.urlopen", ok):
+            out = self.real_yahoo(cids, clock)
+        self.assertEqual(len(urls), 3)                                                   # 120 檔：每 50 檔一批（Yahoo 超過 70 檔回 400）
+        self.assertTrue(urls[-1].endswith(",WTX%26"))                                    # & 要編碼（W<商品代號>&）
+        self.assertEqual(out["CDF"]["last"], 2026.0)
+
+        def blocked(request, timeout=0):
+            urls.append(request.full_url)
+            raise OSError("timeout")
+
+        urls.clear()
+        with patch("urllib.request.urlopen", blocked):
+            with self.assertRaises(OSError):
+                self.real_yahoo(["CDF"], clock)
+            with self.assertRaises(RuntimeError):
+                self.real_yahoo(["CDF"], clock)                                          # 60 秒內不再問
+        self.assertEqual(len(urls), 1)
+
+    def test_stale_board_instead_of_503(self) -> None:
+        """2026-12-11 審查：MIS、Yahoo 都讀不到：給上一份好的看板（stale），60 秒內不重算；連上一份都沒有才往上丟（503），也 60 秒內不重算。"""
+        calls: list[int] = []
+        results: list = [RuntimeError("期交所股期報價全部抓不到"), {"status": "ok", "quotes": {"2330": {"price": 1.0}}, "tx": None, "generatedAt": "2026-12-11T10:00:00+08:00"},
+                         RuntimeError("期交所股期報價全部抓不到")]
+
+        def compute(_codes):
+            calls.append(1)
+            result = results[len(calls) - 1]
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        with patch.object(module, "compute_board", compute), patch.object(module, "board_underlyings", lambda: ["2330"]):
+            for _ in range(2):
+                with self.assertRaises(RuntimeError):
+                    module.get_stock_futures_board()
+            self.assertEqual(len(calls), 1)                                              # 沒有上一份：失敗後 60 秒內不重算
+            module._cache["failedAt"] -= module.FAIL_BACKOFF_SECONDS + 1
+            self.assertNotIn("stale", module.get_stock_futures_board())
+            module._cache["at"] -= module.CACHE_SECONDS + 1                              # 快取過期
+            stale = module.get_stock_futures_board()
+            self.assertEqual((stale["status"], stale["stale"], stale["quotes"]["2330"]["price"], stale["generatedAt"]),
+                             ("ok", True, 1.0, "2026-12-11T10:00:00+08:00"))
+            self.assertIn("全部抓不到", stale["staleError"])
+            self.assertIs(module.get_stock_futures_board(), stale)                       # 一樣快取 60 秒
+        self.assertEqual(len(calls), 3)
+
+    def test_never_touches_shioaji(self) -> None:
+        """2026-12-11：看板整條路（標的清單、股期、台指期、收盤抓取）都不能碰永豐（股期共享連線、Snapshot、期貨合約）。"""
+        import stock_futures_rank
+        import stock_futures_service
+        import txf_mis
+
+        def boom(*_a, **_k):
+            raise AssertionError("不可以碰永豐")
+
+        mis_tx = {"RtData": {"QuoteList": [{"SymbolID": "TXFL6-F", "CLastPrice": "36554.00", "CRefPrice": "38968.00", "CDiff": "-2414.00",
+                                             "CDiffRate": "-6.19", "CTime": "134500", "CDate": "20261211"}]}}
+        payload = {"status": "ok", "quotes": {"CDF": live("CDF", 2010.0, 2008.0, 0.1)}}
+        with patch.object(stock_futures_service, "get_stock_futures_quote_service", boom), \
+                patch.object(stock_futures_service, "resolve_front_month_contract", boom), \
+                patch("futures_bar_bootstrap._lookup_api_contract", boom), \
+                patch.object(stock_futures_rank, "contracts", lambda fetcher=None: CONTRACTS), \
+                patch.object(stock_futures_rank, "live_payload", lambda fetcher=None: payload), \
+                patch.object(txf_mis, "quote_list", lambda market, cid="TXF", kind=None: mis_tx), \
+                patch.object(module, "board_underlyings", lambda: ["2330"]):
+            out = module.get_stock_futures_board()
+        self.assertEqual(out["quotes"]["2330"]["price"], 2010.0)
+        self.assertEqual(out["tx"]["price"], 36554.0)
 
     def test_close_grab_schedule(self) -> None:
         from datetime import datetime
@@ -113,78 +250,102 @@ class StockFuturesBoardTests(unittest.TestCase):
         self.assertIsNone(module._due_grab(at(15, 0), set()))                         # 15:00 夜盤開始就不抓（會抓到夜盤的）
         self.assertEqual(module._due_grab(at(14, 57), {"2026-12-08 14:56", "2026-12-09 13:46", "2026-12-09 13:52", "2026-12-09 14:30"}), "2026-12-09 14:56")
 
-    def test_contract_cache_and_failure_backoff(self) -> None:
+    def test_contract_map_falls_back_to_last_good_copy(self) -> None:
+        """期交所標的清單網頁讀不到：用記憶體裡上一份；重新部署（記憶體清空）讀資料庫那份；都沒有才算失敗。"""
+        quotes = {"CDF": live("CDF", 2010.0, 2008.0, 0.1, time="10:00:01")}
+        board(["2330"], quotes, now=at(11, 10, 0))
+
+        def down():
+            raise OSError("taifex down")
+
+        out = module.compute_board(["2330"], contracts_of=down, live_quotes=lambda: quotes, tx_live=lambda: None, now=at(11, 10, 1))
+        self.assertEqual(out["quotes"]["2330"]["futuresCode"], "CDFL6")
+        module._map_state.update({"map": None, "failedAt": float("-inf")})
+        out = module.compute_board(["2330"], contracts_of=down, live_quotes=lambda: quotes, tx_live=lambda: None, now=at(11, 10, 2))
+        self.assertEqual(out["resolved"], 1)                                            # 資料庫那份
+        with database.get_connection() as connection:
+            connection.execute("DELETE FROM stock_futures_board_meta")
+        module._map_state.update({"map": None, "failedAt": float("-inf")})
+        with self.assertRaises(RuntimeError):
+            module.compute_board(["2330"], contracts_of=down, live_quotes=lambda: quotes, tx_live=lambda: None, now=at(11, 10, 3))
+
+    def test_contract_list_failure_backs_off(self) -> None:
+        """標的清單網頁逾時 30 秒：抓不到 10 分鐘內不再試（看板每分鐘算一次，不要每次都卡住）。"""
+        import stock_futures_rank
+
         calls = []
 
-        def resolver(_api, code, _mode):
-            calls.append(code)
-            if code == "9999":
-                raise ValueError("無股期")
-            return contract(code + "R1", code + "K6")
+        def down(fetcher=None):
+            calls.append(1)
+            raise OSError("timeout")
 
-        api = FakeApi({})
-        module.compute_board(api, ["2330", "9999"], resolver=resolver, now=1000.0)
-        module.compute_board(api, ["2330", "9999"], resolver=resolver, now=1100.0)
-        self.assertEqual(calls, ["2330", "9999"])                                       # 近月合約、找不到的都先記住
-        module.compute_board(api, ["2330", "9999"], resolver=resolver, now=1000.0 + module.CONTRACT_RECHECK_SECONDS + 1)
-        self.assertEqual(calls, ["2330", "9999", "2330", "9999"])
+        board(["2330"], {"CDF": live("CDF", 2010.0, 2008.0, 0.1)}, now=at(11, 10, 0))   # 先有一份好的
+        with patch.object(stock_futures_rank, "contracts", down):
+            for minute in (1, 2, 3):
+                module.compute_board(["2330"], live_quotes=lambda: {}, tx_live=lambda: None, now=at(11, 19, minute))
+        self.assertEqual(len(calls), 1)
 
-    def test_all_snapshots_fail_raises(self) -> None:
-        class BadApi(FakeApi):
-            def snapshots(self, contracts):
-                raise RuntimeError("down")
+    def test_all_mis_fail_raises_but_after_hours_keeps_day_close(self) -> None:
+        def down():
+            raise OSError("MIS blocked")
 
         with self.assertRaises(RuntimeError):
-            module.compute_board(BadApi({}), ["2330"], resolver=lambda a, c, m: contract("CDFR1", "CDFK6"), now=1.0)
+            module.compute_board(["2330"], contracts_of=lambda: CONTRACTS, live_quotes=down, tx_live=down, now=at(11, 10, 0))
+        board(["2330"], {"CDF": live("CDF", 2010.0, 2008.0, 0.1)}, live("TXF", 36554.0, 38968.0, -6.19, time="13:45:00"), now=at(11, 13, 46))
+        out = module.compute_board(["2330"], contracts_of=lambda: CONTRACTS, live_quotes=down, tx_live=down, now=at(11, 20, 0))
+        self.assertEqual((out["quotes"]["2330"]["price"], out["quotes"]["2330"]["session"]), (2010.0, "day-close"))
+        self.assertEqual((out["tx"]["price"], out["tx"]["session"]), (36554.0, "day-close"))
+        self.assertEqual(len(out["errors"]), 2)
 
     def test_underlyings_only_ranked_groups_with_futures(self) -> None:
         groups = {"半導體": [("2330", "台積電"), ("1101", "台泥")], "金融股": [("2886", "兆豐金")], "股期標的": [("2454", "聯發科")]}
         with patch("stock_groups.STOCK_GROUPS", groups), patch("stock_trading_eligibility.has_stock_futures", lambda c: c in {"2330", "2886", "2454"}):
             self.assertEqual(module.board_underlyings(), ["2330"])
 
-    def test_snapshot_time_is_local_and_tx_uses_day_close_after_hours(self) -> None:
-        local_ns = lambda h, m: int((__import__("datetime").datetime(2026, 10, 16, h, m, tzinfo=__import__("datetime").timezone.utc)).timestamp() * 1e9)  # noqa: E731
-        tx = contract("TXFR1", "TXFK6")
-        day = {"TXFR1": SimpleNamespace(code="TXFR1", close=47284.0, change_price=800.0, change_rate=1.72, total_volume=1, ts=local_ns(13, 44))}
-        out = module.compute_board(FakeApi(day, tx=tx), [], resolver=lambda *a: None, now=1.0)
-        self.assertEqual(out["tx"]["time"], "2026-10-16T13:44:00+08:00")   # 不多加 8 小時
-        self.assertEqual(out["tx"]["session"], "day")
-        night = {"TXFR1": SimpleNamespace(code="TXFR1", close=46793.0, change_price=-491.0, change_rate=-1.04, total_volume=1, ts=local_ns(22, 5))}
-        out = module.compute_board(FakeApi(night, tx=tx), [], resolver=lambda *a: None, now=2.0)
-        self.assertEqual(out["tx"]["changePct"], 1.72)                       # 收盤後空方線用白天盤收盤
-        self.assertEqual(out["tx"]["session"], "day-close")
-        module._tx_day.update({"quote": None, "loaded": False})              # 晚上重新部署：記憶體清空
-        out = module.compute_board(FakeApi(night, tx=tx), [], resolver=lambda *a: None, now=3.0)
-        self.assertEqual((out["tx"]["changePct"], out["tx"]["session"]), (1.72, "day-close"))   # 從資料庫讀回白天盤收盤
+    def test_tx_after_hours_is_day_close(self) -> None:
+        """MIS 日盤那一列收盤後（夜盤時間）就是白天盤收盤：bot 72 標「白天盤收盤」（session＝day-close）；MIS 讀不到給記下來的（重新部署讀資料庫）。"""
+        def down():
+            raise OSError("MIS blocked")
+
+        close = live("TXF", 36554.0, 38968.0, -6.19, time="13:45:00")
+        out = board([], {}, close, now=at(11, 13, 50))
+        self.assertEqual((out["tx"]["time"], out["tx"]["session"]), ("2026-12-11T13:45:00+08:00", "day"))   # 13:45～15:00 照舊標白天盤
+        out = board([], {}, close, now=at(11, 19, 30))
+        self.assertEqual((out["tx"]["changePct"], out["tx"]["session"]), (-6.19, "day-close"))              # 夜盤時間：白天盤收盤
+        module._tx_day.update({"quote": None, "loaded": False})                                            # 晚上重新部署：記憶體清空
+        out = module.compute_board([], contracts_of=lambda: CONTRACTS, live_quotes=lambda: {}, tx_live=down, now=at(11, 20, 0))
+        self.assertEqual((out["tx"]["price"], out["tx"]["session"]), (36554.0, "day-close"))                # 從資料庫讀回白天盤收盤
+        stale = live("TXF", 38968.0, 38000.0, 2.55, date="2026-12-10", time="13:45:00")                     # MIS 還是前一天那份
+        out = board([], {}, stale, now=at(11, 21, 0))
+        self.assertEqual(out["tx"]["price"], 36554.0)                                                       # 記下來的比較新
+        out = board([], {}, live("TXF", 36700.0, 36554.0, 0.4, date="2026-12-12", time="08:30:00"), now=at(12, 8, 30))
+        self.assertEqual((out["tx"]["price"], out["tx"]["session"]), (36700.0, "day-close"))                # 星期六：不是交易日，不算白天盤
         with database.get_connection() as connection:
             connection.execute("DELETE FROM stock_futures_board_meta")
         module._tx_day.update({"quote": None, "loaded": False})
-        out = module.compute_board(FakeApi(night, tx=tx), [], resolver=lambda *a: None, now=4.0)
-        self.assertEqual(out["tx"]["session"], "night")                      # 都沒記到白天盤就照樣給夜盤、標出來
+        out = module.compute_board([], contracts_of=lambda: CONTRACTS, live_quotes=lambda: {}, tx_live=down, now=at(12, 9, 0))
+        self.assertIsNone(out["tx"])                                                                       # 都沒有就不給
 
     def test_stock_futures_keep_the_day_close_after_three_pm(self) -> None:
-        """2026-12-08：下午 3 點以後有幾檔漲跌變成 0、有幾檔整個沒回——收盤後給白天盤收盤那筆（晚上重新部署也讀得回來）。"""
-        from datetime import datetime as dt, timezone as tz
-        local_ns = lambda d, h, m: int(dt(2026, 12, d, h, m, tzinfo=tz.utc).timestamp() * 1e9)   # noqa: E731
-        at = lambda d, h, m: dt(2026, 12, d, h, m, tzinfo=module.TW_TZ).timestamp()            # noqa: E731
-        contracts = {"2327": contract("LXFR1", "LXFL6"), "6442": contract("VRFR1", "VRFL6")}
-        resolver = lambda _api, code, _mode: contracts[code]                                       # noqa: E731
-        day = {"LXFR1": SimpleNamespace(code="LXFR1", close=357.5, change_price=-2.5, change_rate=-0.69, total_volume=6958, ts=local_ns(8, 13, 42)),
-               "VRFR1": SimpleNamespace(code="VRFR1", close=995.0, change_price=-5.0, change_rate=-0.5, total_volume=80, ts=local_ns(8, 13, 44))}
-        out = module.compute_board(FakeApi(day), ["2327", "6442"], resolver=resolver, now=at(8, 13, 46))
-        self.assertEqual(out["quotes"]["2327"]["changePct"], -0.69)
-        evening = {"LXFR1": SimpleNamespace(code="LXFR1", close=357.5, change_price=0.0, change_rate=0.0, total_volume=6958, ts=local_ns(8, 13, 42)),
-                   "VRFR1": SimpleNamespace(code="VRFR1", close=0.0, change_price=0.0, change_rate=0.0, total_volume=0, ts=local_ns(8, 13, 44))}
-        out = module.compute_board(FakeApi(evening), ["2327", "6442"], resolver=resolver, now=at(8, 19, 56))
+        """2026-12-08：收盤後給白天盤收盤那筆（晚上重新部署也讀得回來）；2026-12-11 改 MIS 後，MIS 日盤那一列比記下來的新就用 MIS 的。"""
+        day = {"LXF": live("LXF", 357.5, 360.0, -0.69, date="2026-12-08", time="13:42:00"),
+               "VRF": live("VRF", 995.0, 1000.0, -0.5, date="2026-12-08", time="13:44:00")}
+        out = board(["2327", "6442"], day, now=at(8, 13, 46))
+        self.assertEqual((out["quotes"]["2327"]["changePct"], out["quotes"]["2327"]["session"]), (-0.69, "day"))
+        evening = {"LXF": live("LXF", 357.5, 357.5, 0.0, date="2026-12-08", time="13:42:00")}             # 一樣時間、漲跌變 0；光聖整個沒回
+        out = board(["2327", "6442"], evening, now=at(8, 19, 56))
         self.assertEqual((out["quotes"]["2327"]["changePct"], out["quotes"]["2327"]["session"]), (-0.69, "day-close"))
         self.assertEqual(out["quotes"]["6442"]["changePct"], -0.5)                         # 晚上整個沒回的也補回來
         self.assertEqual(out["count"], 2)
         module._sf_day.update({"date": None, "quotes": {}, "loaded": False})              # 晚上重新部署：記憶體清空
-        out = module.compute_board(FakeApi(evening), ["2327", "6442"], resolver=resolver, now=at(8, 20, 30))
+        out = board(["2327", "6442"], {}, now=at(8, 20, 30))
         self.assertEqual(out["quotes"]["6442"]["changePct"], -0.5)                         # 從資料庫讀回白天盤收盤
-        nxt = {"LXFR1": SimpleNamespace(code="LXFR1", close=360.0, change_price=2.5, change_rate=0.7, total_volume=10, ts=local_ns(9, 8, 50)),
-               "VRFR1": SimpleNamespace(code="VRFR1", close=1000.0, change_price=5.0, change_rate=0.5, total_volume=3, ts=local_ns(9, 8, 50))}
-        out = module.compute_board(FakeApi(nxt), ["2327", "6442"], resolver=resolver, now=at(9, 8, 51))
+        newer = {"LXF": live("LXF", 362.0, 357.5, 1.26, date="2026-12-09", time="13:44:59")}   # 12/09 白天後端沒在跑、沒記到
+        out = board(["2327", "6442"], newer, now=at(9, 19, 0))
+        self.assertEqual((out["quotes"]["2327"]["changePct"], out["quotes"]["2327"]["session"]), (1.26, "day-close"))
+        self.assertEqual(out["quotes"]["6442"]["time"], "2026-12-08T13:44:00+08:00")      # MIS 沒有的照樣給記下來的
+        nxt = {"LXF": live("LXF", 360.0, 357.5, 0.7, date="2026-12-10", time="08:50:00"), "VRF": live("VRF", 1000.0, 995.0, 0.5, date="2026-12-10", time="08:50:00")}
+        out = board(["2327", "6442"], nxt, now=at(10, 8, 51))
         self.assertEqual((out["quotes"]["2327"]["changePct"], out["quotes"]["2327"]["session"]), (0.7, "day"))   # 隔天開盤照新的
 
     def test_endpoint_returns_503_on_error(self) -> None:
