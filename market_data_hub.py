@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
-from otc_index import is_regular_otc_session
+from otc_index import is_regular_otc_session, taipei_minute_of_day
 
 logger = logging.getLogger("hanstock.market_data_hub")
 
@@ -57,6 +57,21 @@ BIG_HOLDER_OPENING_BEFORE_MINUTE = 9 * 60 + 5   # 當天第一筆在 09:05 前�
 # 就由背景執行緒把進行中的 K 棒收掉，走跟 tick 收尾一樣的流程。
 BAR_FLUSH_GRACE_MS = max(0, int(os.getenv("HANSTOCK_BAR_FLUSH_GRACE_MS", "4000")))
 BAR_FLUSH_POLL_SECONDS = 2.0
+
+# 2026-12-11 使用者：台積電收盤 2010，5 分K 最後一根卻收 2020。13:25～13:30 是收盤集合競價（只有試撮、沒有成交），
+# 13:30:00 那一筆收盤撮合才是當天收盤價，原本被「正式盤 09:00～13:29」擋在 K 棒外面 → 每天 5 分K 最後一根停在 13:20～13:25、收盤價對不上。
+# 收盤撮合那一筆（瞬間價格穩定措施最多延後到 13:32 左右，留到 13:34）併進最後一根：5 分K 的 13:25～13:30、1 分K 的 13:30
+# （跟歷史 1 分K、Yahoo 5 分K 一樣，一天 54 根 5 分K）。14:00 以後的盤後定價照舊不收。
+CLOSE_MATCH_FIRST_MINUTE = 13 * 60 + 30
+CLOSE_MATCH_LAST_MINUTE = 13 * 60 + 34
+_DAY_MS = 86_400_000
+_TW_OFFSET_MS = 8 * 3_600_000
+
+
+def _close_match_ms(ts_ms: int) -> int:
+    """同一個台北交易日的 13:30:00.000（UTC 毫秒）。"""
+    midnight = ts_ms - ((ts_ms + _TW_OFFSET_MS) % _DAY_MS)
+    return midnight + CLOSE_MATCH_FIRST_MINUTE * 60_000
 
 
 def _bar_start_ms(ts_ms: int, interval_ms: int = BAR_INTERVAL_5M_MS) -> int:
@@ -479,18 +494,20 @@ class MarketDataHub:
         # 訊號時間戳會出現不可能的盤前時間。這裡只過濾「餵進分K
         # aggregator」這一步，不影響即時報價快取/廣播(盤前試撮價還是要
         # 正常顯示成目前價格)。
-        is_regular_tick = (
-            is_regular_otc_session(tick_ts_ms)
-            and not bool(tick_data.get("simtrade"))
-            and not bool(tick_data.get("intraday_odd"))
-        )
+        formal_trade = not bool(tick_data.get("simtrade")) and not bool(tick_data.get("intraday_odd"))
+        is_regular_tick = is_regular_otc_session(tick_ts_ms) and formal_trade
+        # 收盤撮合（見 CLOSE_MATCH_FIRST_MINUTE）：1 分K 收進 13:30 那根，5 分K 收進 13:25～13:30 那根
+        is_close_tick = formal_trade and not is_regular_tick and CLOSE_MATCH_FIRST_MINUTE <= taipei_minute_of_day(tick_ts_ms) <= CLOSE_MATCH_LAST_MINUTE
+        close_ms = _close_match_ms(tick_ts_ms) if is_close_tick else 0
+        ts_1m = close_ms if is_close_tick else tick_ts_ms
+        ts_5m = close_ms - 1 if is_close_tick else tick_ts_ms
 
         # 更新 1 分 K Aggregator
         completed_bar_1m = (
             self.bars_1m.on_tick(
-                code, price, volume, tick_ts_ms, side, is_main_force, trade_amount, total_amount, total_volume
+                code, price, volume, ts_1m, side, is_main_force, trade_amount, total_amount, total_volume
             )
-            if is_regular_tick else None
+            if is_regular_tick or is_close_tick else None
         )
         if completed_bar_1m:
             self._total_bars_1m_completed += 1
@@ -518,9 +535,9 @@ class MarketDataHub:
         # 更新既有 5 分 K Aggregator
         completed_bar = (
             self.bars.on_tick(
-                code, price, volume, tick_ts_ms, side, is_main_force, trade_amount, total_amount, total_volume
+                code, price, volume, ts_5m, side, is_main_force, trade_amount, total_amount, total_volume
             )
-            if is_regular_tick else None
+            if is_regular_tick or is_close_tick else None
         )
         if completed_bar:
             self._handle_stock_bar_5m_completed(code, completed_bar)

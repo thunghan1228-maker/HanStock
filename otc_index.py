@@ -272,9 +272,13 @@ def aggregate_1m_to_5m(
             ts = int(raw["ts"])
         except (KeyError, TypeError, ValueError):
             continue
-        if not is_regular_otc_session(ts):
+        if is_regular_otc_session(ts):
+            bucket = ts - (ts % FIVE_MIN_MS)
+        elif taipei_minute_of_day(ts) == 13 * 60 + 30:
+            # 13:30 那根 1 分K 是收盤撮合（當天收盤價）：併進最後一根 5 分K（13:25～13:30），不然 5 分K 收盤對不上（2026-12-11）
+            bucket = (ts - 1) - ((ts - 1) % FIVE_MIN_MS)
+        else:
             continue
-        bucket = ts - (ts % FIVE_MIN_MS)
         grouped.setdefault(bucket, []).append(raw)
 
     now_value = now_ms if now_ms is not None else int(datetime.now(timezone.utc).timestamp() * 1000)
