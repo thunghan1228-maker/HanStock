@@ -22,7 +22,8 @@ class StockUniverseSubscriberTests(unittest.TestCase):
     def test_subscribe_once_sends_every_tick_scan_code(self):
         calls = []
 
-        def ensure(codes):
+        def ensure(codes, priority=False):
+            self.assertTrue(priority, "族群股要用優先訂閱（名額滿了讓出非族群股）")
             calls.append(list(codes))
             return {"newly_subscribed": codes[:3], "already_subscribed": codes[3:], "failed": {}, "main_active_count": 190, "active_count": len(codes)}
 
@@ -36,7 +37,7 @@ class StockUniverseSubscriberTests(unittest.TestCase):
         self.assertEqual(summary["active"], len(expected))
 
     def test_subscribe_once_waits_for_login(self):
-        service = types.SimpleNamespace(state=types.SimpleNamespace(logged_in=False), ensure_stock_subscriptions=lambda codes: self.fail("不該訂閱"))
+        service = types.SimpleNamespace(state=types.SimpleNamespace(logged_in=False), ensure_stock_subscriptions=lambda codes, priority=False: self.fail("不該訂閱"))
         self.assertEqual(subscriber.subscribe_once(service), {"skipped": "shioaji_not_ready"})
 
 

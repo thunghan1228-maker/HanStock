@@ -47,6 +47,14 @@ def _shared_pool_service(create: bool = False) -> Any:
     return stock_futures_service._service
 
 
+_CAPACITY_ERRORS = ("共享即時行情連線容量已滿", "台股訂閱上限")
+
+
+def _is_capacity_error(error: Any) -> bool:
+    text = str(error or "")
+    return any(marker in text for marker in _CAPACITY_ERRORS)
+
+
 def _env_int(name: str, default: int, minimum: int, maximum: int) -> int:
     try: value = int(os.getenv(name, str(default)))
     except (TypeError, ValueError): value = default
@@ -219,7 +227,7 @@ class QuoteService:
             main_count = sum(1 for v in self._stock_assignments.values() if v == "main")
             main_codes = list(self._stock_subscriptions.keys())
             shared_capacity = shared["capacity"] if shared else 0
-            return {"enabled": self.state.logged_in, "active_subscription_count": len(main_codes) + len(shared_codes), "subscription_limit": self._stock_subscription_limit + shared_capacity, "main_connection_limit": self._stock_subscription_limit, "main_connection_active_count": main_count, "shared_pool_active_count": len(shared_codes), "shared_pool_capacity": shared_capacity, "shared_pool_enabled": shared_stock_pool_enabled(), "shared_pool": shared, "eviction_policy": "disabled", "cached_quote_count": len(self._stock_ticks), "last_stock_quote_time": datetime.fromtimestamp(latest, TW_TZ).isoformat() if latest else None, "stock_quote_age_seconds": age, "stock_quote_stale": age is not None and age > self._stale_seconds, "active_codes": main_codes + shared_codes, "errors": dict(self._stock_errors)}
+            return {"enabled": self.state.logged_in, "active_subscription_count": len(main_codes) + len(shared_codes), "subscription_limit": self._stock_subscription_limit + shared_capacity, "main_connection_limit": self._stock_subscription_limit, "main_connection_active_count": main_count, "shared_pool_active_count": len(shared_codes), "shared_pool_capacity": shared_capacity, "shared_pool_enabled": shared_stock_pool_enabled(), "shared_pool": shared, "eviction_policy": "group_stocks_first", "cached_quote_count": len(self._stock_ticks), "last_stock_quote_time": datetime.fromtimestamp(latest, TW_TZ).isoformat() if latest else None, "stock_quote_age_seconds": age, "stock_quote_stale": age is not None and age > self._stale_seconds, "active_codes": main_codes + shared_codes, "errors": dict(self._stock_errors)}
 
     def get_active_stock_codes(self) -> list[str]:
         # 主力副圖收集器用這份名單落盤：共享連線上的股票也要算進來
@@ -237,7 +245,58 @@ class QuoteService:
 
     def get_stock_quotes(self, stock_codes: Iterable[str]) -> dict[str, Optional[dict[str, Any]]]: return {str(code).strip().upper(): self.get_stock_quote(str(code)) for code in stock_codes}
 
-    def ensure_stock_subscriptions(self, stock_codes: Iterable[str]) -> dict[str, Any]:
+    def ensure_stock_subscriptions(self, stock_codes: Iterable[str], priority: bool = False) -> dict[str, Any]:
+        """訂閱台股逐筆。priority=True（族群股，stock_universe_subscriber）：名額滿了訂不進去的，
+        先讓出「不是族群股」的訂閱（自選股、開過的圖、選股名單；最久沒人要的先讓）再訂一次（2026-12-11 使用者）。
+        一般請求名額滿了就照舊回失敗，不會擠掉族群股。"""
+        result = self._ensure_stock_subscriptions_once(stock_codes)
+        if not priority or not result.get("failed"):
+            return result
+        full = [code for code, err in result["failed"].items() if _is_capacity_error(err)]
+        if not full:
+            return result
+        evicted = self._evict_non_priority_stocks(len(full))
+        if not evicted:
+            return result
+        retry = self._ensure_stock_subscriptions_once(full)
+        for code in retry.get("newly_subscribed", []) + retry.get("already_subscribed", []):
+            result["failed"].pop(code, None)
+        result["newly_subscribed"].extend(retry.get("newly_subscribed", []))
+        result["already_subscribed"].extend(retry.get("already_subscribed", []))
+        result["failed"].update(retry.get("failed", {}))
+        result["evicted"] = evicted
+        for key in ("main_active_count", "active_count", "capacity", "shared_capacity"):
+            if key in retry: result[key] = retry[key]
+        logger.info("[Shioaji] 族群股名額不夠：讓出 %d 檔非族群股訂閱（%s），補訂 %d 檔", len(evicted), ",".join(evicted[:10]), len(retry.get("newly_subscribed", [])))
+        return result
+
+    def _evict_non_priority_stocks(self, need: int) -> list[str]:
+        """讓出 need 檔不是族群股（tick_scan_codes）的訂閱：最久沒人要的先讓。主連線、共享連線都算。"""
+        try:
+            from stock_groups import tick_scan_codes
+            keep = set(tick_scan_codes())
+        except Exception:  # noqa: BLE001 — 族群表讀不到就不讓，免得誤砍
+            return []
+        with self._stock_lock:
+            candidates = {code: ts for code, ts in self._stock_subscriptions.items() if code not in keep}
+        pool = _shared_pool_service()
+        if pool is not None:
+            try: candidates.update({code: ts for code, ts in pool.stock_subscription_times().items() if code not in keep})
+            except Exception: pass  # noqa: BLE001
+        evicted: list[str] = []
+        for code, _ts in sorted(candidates.items(), key=lambda item: item[1])[:max(0, need)]:
+            with self._stock_lock:
+                on_main = self._stock_assignments.get(code) == "main"
+            if on_main:
+                self._unsubscribe_stock(code); evicted.append(code)
+            elif pool is not None:
+                try:
+                    if pool.unsubscribe_stock(code): evicted.append(code)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("[Shioaji] 讓出 %s 訂閱失敗: %s", code, exc)
+        return evicted
+
+    def _ensure_stock_subscriptions_once(self, stock_codes: Iterable[str]) -> dict[str, Any]:
         codes=[]; seen=set()
         for raw in stock_codes:
             code=str(raw).strip().upper()

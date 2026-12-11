@@ -54,7 +54,7 @@ def subscribe_once(service=None) -> dict:
     from stock_groups import tick_scan_codes
 
     codes = sorted(tick_scan_codes())   # 2026-12-05：族群股扣掉冷門的、加上 XQ 細產業新增的（stock_groups.TICK_DROP_CODES／TICK_ADD_CODES）
-    result = service.ensure_stock_subscriptions(codes)
+    result = service.ensure_stock_subscriptions(codes, priority=True)   # 2026-12-11：族群股優先，名額滿了先讓出自選股、開過的圖
     failed = result.get("failed") or {}
     return {
         "requested": len(codes),
@@ -62,6 +62,7 @@ def subscribe_once(service=None) -> dict:
         "alreadySubscribed": len(result.get("already_subscribed") or []),
         "failed": len(failed),
         "failedSample": dict(list(failed.items())[:5]),
+        "evicted": len(result.get("evicted") or []),
         "mainActive": result.get("main_active_count"),
         "active": result.get("active_count"),
     }
