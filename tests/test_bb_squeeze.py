@@ -387,3 +387,47 @@ class MonitorTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WeekStateTests(unittest.TestCase):
+    """週線的布林位置（2026-12-11 布林多週期共振：多方價格型模型的名單上標週線偏多／中性／偏空）。"""
+
+    def flat_series(self, closes):
+        return series([c + 0.5 for c in closes], [c - 0.5 for c in closes], closes)
+
+    def test_not_enough_weeks_gives_empty_state(self):
+        s = self.flat_series([100.0] * 60)                       # 12 週：不到 20 週
+        self.assertEqual(sm._week_state(s, len(s.dates) - 1), "")
+        self.assertEqual(sm._week_state(s, -1), "")
+
+    def test_rising_weeks_are_bull_and_falling_weeks_are_bear(self):
+        up = self.flat_series([100.0 + k * 0.3 for k in range(200)])     # 40 週一路往上
+        self.assertEqual(sm._week_state(up, len(up.dates) - 1), "bull")
+        down = self.flat_series([200.0 - k * 0.3 for k in range(200)])   # 一路往下
+        self.assertEqual(sm._week_state(down, len(down.dates) - 1), "bear")
+
+    def test_above_a_falling_weekly_mid_is_only_mid(self):
+        fall = [200.0 - k * 0.3 for k in range(195)]
+        closes = fall + [fall[-1] + 20.0] * 5                             # 跌了 39 週，最後一週彈 20 元：站回週線中軌上面，但中軌還在往下
+        s = self.flat_series(closes)
+        i = len(closes) - 1
+        self.assertEqual(sm._week_state(s, i), "mid")
+        self.assertEqual(sm._week_state(s, i - 5), "bear")                # 跳上來之前那一週：在中軌下
+
+    def test_state_uses_only_what_was_known_that_day(self):
+        base = [100.0 + k * 0.3 for k in range(200)]
+        a = self.flat_series(base)
+        b = self.flat_series(base[:150] + [10.0] * 50)                    # 第 150 天之後完全不一樣
+        self.assertEqual([sm._week_state(a, k) for k in range(150)], [sm._week_state(b, k) for k in range(150)])   # 之前每一天的答案不能變
+
+    def test_long_price_models_carry_the_week_state(self):
+        high, low, close = wide_then([(108.0, 101.0, 107.5)])
+        s = series(high, low, close)
+        why = sm.CONDITIONS["bbOpen"](s, len(close) - 1)
+        self.assertIn(why["week"], ("bull", "mid", "bear", ""))
+        self.assertEqual(why["week"], sm._week_state(s, len(close) - 1))
+        high2, low2, close2 = calm_then([(106.0, 100.2, 105.5)])
+        why2 = sm.CONDITIONS["bbSqueeze"](series(high2, low2, close2), len(close2) - 1)
+        self.assertIn("week", why2)
+        high3, low3, close3 = calm_then([(99.8, 94.0, 94.5)])
+        self.assertNotIn("week", sm.CONDITIONS["bbSqueezeShort"](series(high3, low3, close3), len(close3) - 1))   # 空方的不標
