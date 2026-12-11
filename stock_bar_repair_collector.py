@@ -6,6 +6,7 @@ import logging
 import os
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 
 from history_quota import history_quota
 from stock_bar_bootstrap import repair_recent_stock_bars_once
@@ -21,6 +22,12 @@ BACKFILL_JOBS_PER_CYCLE = max(1, int(os.getenv("HANSTOCK_MAIN_FORCE_BACKFILL_JOB
 # 回補在早盤就把 Shioaji 一天 500MB 燒到 -4MB，之後櫃買指數歷史、個股K線
 # 歷史、收盤後5分K訊號校正整天全部拿不到資料。
 BACKFILL_RESERVE_BYTES = max(0, int(float(os.getenv("HANSTOCK_MAIN_FORCE_BACKFILL_RESERVE_MB", "150")) * 1_000_000))
+# 2026-12-11 使用者：全族群 30 天主力回補很吃 Shioaji 一天 500MB 的歷史流量，白天跑會把開圖要用的額度吃光
+# （12/11 下午只剩 50MB）→ 交易日只在收盤後（預設 13:40～23:59）跑，非交易日整天都可以跑。
+# 過了半夜就算隔天的額度，所以不在開盤前跑。巡檢最近開過的個股 K 線（repair_recent_stock_bars_once）不受影響。
+BACKFILL_FROM = os.getenv("HANSTOCK_MAIN_FORCE_BACKFILL_FROM", "13:40")
+BACKFILL_UNTIL = os.getenv("HANSTOCK_MAIN_FORCE_BACKFILL_UNTIL", "23:59")
+TW_TZ = timezone(timedelta(hours=8))
 _started = False
 _lock = threading.Lock()
 _pause_reason: str | None = None
@@ -44,9 +51,36 @@ def _backfill_gate(service) -> str | None:
     return reason
 
 
-def collect_once(*, service=None) -> dict:
+def _hm(text: str, default: int) -> int:
+    try:
+        hour, minute = str(text).strip().split(":")
+        return max(0, min(23 * 60 + 59, int(hour) * 60 + int(minute)))
+    except (TypeError, ValueError):
+        return default
+
+
+def backfill_window_open(now: datetime | None = None) -> bool:
+    """30 天主力回補可以跑的時段：交易日收盤後（BACKFILL_FROM～BACKFILL_UNTIL），非交易日整天。"""
+    current = (now or datetime.now(TW_TZ)).astimezone(TW_TZ)
+    trading = current.weekday() < 5
+    if trading:
+        try:
+            from trading_days import is_trading_day
+            trading = bool(is_trading_day(current.date()))
+        except Exception:  # noqa: BLE001 — 休市日表讀不到就照平日處理
+            pass
+    if not trading:
+        return True
+    minute = current.hour * 60 + current.minute
+    return _hm(BACKFILL_FROM, 13 * 60 + 40) <= minute <= _hm(BACKFILL_UNTIL, 23 * 60 + 59)
+
+
+def collect_once(*, service=None, now: datetime | None = None) -> dict:
+    global _pause_reason
     jobs = []
-    if not _backfill_gate(service):
+    if not backfill_window_open(now):
+        _pause_reason = f"等收盤後再回補（交易日 {BACKFILL_FROM}～{BACKFILL_UNTIL}）"
+    elif not _backfill_gate(service):
         for _ in range(BACKFILL_JOBS_PER_CYCLE):
             job = process_main_force_backfill_job(service=service)
             if job is None:

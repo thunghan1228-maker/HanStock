@@ -1,4 +1,5 @@
-"""永豐逐筆訂閱名單（2026-12-05 使用者換一批）：冷門族群股拿掉、XQ 細產業成交值大的加進來，總數不能超過逐筆上限。"""
+"""永豐逐筆訂閱名單（2026-12-05 使用者換一批）：冷門族群股拿掉、XQ 細產業成交值大的加進來，總數不能超過逐筆上限。
+2026-12-11 使用者：網站族群表「其他」那組也要有逐筆；共享連線多開一條（2→3），上限 586→784。"""
 from __future__ import annotations
 
 from unittest.mock import MagicMock
@@ -6,7 +7,7 @@ from unittest.mock import MagicMock
 import stock_groups
 import stock_universe_subscriber
 
-TICK_LIMIT = 586   # 主連線 190＋共享池 2 條各 198
+TICK_LIMIT = 784   # 主連線 190＋共享池 3 條各 198（2026-12-11 從 2 條加到 3 條）
 
 
 def test_swap_lists_are_consistent():
@@ -20,10 +21,15 @@ def test_swap_lists_are_consistent():
 def test_tick_scan_codes_fit_subscription_limit():
     scan = stock_groups.tick_scan_codes()
     industry = stock_groups.industry_group_codes()
-    assert scan == (industry - stock_groups.TICK_DROP_CODES) | stock_groups.TICK_ADD_CODES
-    assert len(scan) <= len(industry), "換完不能比換之前多"
-    assert len(scan) <= TICK_LIMIT - 4, "要留幾個空位給點開個股報價臨時訂閱"
+    assert scan == (industry - stock_groups.TICK_DROP_CODES) | stock_groups.TICK_ADD_CODES | stock_groups.WEB_OTHER_CODES
+    assert len(scan) <= TICK_LIMIT - 60, "要留空位給自選股、點開的個股（族群股優先，滿了會先讓出它們）"
     assert "2330" in scan and "2431" not in scan
+    assert {"2466", "5245", "6532"} <= scan, "網站「其他」那組也要有逐筆"
+
+
+def test_web_other_codes_are_outside_the_industry_groups():
+    assert len(stock_groups.WEB_OTHER_CODES) == 153
+    assert not (stock_groups.WEB_OTHER_CODES & stock_groups.industry_group_codes())
 
 
 def test_subscribe_once_uses_tick_scan_codes():

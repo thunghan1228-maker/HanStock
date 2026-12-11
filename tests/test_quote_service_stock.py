@@ -433,7 +433,7 @@ class QuoteServiceStockTests(unittest.TestCase):
         self.assertEqual(health["shared_pool_active_count"], 309)
         self.assertEqual(health["shared_pool"]["pool_count"], 2)
         self.assertEqual(sorted(health["shared_pool"]["pool_counts"].values()), [154, 155])   # 平均分到兩條
-        self.assertEqual(health["eviction_policy"], "disabled")
+        self.assertEqual(health["eviction_policy"], "group_stocks_first")
 
     @patch.dict(
         os.environ,
@@ -466,6 +466,98 @@ class QuoteServiceStockTests(unittest.TestCase):
         self.service.shutdown()
         self.assertTrue(all(pool.api.logged_out for pool in pools))
         self.assertIsNone(stock_futures_service._service)
+
+
+
+class GroupStocksFirstTests(unittest.TestCase):
+    """2026-12-11 使用者：族群股（含網站「其他」那組）盤中都要有逐筆。名額滿了，族群股優先：
+    先讓出不是族群股的訂閱（自選股、開過的圖；最久沒人要的先讓）；一般請求照舊不會擠掉別人。"""
+
+    def setUp(self):
+        self._env = patch.dict(os.environ, {
+            "SHIOAJI_MAIN_STOCK_MAX_SUBSCRIPTIONS": "2",
+            "SHIOAJI_SHARED_QUOTE_POOL_SIZE": "1",
+            "SHIOAJI_SHARED_PER_CONNECTION_CAP": "100",
+            "SHIOAJI_SHARED_POOL_LOGIN_SPACING_SECONDS": "0",
+            "SHIOAJI_API_KEY": "fake-key",
+            "SHIOAJI_SECRET_KEY": "fake-secret",
+        }, clear=False)
+        self._env.start()
+        os.environ.pop("SHIOAJI_SHARED_STOCK_POOL_ENABLED", None)
+        import stock_futures_service
+
+        self.pool_module = stock_futures_service
+        stock_futures_service._service = None
+        self._sj_patch = patch.object(stock_futures_service, "sj", fake_sj)
+        self._sj_patch.start()
+        self.service = module.QuoteService()
+        self.service.api = FakeAPI()
+        self.service.state.logged_in = True
+        self.groups = {"G001", "G002", "G003"}
+        self._groups_patch = patch("stock_groups.tick_scan_codes", lambda: frozenset(self.groups))
+        self._groups_patch.start()
+
+    def tearDown(self):
+        self._groups_patch.stop()
+        if self.pool_module._service is not None:
+            self.pool_module._service.shutdown()
+        self.pool_module._service = None
+        self._sj_patch.stop()
+        self._env.stop()
+
+    def _fill(self, prefix="N", count=102):   # 主連線 2＋共享 1 條 100＝102 個名額
+        codes = [f"{prefix}{index:03d}" for index in range(count)]
+        for code in codes:   # 一檔一檔訂，最早訂的最久沒人要
+            self.service.ensure_stock_subscriptions([code])
+        return codes
+
+    def test_group_stocks_take_slots_from_the_oldest_non_group_subscriptions(self):
+        codes = self._fill()
+        result = self.service.ensure_stock_subscriptions(["G001", "G002"], priority=True)
+        self.assertEqual(sorted(result["newly_subscribed"]), ["G001", "G002"])
+        self.assertEqual(result["failed"], {})
+        self.assertEqual(result["evicted"], codes[:2])   # 主連線上最早訂的兩檔先讓
+        self.assertIn(("N000", "tick"), self.service.api.unsubscribed)
+        active = set(self.service.get_active_stock_codes())
+        self.assertTrue({"G001", "G002"} <= active)
+        self.assertFalse({"N000", "N001"} & active)
+        self.assertEqual(len(active), 102)
+
+    def test_evicts_from_the_shared_pool_when_the_main_connection_holds_group_stocks(self):
+        self.service.ensure_stock_subscriptions(["G001", "G002"], priority=True)   # 主連線 2 檔都是族群股
+        shared = self._fill(count=100)
+        result = self.service.ensure_stock_subscriptions(["G003"], priority=True)
+        self.assertEqual(result["newly_subscribed"], ["G003"])
+        self.assertEqual(result["evicted"], [shared[0]])
+        pool_api = self.pool_module._service._pools[0].api
+        self.assertIn((shared[0], "tick"), pool_api.unsubscribed)
+        self.assertNotIn(shared[0], self.service.get_active_stock_codes())
+
+    def test_ordinary_requests_never_push_anyone_out(self):
+        self._fill()
+        result = self.service.ensure_stock_subscriptions(["X999"])
+        self.assertEqual(result["newly_subscribed"], [])
+        self.assertIn("X999", result["failed"])
+        self.assertEqual(result["evicted"], [])
+        self.assertEqual(len(self.service.get_active_stock_codes()), 102)
+
+    def test_group_stocks_never_push_out_other_group_stocks(self):
+        self.groups = {f"N{index:03d}" for index in range(102)} | {"G001"}
+        self._fill()
+        result = self.service.ensure_stock_subscriptions(["G001"], priority=True)
+        self.assertIn("G001", result["failed"])
+        self.assertEqual(result["evicted"], [])
+        self.assertEqual(len(self.service.get_active_stock_codes()), 102)
+
+    def test_health_reports_the_new_policy(self):
+        self.assertEqual(self.service.get_stock_health()["eviction_policy"], "group_stocks_first")
+
+
+class SharedPoolSizeDefaultTests(unittest.TestCase):
+    def test_default_pool_is_three_connections(self):
+        import stock_futures_service
+
+        self.assertEqual(stock_futures_service.DEFAULT_POOL_SIZE, 3)   # 主連線＋3＝4 條，同一 person_id 上限 5 條，留 1 條給重新部署交接
 
 
 if __name__ == "__main__":

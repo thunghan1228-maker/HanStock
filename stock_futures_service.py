@@ -33,7 +33,8 @@ TW_TZ = timezone(timedelta(hours=8))
 StockFuturesMode = Literal["regular", "mini"]
 # 2026-10-13 使用者：盤中族群股票都要有逐筆。主連線 190 檔＋共享池每條 198 檔，兩條就有 586 檔（2026-10-15 補到 67 個族群 576 檔，只剩 10 檔空間）；
 # 同一 person_id 最多 5 條連線，只開 2 條（總共 3 條）留餘裕給重新部署交接、重連。
-DEFAULT_POOL_SIZE = 2
+# 2026-12-11 使用者：族群股（含網站「其他」那組）盤中都要有逐筆 → 開 3 條（主連線＋3＝4 條，留 1 條給重新部署交接、重連），名額 586→784。
+DEFAULT_POOL_SIZE = 3
 # 共享連線一條一條登入，中間隔幾秒，不要同時搶登入（永豐有「請 1 分鐘後再重新登入」的限流）。
 DEFAULT_POOL_LOGIN_SPACING_SECONDS = 3.0
 # Shioaji 官方單連線最多 200 個訂閱；保留 2 個安全餘裕給連線內的股期目標。
@@ -758,6 +759,29 @@ class StockFuturesQuoteService:
         """共享連線上目前有訂閱的台股代號（連線重建後會清空，等下一次 ensure 重新訂閱）。"""
         with self._lock:
             return [code for pool in self._pools for code in pool.stock_subscriptions]
+
+    def stock_subscription_times(self) -> dict[str, float]:
+        """共享連線上每檔台股最後一次被要求訂閱的時間（讓位給族群股時，最久沒人要的先讓）。"""
+        with self._lock:
+            return {code: ts for pool in self._pools for code, ts in pool.stock_subscriptions.items()}
+
+    def unsubscribe_stock(self, code: str) -> bool:
+        """取消共享連線上一檔台股的逐筆（族群股名額不夠時讓位用）。回傳有沒有真的拿掉。"""
+        code = str(code).strip().upper()
+        with self._lock:
+            index = self._stock_assignments.get(code)
+            pool = self._pools[index] if index is not None and index < len(self._pools) else None
+            if pool is None or code not in pool.stock_subscriptions:
+                return False
+            pool.stock_subscriptions.pop(code, None)
+            self._stock_assignments.pop(code, None)
+            contract = self._stock_contracts.pop(code, None)
+        if contract is not None:
+            try:
+                pool.api.unsubscribe(contract, quote_type=sj.QuoteType.Tick)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("[Stock Pool] 取消訂閱 %s 失敗: %s", code, exc)
+        return True
 
     def stock_pool_status(self) -> dict[str, Any]:
         with self._lock:
