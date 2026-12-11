@@ -11,7 +11,7 @@ import time
 from datetime import date, datetime, time as dt_time, timedelta, timezone
 
 from daily_bars_store import daily_bars_storage_status, prune_old_daily_bars
-from official_daily_bars import download_official_daily_bars, download_progress
+from official_daily_bars import REFRESH_TODAY_FROM, download_official_daily_bars, download_progress, start_volume_fix_later, volume_fix_status
 
 logger = logging.getLogger("hanstock.daily_bars_collector")
 POLL_SECONDS = max(1800, int(os.getenv("HANSTOCK_DAILY_BARS_COLLECTOR_SECONDS", str(60 * 60))))
@@ -77,6 +77,8 @@ def collector_status() -> dict:
         "sourceFailureCount": len(failures), "lastSourceFailures": failures[-3:],
         "yahooOtc": result.get("yahoo_otc"),
         "yahooOtcGap": result.get("yahoo_otc_gap"),
+        "finalRefresh": result.get("final_refresh"),   # 2026-12-11 例行檢查：最近兩個交易日 16:30 後／隔天早上重抓最終量
+        "volumeFix": volume_fix_status(),              # 2026-12-11 例行檢查：最近 30 個交易日成交量一次補正
         "progress": download_progress(),
         "nextSleepSeconds": _last_run.get("nextSleepSeconds"),
     }
@@ -124,7 +126,9 @@ def next_sleep_seconds(now: datetime | None = None, counts: tuple[int, int] | No
     except Exception:  # noqa: BLE001
         return FAST_POLL_SECONDS
     if today_n and today_n >= prev_n * FAST_COMPLETE_RATIO:
-        return POLL_SECONDS
+        # 2026-12-11 例行檢查：16:30 後要重抓一次最終成交量（盤後定價、鉅額交易），不要睡過頭
+        final_at = datetime.combine(now.date(), REFRESH_TODAY_FROM, tzinfo=TW_TZ) + timedelta(minutes=1)
+        return max(60, min(POLL_SECONDS, int((final_at - now).total_seconds()) + 1))
     return FAST_POLL_SECONDS
 
 
@@ -158,5 +162,9 @@ def start_daily_bars_collector() -> bool:
             return False
         threading.Thread(target=_loop, name="hanstock-daily-bars-collector", daemon=True).start()
         _started = True
+        try:
+            start_volume_fix_later()   # 2026-12-11 例行檢查：啟動 20 分鐘後補正最近 30 個交易日的成交量（只跑一次）
+        except Exception:  # noqa: BLE001
+            logger.exception("日K成交量補正排程失敗")
         logger.info("日K背景收集器已啟動，間隔=%ss，保留=%s個交易日", POLL_SECONDS, KEEP_DAYS)
         return True

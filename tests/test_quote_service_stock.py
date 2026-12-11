@@ -320,6 +320,22 @@ class QuoteServiceStockTests(unittest.TestCase):
         self.assertEqual(again["already_subscribed"], ["2408"])
         self.assertEqual(again["newly_subscribed"], [])
 
+    def test_capacity_includes_shared_pool_even_for_codes_on_main(self):
+        # 2026-12-11 例行檢查：同一時間 2374（在主連線）回 capacity 190／shared 0，2330（溢出）回 784／594，兩邊要一樣
+        before = self.service.ensure_stock_subscriptions(["2330", "2344"])
+        self.assertEqual((before["capacity"], before["shared_capacity"]), (2, 0))   # 共享連線還沒開：不為了查容量去登入
+        import stock_futures_service
+        self.assertIsNone(stock_futures_service._service)
+        overflow = self.service.ensure_stock_subscriptions(["2408"])
+        on_main = self.service.ensure_stock_subscriptions(["2330"])
+        self.assertEqual(on_main["already_subscribed"], ["2330"])
+        self.assertEqual((overflow["capacity"], overflow["shared_capacity"]), (202, 200))
+        self.assertEqual((on_main["capacity"], on_main["shared_capacity"]), (202, 200))
+        self.assertEqual(on_main["main_capacity"], 2)
+        with patch.dict(os.environ, {"SHIOAJI_SHARED_STOCK_POOL_ENABLED": "false"}, clear=False):
+            off = self.service.ensure_stock_subscriptions(["2330"])
+        self.assertEqual((off["capacity"], off["shared_capacity"]), (2, 0))
+
     def test_code_already_on_shared_pool_is_not_subscribed_again_on_main(self):
         # 主連線後來有空位（例如重連），已經在共享連線上的股票不能再訂一次到主連線，不然同一筆成交會算兩次。
         self.service.ensure_stock_subscriptions(["2330", "2344", "2408"])

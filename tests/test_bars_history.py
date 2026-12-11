@@ -154,7 +154,7 @@ class OtcMirrorTests(BaseCase):
             rows = {r[0][:10]: tuple(r[1:]) for r in c.execute(
                 "SELECT bar_time, open, high, low, close, volume FROM bars_1d WHERE stock_code = '6173' ORDER BY bar_time").fetchall()}
             unknown = c.execute("SELECT COUNT(*) FROM bars_1d WHERE stock_code = '9999'").fetchone()[0]
-        self.assertEqual(rows["2026-09-07"], (273.5, 286.5, 273.0, 286.5, 12484))
+        self.assertEqual(rows["2026-09-07"], (273.5, 286.5, 273.0, 286.5, 12485))   # 12,484,573 股 → 四捨五入（2026-12-11 例行檢查）
         self.assertEqual(rows["2026-09-04"], (260.0, 265.0, 254.5, 260.5, 18478))   # 對得上的不動（量也不動）
         self.assertEqual(rows["2026-10-07"], (280.0, 281.0, 279.0, 280.0, 100))     # 今天不核對
         self.assertEqual(unknown, 0)                                                 # 只修已經有的，缺的交給 import
@@ -242,6 +242,24 @@ class EventTests(BaseCase):
         self.assertEqual(module.infer_events(date(2025, 1, 1)), 1)
         self.assertEqual(price_adjust.load_events()["0050"], [("2025-06-18", 0.25)])
         self.assertEqual(module.infer_events(date(2025, 1, 1)), 0)   # 已經有事件：不重複
+
+
+class DividendRefreshTests(BaseCase):
+    def test_next_year_tpex_file_missing_is_not_an_error(self) -> None:
+        # 2026-12-11 例行檢查：12/11 會問到 2027 的櫃買除權息檔（還沒出，鏡像 404），不要記成錯誤
+        import urllib.error
+        asked = []
+
+        def raw(url: str) -> bytes:
+            asked.append(url.split("?")[0].rsplit("/", 1)[-1])
+            if "exdiv-2027" in url:
+                raise urllib.error.HTTPError(url, 404, "Not Found", None, None)
+            return json.dumps({"year": 2026, "fields": [], "data": []}).encode("utf-8")
+
+        out = module.refresh_dividends(date(2026, 11, 1), date(2026, 12, 11), fetcher=lambda url, params: {}, raw=raw, sleep=lambda s: None)
+        self.assertEqual(asked, ["exdiv-2026.json", "exdiv-2027.json"])
+        self.assertEqual(out["errors"], [])
+        self.assertEqual(out["notPublished"], [2027])
 
 
 class RunTests(BaseCase):

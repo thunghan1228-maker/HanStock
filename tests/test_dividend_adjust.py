@@ -145,6 +145,32 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(len(out["errors"]), 1)
         self.assertIn("2025-11", out["errors"][0])
 
+    def test_refresh_next_year_404_is_not_published_yet(self) -> None:
+        # 2026-12-11 例行檢查：12 月問明年（2027）的櫃買檔案 404＝還沒公布，不算錯誤；今年的 404 還是錯誤
+        import urllib.error
+
+        def mirror(year):
+            if year >= 2026:
+                raise urllib.error.HTTPError(f"https://x/exdiv-{year}.json", 404, "Not Found", None, None)
+            return MIRROR_PAYLOAD
+
+        out = module.refresh(date(2025, 12, 1), date(2027, 1, 11), fetcher=lambda url, params: {}, mirror=mirror,
+                             sleep=lambda s: None, current_year=2026)
+        self.assertEqual(out["notPublished"], [2027])
+        self.assertEqual(len(out["errors"]), 1)
+        self.assertIn("TPEx 除權息 2026", out["errors"][0])
+        self.assertEqual(out["tpex"], 1)
+        # 不給 current_year：照舊算錯誤
+        out = module.refresh(date(2027, 1, 1), date(2027, 1, 11), fetcher=lambda url, params: {}, mirror=mirror, sleep=lambda s: None)
+        self.assertNotIn("notPublished", out)
+        self.assertEqual(len(out["errors"]), 1)
+        # 明年的其他錯誤（不是 404）照樣記
+        def broken(year):
+            raise urllib.error.HTTPError("https://x", 500, "Server Error", None, None)
+        out = module.refresh(date(2027, 1, 1), date(2027, 1, 11), fetcher=lambda url, params: {}, mirror=broken,
+                             sleep=lambda s: None, current_year=2026)
+        self.assertEqual(len(out["errors"]), 1)
+
     def test_month_ranges(self) -> None:
         self.assertEqual(module.month_ranges(date(2025, 12, 20), date(2026, 1, 5)), [(date(2025, 12, 1), date(2025, 12, 31)), (date(2026, 1, 1), date(2026, 1, 5))])
         self.assertEqual(module.month_ranges(date(2026, 2, 3), date(2026, 2, 3)), [(date(2026, 2, 1), date(2026, 2, 3))])

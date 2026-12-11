@@ -32,6 +32,11 @@ TW_TZ = timezone(timedelta(hours=8))
 
 TWSE_T86_URL = "https://www.twse.com.tw/rwd/zh/fund/T86?date={ymd}&selectType=ALLBUT0999&response=json"
 TPEX_OPENAPI_URL = "https://www.tpex.org.tw/openapi/v1/tpex_3insti_daily_trading"
+# 2026-12-11 例行檢查：櫃買「三大法人日交易資訊」指定日期版（網站報表）。開放資料／鏡像 16:40 那份的投信數字之後會被櫃買修正
+# （8069 元太投信 901→911 張、7717 0→213、3491 +14→-48），這份是修正後的；正式站主機可能被擋，抓不到就退回開放資料／鏡像。
+TPEX_DAILY_TRADE_URL = "https://www.tpex.org.tw/www/zh-tw/insti/dailyTrade?type=Daily&sect=EW&date={slash}&response=json"
+DAILY_TRADE_BACKOFF_SECONDS = 6 * 60 * 60   # 直接抓失敗（被擋）後 6 小時內不再試
+OTC_RECHECK_KEY = "otc_recheck_2026_12_11"   # 最近幾天的上櫃法人跟最新版核對一次（只跑一次）
 TPEX_MIRROR_BASE = os.getenv("HANSTOCK_TPEX_MIRROR_BASE", "https://raw.githubusercontent.com/thunghan1228-maker/tw-groups/data/tpex")
 PUBLISH_MINUTE = 15 * 60          # 證交所三大法人約 15:00 後公布；那之前不去抓當天的
 BACKFILL_DAYS = int(os.getenv("HANSTOCK_CHIPS_BACKFILL_DAYS", "12"))   # 回補最近幾個交易日
@@ -41,6 +46,7 @@ STREAK_DAYS = 30
 _started = False
 _lock = threading.Lock()
 _state: dict[str, Any] = {"lastRunAt": None, "lastResult": None, "lastError": None}
+_daily_trade_blocked_until = 0.0
 
 
 def _enabled() -> bool:
@@ -66,6 +72,16 @@ def _schema(connection) -> None:
         )"""
     )
     connection.execute("CREATE INDEX IF NOT EXISTS idx_institutional_daily_date ON institutional_daily (trade_date)")
+    connection.execute("CREATE TABLE IF NOT EXISTS chips_daily_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+
+
+_INSERT_INSTITUTIONAL = ("INSERT OR REPLACE INTO institutional_daily (trade_date, stock_code, market, stock_name, foreign_net, trust_net, dealer_net, "
+                         "total_net, source, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+
+
+def _institutional_params(trade_date: str, market: str, rows: list[dict[str, Any]], source: str) -> list[tuple]:
+    now = datetime.now(TW_TZ).isoformat(timespec="seconds")
+    return [(trade_date, r["code"], market, r.get("name"), int(r["foreign"]), int(r["trust"]), int(r["dealer"]), int(r["total"]), source, now) for r in rows]
 
 
 def save_institutional(trade_date: str, market: str, rows: list[dict[str, Any]], source: str) -> int:
@@ -73,13 +89,9 @@ def save_institutional(trade_date: str, market: str, rows: list[dict[str, Any]],
     if not rows:
         return 0
     initialize_database()
-    now = datetime.now(TW_TZ).isoformat(timespec="seconds")
     with get_connection() as connection:
         _schema(connection)
-        connection.executemany(
-            "INSERT OR REPLACE INTO institutional_daily (trade_date, stock_code, market, stock_name, foreign_net, trust_net, dealer_net, total_net, source, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            [(trade_date, r["code"], market, r.get("name"), int(r["foreign"]), int(r["trust"]), int(r["dealer"]), int(r["total"]), source, now) for r in rows],
-        )
+        connection.executemany(_INSERT_INSTITUTIONAL, _institutional_params(trade_date, market, rows, source))
     return len(rows)
 
 
@@ -100,6 +112,67 @@ def has_market(trade_date: str, market: str) -> bool:
         _schema(connection)
         row = connection.execute("SELECT 1 FROM institutional_daily WHERE trade_date = ? AND market = ? LIMIT 1", (trade_date, market)).fetchone()
     return row is not None
+
+
+def _stored_market_rows(trade_date: str, market: str) -> dict[str, tuple[int, int, int, int]]:
+    initialize_database()
+    with get_connection() as connection:
+        _schema(connection)
+        rows = connection.execute(
+            "SELECT stock_code, foreign_net, trust_net, dealer_net, total_net FROM institutional_daily WHERE trade_date = ? AND market = ?",
+            (trade_date, market),
+        ).fetchall()
+    return {str(r["stock_code"]).upper(): (int(r["foreign_net"]), int(r["trust_net"]), int(r["dealer_net"]), int(r["total_net"])) for r in rows}
+
+
+def _stored_sources(trade_date: str, market: str) -> set[str]:
+    with get_connection() as connection:
+        _schema(connection)
+        rows = connection.execute("SELECT DISTINCT source FROM institutional_daily WHERE trade_date = ? AND market = ?", (trade_date, market)).fetchall()
+    return {str(r["source"]) for r in rows}
+
+
+# 櫃買 dailyTrade 直接抓的（指定日期、修正後的正式版）：開放資料／鏡像（可能還是沒修正的舊版）不能蓋掉它
+PROTECTED_SOURCES = frozenset({"tpex-daily"})
+
+
+def save_if_changed(trade_date: str, market: str, rows: list[dict[str, Any]], source: str,
+                    *, protect_sources: frozenset[str] = PROTECTED_SOURCES) -> int:
+    """2026-12-11 例行檢查：這天還沒存就存；存過了但跟新抓的不一樣（櫃買事後修正投信）就整天換成新的。
+    回換掉（或新增）的檔數，0＝一樣不用動。新的一份比存的少一半以上（不完整）不換。
+    存的是 dailyTrade 正式版、新的一份是開放資料／鏡像：不換（2026-12-11 例行檢查（複查）：備援的舊版會把修正後的蓋回去）。
+    刪舊的、寫新的在同一個交易裡，中途失敗不會留下空的一天。"""
+    if not rows:
+        return 0
+    stored = _stored_market_rows(trade_date, market)
+    if not stored:
+        return save_institutional(trade_date, market, rows, source)
+    if source not in protect_sources and _stored_sources(trade_date, market) & protect_sources:
+        return 0
+    if len(rows) < len(stored) * 0.5:
+        return 0
+    changed = sum(1 for r in rows if stored.get(str(r["code"]).upper()) != (int(r["foreign"]), int(r["trust"]), int(r["dealer"]), int(r["total"])))
+    if not changed:
+        return 0
+    with get_connection() as connection:
+        _schema(connection)
+        connection.execute("DELETE FROM institutional_daily WHERE trade_date = ? AND market = ?", (trade_date, market))
+        connection.executemany(_INSERT_INSTITUTIONAL, _institutional_params(trade_date, market, rows, source))
+    return changed
+
+
+def _meta_get(key: str) -> str | None:
+    initialize_database()
+    with get_connection() as connection:
+        _schema(connection)
+        row = connection.execute("SELECT value FROM chips_daily_meta WHERE key = ?", (key,)).fetchone()
+    return None if row is None else str(row[0])
+
+
+def _meta_set(key: str, value: str) -> None:
+    with get_connection() as connection:
+        _schema(connection)
+        connection.execute("INSERT OR REPLACE INTO chips_daily_meta (key, value) VALUES (?, ?)", (key, value))
 
 
 # ------------------------------------------------------------------ 證交所 T86（上市）
@@ -210,6 +283,54 @@ def parse_tpex_3insti(payload: Any) -> tuple[str | None, list[dict[str, Any]]]:
         return None, []
     latest = max(dates)
     return latest, [r for r in rows if r["date"] == latest]
+
+
+DAILY_TRADE_TOTAL_FIELD = "三大法人買賣超股數合計"
+
+
+def parse_tpex_daily_trade(payload: Any) -> tuple[str | None, list[dict[str, Any]]]:
+    """櫃買「三大法人日交易資訊」（insti/dailyTrade，sect=EW）：欄位名重複，只能照位置讀。
+    0 代號、1 名稱、2～4 外資（不含外資自營商）、5～7 外資自營商、8～10 外資合計、11～13 投信、14～16 自營商自行買賣、
+    17～19 自營商避險、20～22 自營商合計、23 三大法人合計；每組是 買進、賣出、買賣超（股）。回 (交易日, rows)，休市回 (日期, [])。"""
+    if not isinstance(payload, dict) or str(payload.get("stat") or "").lower() != "ok":
+        return None, []
+    tables = payload.get("tables") or []
+    table = tables[0] if tables and isinstance(tables[0], dict) else {}
+    raw_date = str(payload.get("date") or "")
+    trade_date = f"{raw_date[:4]}-{raw_date[4:6]}-{raw_date[6:8]}" if len(raw_date) == 8 and raw_date.isdigit() else None
+    data = table.get("data") or []
+    if not data:
+        return trade_date, []
+    fields = [str(f).strip() for f in (table.get("fields") or [])]
+    if len(fields) != 24 or fields[0] != "代號" or fields[23] != DAILY_TRADE_TOTAL_FIELD:
+        raise RuntimeError(f"櫃買 dailyTrade 欄位不符: {fields}")
+    rows = []
+    for row in data:
+        if not isinstance(row, list) or len(row) < 24:
+            continue
+        code = str(row[0]).strip().upper()
+        if not code:
+            continue
+        rows.append({"code": code, "name": str(row[1]).strip(), "date": trade_date,
+                     "foreign": _num(row[10]), "trust": _num(row[13]), "dealer": _num(row[22]), "total": _num(row[23])})
+    return trade_date, rows
+
+
+def fetch_tpex_daily_trade(trade_date: str, fetcher: Callable[[str], Any] | None = None) -> list[dict[str, Any]] | None:
+    """直接抓櫃買 dailyTrade 指定日期；被擋（或 6 小時內被擋過）回 None，休市／還沒公布回 []。"""
+    global _daily_trade_blocked_until
+    if time.time() < _daily_trade_blocked_until:
+        return None
+    call = fetcher or _default_fetcher
+    try:
+        day, rows = parse_tpex_daily_trade(call(TPEX_DAILY_TRADE_URL.format(slash=trade_date.replace("-", "/"))))
+    except Exception as error:  # noqa: BLE001
+        _daily_trade_blocked_until = time.time() + DAILY_TRADE_BACKOFF_SECONDS
+        logger.info("櫃買 dailyTrade 直接抓不到（%s），6 小時內改用開放資料／鏡像", f"{type(error).__name__}: {error}"[:120])
+        return None
+    if day and day != trade_date:
+        return []
+    return rows
 
 
 def _mirror_url(name: str, *, volatile: bool) -> str:
@@ -666,12 +787,19 @@ def collect_once(now: datetime | None = None, fetcher: Callable[[str], Any] | No
         else:
             result["twse"].append({"date": day, "rows": 0, "note": "尚未公布或休市"})
         time.sleep(delay)
-    # 上櫃：最新一天
+    # 上櫃：最新一天。2026-12-11 例行檢查：先直接抓櫃買 dailyTrade（指定日期、修正後的版本），抓不到才用開放資料／鏡像；
+    # 存過的也每輪比一次，櫃買事後修正（鏡像 18:40、20:40 會再推一次）就換掉，原本只在「這天還沒存」時才寫、之後永遠不再看
     try:
-        day, rows, source = fetch_tpex_latest(fetcher)
-        if day and rows and not has_market(day, "OTC"):
-            save_institutional(day, "OTC", rows, source)
-            result["tpex"].append({"date": day, "rows": len(rows), "source": source})
+        direct = fetch_tpex_daily_trade(wanted[0], fetcher) if wanted else None
+        if direct and len(direct) >= 300:
+            day, rows, source = wanted[0], direct, "tpex-daily"
+        else:
+            day, rows, source = fetch_tpex_latest(fetcher)
+        if day and rows:
+            fresh = not has_market(day, "OTC")
+            changed = save_if_changed(day, "OTC", rows, source)
+            if changed:
+                result["tpex"].append({"date": day, "rows": len(rows), "source": source, **({} if fresh else {"changed": changed})})
     except Exception as error:  # noqa: BLE001
         result["errors"].append(f"OTC latest: {type(error).__name__}: {error}"[:200])
     # 上櫃：缺的日子問鏡像（先看鏡像的日期清單，沒有的日子不用一個個試）
@@ -688,7 +816,35 @@ def collect_once(now: datetime | None = None, fetcher: Callable[[str], Any] | No
         if rows:
             save_institutional(day, "OTC", rows, "mirror")
             result["tpex"].append({"date": day, "rows": len(rows), "source": "mirror"})
+    if not result["errors"] and _meta_get(OTC_RECHECK_KEY) is None:
+        result["otcRecheck"] = recheck_recent_otc(wanted, fetcher, delay=max(delay, 2.0) if delay else 0.0)
     return result
+
+
+def recheck_recent_otc(days: list[str], fetcher: Callable[[str], Any] | None = None, *, delay: float = 2.0,
+                       sleep: Callable[[float], None] = time.sleep) -> dict[str, Any]:
+    """2026-12-11 例行檢查（只跑一次）：最近幾個交易日已經存的上櫃法人，跟修正後的版本（dailyTrade 直接抓，抓不到用鏡像那天的檔）比，
+    不一樣就換掉。請求間隔 delay 秒，出錯就停、不記完成（下一輪再試）。"""
+    out: dict[str, Any] = {"checked": [], "changed": {}, "error": None}
+    for position, day in enumerate(d for d in days if has_market(d, "OTC")):
+        if position and delay:
+            sleep(delay)
+        try:
+            rows = fetch_tpex_daily_trade(day, fetcher)
+            source = "tpex-daily"
+            if not rows:
+                rows, source = fetch_tpex_mirror_date(day, fetcher), "mirror"
+        except Exception as error:  # noqa: BLE001
+            out["error"] = f"{day}: {type(error).__name__}: {error}"[:200]
+            break
+        out["checked"].append(day)
+        changed = save_if_changed(day, "OTC", rows, source) if rows else 0
+        if changed:
+            out["changed"][day] = changed
+    if not out["error"]:
+        _meta_set(OTC_RECHECK_KEY, json.dumps({**out, "at": datetime.now(TW_TZ).isoformat(timespec="seconds")}, ensure_ascii=False))
+    logger.info("上櫃法人核對最近幾天：%s", out)
+    return out
 
 
 def collector_status() -> dict[str, Any]:

@@ -274,8 +274,9 @@ def month_ranges(start: date, end: date) -> list[tuple[date, date]]:
 
 
 def refresh(start: date, end: date, *, fetcher: Callable[..., Any], mirror: Callable[[int], Any],
-            sleep: Callable[[float], None], delay: float = 2.0) -> dict[str, Any]:
-    """證交所一個月一份（TWT49U，直接抓）＋櫃買每年一份（鏡像）。fetcher(url, params)→dict、mirror(year)→dict。"""
+            sleep: Callable[[float], None], delay: float = 2.0, current_year: int | None = None) -> dict[str, Any]:
+    """證交所一個月一份（TWT49U，直接抓）＋櫃買每年一份（鏡像）。fetcher(url, params)→dict、mirror(year)→dict。
+    current_year：明年的櫃買檔案還沒出（HTTP 404）＝還沒公布，記在 notPublished，不算錯誤（2026-12-11 例行檢查）。"""
     out: dict[str, Any] = {"twse": 0, "tpex": 0, "changed": 0, "errors": []}
     events: list[dict[str, Any]] = []
     for first, last in month_ranges(start, end):
@@ -293,6 +294,9 @@ def refresh(start: date, end: date, *, fetcher: Callable[..., Any], mirror: Call
             events.extend(rows)
             out["tpex"] += len(rows)
         except Exception as exc:  # noqa: BLE001
+            if current_year is not None and year > current_year and getattr(exc, "code", None) == 404:
+                out.setdefault("notPublished", []).append(year)   # 2026-12-11 例行檢查：12 月問明年的檔案 404 是正常的
+                continue
             out["errors"].append(f"TPEx 除權息 {year}: {type(exc).__name__}: {exc}"[:200])
     out["changed"] = save_events(events)
     return out

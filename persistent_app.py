@@ -101,7 +101,7 @@ from otc_index_service import get_otc_index_service
 from otc_index_store import save_index_bars_5m
 from stock_history_service import get_stock_history_bars_1m, get_stock_history_bars_5m
 from stock_bar_bootstrap import stock_bar_repair_status
-from stock_bar_repair_collector import backfill_pause_reason, start_stock_bar_repair_collector
+from stock_bar_repair_collector import backfill_pause_reason, repair_collector_running, start_stock_bar_repair_collector
 from quote_service import get_quote_service
 
 # 證交所整批抓不到時（2026-10-21 12:10 被切連線），首頁報價改用 Shioaji 逐筆成交供應
@@ -294,7 +294,7 @@ def get_persistence_status() -> dict[str, Any]:
             "otcGapBackfill": otc_gap_backfill_state(),
             "groupHistoryBackfill": group_history_backfill_state(),
             "barsHistory": bars_history_status(),
-            "stockBarAutoRepairEnabled": False,
+            "stockBarAutoRepairEnabled": repair_collector_running(),   # 2026-12-11 例行檢查：原本寫死 False，執行緒明明在跑
             "stockBarAutoRepair": stock_bar_repair_status(),
             "mainForceBackfillPausedReason": backfill_pause_reason(),
             "klineSignalBackfillCollectorEnabled": os.getenv(
@@ -481,6 +481,43 @@ def get_history_sources(
     # 統計放在 probe 之後才拿，成交量單位校準、資料集自動換名這些 probe 觸發的結果才看得到。
     data["sources"] = history_sources_status()
     return {"status": "ok", "data": data}
+
+
+# 2026-12-11 例行檢查：過去幾天 5 分K（少 13:25、開盤價不對）手動重建；不會自己跑，預設只試算
+@app.post("/api/hub/stock-bars/rebuild-days")
+def post_stock_bars_rebuild_days(
+    dates: str = Query(..., description="YYYY-MM-DD，逗號分開"),
+    codes: str | None = Query(None, description="不帶就是收盤後校正那份（族群股＋逐筆股）"),
+    dry_run: bool = Query(True),
+    source: str = Query("shioaji", pattern="^(shioaji|yahoo)$"),
+    budget_mb: float = Query(40.0, gt=0, le=300),
+    reserve_mb: float = Query(150.0, ge=100),
+    spacing_seconds: float = Query(1.0, ge=0.2, le=30),
+    include_empty: bool = Query(False),
+    max_code_days: int = Query(2000, ge=1, le=5000),
+    allow_during_session: bool = Query(False),
+) -> dict[str, Any]:
+    from stock_bars_5m_rebuild import start_rebuild
+
+    try:
+        result = start_rebuild(
+            [item for item in dates.split(",") if item.strip()],
+            [item for item in codes.split(",") if item.strip()] if codes else None,
+            dry_run=dry_run, source=source, budget_mb=budget_mb, reserve_mb=reserve_mb,
+            spacing_seconds=spacing_seconds, include_empty=include_empty, max_code_days=max_code_days,
+            allow_during_session=allow_during_session,
+        )
+    except ValueError as exc:
+        from fastapi import HTTPException
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {"status": "ok", **result}
+
+
+@app.get("/api/hub/stock-bars/rebuild-days/status")
+def get_stock_bars_rebuild_days_status() -> dict[str, Any]:
+    from stock_bars_5m_rebuild import rebuild_status
+
+    return {"status": "ok", **rebuild_status()}
 
 
 @app.post("/api/hub/main-force-flip/backfill")

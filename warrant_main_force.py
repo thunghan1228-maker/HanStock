@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import threading
 import time
 from collections import defaultdict, deque
@@ -288,15 +289,29 @@ def plan_paused(now: float | None = None) -> bool:
     return (now if now is not None else time.time()) < _paused_until
 
 
-def _note_error(error: Exception) -> None:
-    """FinMind 說方案等級不夠（Your level is ...）：暫停一段時間、清掉排隊，升級後會自己恢復。"""
+def _plan_resume_at(now: float) -> float:
+    """方案不夠時要停到幾點：隔天台北 08:00（至少 PLAN_PAUSE_SECONDS）。2026-12-11 例行檢查：原本只停 6 小時，晚上會一直重打"""
+    tomorrow = datetime.fromtimestamp(now, TAIPEI).date() + timedelta(days=1)
+    morning = datetime(tomorrow.year, tomorrow.month, tomorrow.day, 8, 0, tzinfo=TAIPEI).timestamp()
+    return max(now + PLAN_PAUSE_SECONDS, morning)
+
+
+def _note_error(error: Exception, now: float | None = None) -> None:
+    """FinMind 說方案等級不夠（Your level is ...）：暫停到隔天早上、清掉排隊；升級後最晚到那時候恢復（不會更早）。"""
     global _paused_until
-    if "Your level is" in str(error):
-        _paused_until = time.time() + PLAN_PAUSE_SECONDS
+    text = str(error)
+    if "Your level is" in text:
+        _paused_until = _plan_resume_at(now if now is not None else time.time())
+        match = re.search(r"Your level is\s+([A-Za-z0-9_]+)", text)
+        level = match.group(1) if match else ""
+        until = datetime.fromtimestamp(_paused_until, TAIPEI)
         with _lock:
             _queue.clear()
             _queued.clear()
-            _runtime["pausedReason"] = "FinMind 方案不夠（權證分點要 Sponsor），暫停到 " + datetime.fromtimestamp(_paused_until, TAIPEI).isoformat(timespec="minutes")
+            _runtime["pausedReason"] = (
+                f"FinMind 帳號等級{('是 ' + level + '，') if level else '不夠，'}權證分點資料要 Sponsor 等級才查得到，"
+                f"先暫停，{until.strftime('%m/%d %H:%M')} 再試（升級的話，最晚那時候就會恢復）")   # 2026-12-11 例行檢查（複查）：升級後不會馬上恢復，要等到這個時間
+            _runtime["pausedUntil"] = until.isoformat(timespec="minutes")
 
 
 def enqueue(stock_code: str) -> None:
@@ -383,6 +398,9 @@ def warrant_main_force_payload(stock_code: str, days: int = 120, *, start: bool 
         runtime = dict(_runtime)
         queued = stock_code in _queued
     runtime["paused"] = plan_paused()
+    if not runtime["paused"]:   # 2026-12-11 例行檢查：暫停過了就不要再顯示舊的暫停原因
+        runtime.pop("pausedReason", None)
+        runtime.pop("pausedUntil", None)
     return {
         "status": "ok", "code": stock_code,
         "rows": [{"date": r["trade_date"], "net": r["net"], "topBuy": r["top_buy"], "topSell": r["top_sell"],

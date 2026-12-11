@@ -33,6 +33,7 @@ from typing import Any, Callable
 
 from database import get_connection, initialize_database
 from heilong_backtest import _schema as _heilong_schema
+from single_flight import single_flight
 from stock_groups import SPECIAL_GROUP_NAMES, STOCK_GROUPS
 
 logger = logging.getLogger(__name__)
@@ -461,9 +462,14 @@ def screen(raw: dict[str, Any] | None = None, date: str | None = None, *, in_uni
     if hit and hit[0] == key and time.time() - hit[1] < CACHE_SECONDS:
         facts = hit[2]
     else:
-        facts = _facts(day, dates)
-        with _lock:
-            _cache[day] = (key, time.time(), facts)
+        # 2026-12-11 例行檢查：收盤後快取失效時 7 個請求同時各算一次（每個 90 秒）→ 同一份只算一次，其他的等它
+        def build() -> dict[str, Any]:
+            built = _facts(day, dates)
+            with _lock:
+                _cache[day] = (key, time.time(), built)
+            return built
+
+        facts = single_flight(("screener", key), build)
     sword = None
     if p["sword"] is not None:
         sword = (set(facts["maOrder"][:p["sword"]]), set(facts["chipOrder"][:p["sword"]]))

@@ -14,6 +14,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from single_flight import single_flight
+
 # bars：舊到新，(日期, 最高, 最低, 收盤, 成交量張)；最後一根是資料日
 Bar = tuple[str, float, float, float, float]
 
@@ -338,7 +340,13 @@ def detect_all(bars: list[Bar]) -> dict[str, dict[str, Any]]:
 
 def payload(as_of: str | None = None, codes: list[str] | None = None) -> dict[str, Any]:
     """全部族群股（或指定代號）在 as_of（預設最新日K）那天的形態候選：只列至少符合一種形態的，每檔 patterns＝{vcp, hl, w, hs}。
-    日K用 brew_launch 的載入（約 420 個日曆天）。給系統選股、醞釀／發動的形態標籤、盤中突破提醒用。"""
+    日K用 brew_launch 的載入（約 420 個日曆天）。給系統選股、醞釀／發動的形態標籤、盤中突破提醒用。
+    2026-12-11 例行檢查：同樣的查詢同時來好幾個（收盤後一起重算時一個要 90 秒）只算一次，其他的等它。"""
+    key = ("patterns", as_of, tuple(sorted({str(c).strip().upper() for c in codes})) if codes else None)
+    return single_flight(key, lambda: _payload(as_of, codes))
+
+
+def _payload(as_of: str | None, codes: list[str] | None) -> dict[str, Any]:
     from datetime import datetime, timedelta
 
     from brew_launch import _latest_bar_date, _load_bars

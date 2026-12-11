@@ -25,7 +25,7 @@ from typing import Any, Callable
 
 from chips_daily import TPEX_MIRROR_BASE
 from database import get_connection, initialize_database
-from official_daily_bars import TSE_DAY_COMPLETE_MIN, UTC, _save_day, fetch_json, fetch_twse_day
+from official_daily_bars import TSE_DAY_COMPLETE_MIN, UTC, _save_day, fetch_json, fetch_twse_day, shares_to_lots
 import dividend_adjust
 from price_adjust import detect_halt_jumps, load_events, market_days, parse_official_table, quote_ref_events, save_events
 
@@ -293,7 +293,7 @@ def import_otc_from_mirror(start: date, end: date, *, raw: Callable[[str], bytes
                     bars.append({"stock_code": str(code).strip().upper(), "stock_name": str(name or code), "market": "OTC",
                                  "time": datetime.combine(date.fromisoformat(day), datetime.min.time(), tzinfo=UTC),
                                  "open": float(o), "high": float(h), "low": float(l), "close": float(c),
-                                 "volume": max(0, int((volume or 0) / 1000))})
+                                 "volume": shares_to_lots(volume)})
                 result["inserted"] += _save_day(bars)
                 result["days"] += 1
             for row in rows:
@@ -316,7 +316,8 @@ def repair_otc_from_mirror(today: date, *, months: int = OTC_REPAIR_MONTHS, raw:
     2026-10-07 查到 8/21～8/27、9/07～9/09 的上櫃日K整段錯一天（存的是前一個交易日的行情，8/21、9/07 跟前一天一模一樣）：
     當天櫃買還沒公布就去抓，拿到前一天的行情當成當天存進去，之後 ON CONFLICT DO NOTHING 就再也蓋不掉；
     均線、布林、創高天數全部跟著錯（飆股雷達對嗨投資的布林帶寬就是這樣對不上）。今天的不核對（鏡像 16:50 才更新）。"""
-    result: dict[str, Any] = {"months": [], "checked": 0, "repaired": 0, "days": {}, "filled": 0, "filledDays": {}, "error": None}
+    result: dict[str, Any] = {"months": [], "checked": 0, "repaired": 0, "days": {}, "filled": 0, "filledDays": {},
+                              "volumeRaised": 0, "volumeDays": {}, "error": None}
     try:
         index = json.loads(_mirror_get("quotes/index.json", volatile=True, raw=raw).decode("utf-8"))
     except Exception as exc:  # noqa: BLE001
@@ -357,11 +358,12 @@ def repair_otc_from_mirror(today: date, *, months: int = OTC_REPAIR_MONTHS, raw:
             with get_connection() as connection:
                 have = {
                     str(r["stock_code"]).upper(): r for r in connection.execute(
-                        """SELECT b.stock_code, b.bar_time, b.open, b.high, b.low, b.close FROM bars_1d b
+                        """SELECT b.stock_code, b.bar_time, b.open, b.high, b.low, b.close, b.volume FROM bars_1d b
                            JOIN stocks s ON s.stock_code = b.stock_code
                            WHERE s.market = 'OTC' AND b.bar_time >= ? AND b.bar_time < ? || 'z'""", (day, day)).fetchall()
                 }
                 fixes = []
+                raises = []   # 2026-12-11 例行檢查：價格對得上、鏡像（櫃買最終行情）的量比較大 → 只把量補大（早期版本少了盤後定價、鉅額）
                 missing = []
                 for row in rows:
                     try:
@@ -375,17 +377,24 @@ def repair_otc_from_mirror(today: date, *, months: int = OTC_REPAIR_MONTHS, raw:
                         missing.append({"stock_code": str(code).strip().upper(), "stock_name": str(_name or code), "market": "OTC",
                                         "time": datetime.combine(date.fromisoformat(day), datetime.min.time(), tzinfo=UTC),
                                         "open": prices[0], "high": prices[1], "low": prices[2], "close": prices[3],
-                                        "volume": max(0, int((volume or 0) / 1000))})
+                                        "volume": shares_to_lots(volume)})
                     if old is None or min(prices) <= 0 or is_today:
                         continue
                     result["checked"] += 1
                     if any(abs(float(old[k]) - v) > 1e-6 for k, v in zip(("open", "high", "low", "close"), prices)):
-                        fixes.append((*prices, max(0, int((volume or 0) / 1000)), old["stock_code"], old["bar_time"]))
+                        fixes.append((*prices, shares_to_lots(volume), old["stock_code"], old["bar_time"]))
+                    elif shares_to_lots(volume) > int(old["volume"] or 0):
+                        lots = shares_to_lots(volume)
+                        raises.append((lots, old["stock_code"], old["bar_time"], lots))
                 if fixes:
                     connection.executemany(
                         "UPDATE bars_1d SET open = ?, high = ?, low = ?, close = ?, volume = ? WHERE stock_code = ? AND bar_time = ?", fixes)
                     result["repaired"] += len(fixes)
                     result["days"][day] = len(fixes)
+                if raises:
+                    connection.executemany("UPDATE bars_1d SET volume = ? WHERE stock_code = ? AND bar_time = ? AND volume < ?", raises)
+                    result["volumeRaised"] += len(raises)
+                    result["volumeDays"][day] = len(raises)
             if missing:
                 result["filled"] += _save_day(missing)
                 result["filledDays"][day] = len(missing)
@@ -437,7 +446,8 @@ def refresh_dividends(start: date, today: date, *, fetcher: Callable[..., Any] =
     def mirror(year: int) -> Any:
         return json.loads(_mirror_get(f"actions/exdiv-{year}.json", volatile=year >= today.year, raw=raw).decode("utf-8"))
 
-    return dividend_adjust.refresh(begin, end, fetcher=fetcher, mirror=mirror, sleep=sleep, delay=TWSE_DELAY_SECONDS)
+    return dividend_adjust.refresh(begin, end, fetcher=fetcher, mirror=mirror, sleep=sleep, delay=TWSE_DELAY_SECONDS,
+                                   current_year=today.year)   # 2026-12-11 例行檢查：明年的櫃買檔案 404＝還沒公布
 
 
 def infer_events(start: date) -> int:
@@ -465,6 +475,21 @@ def infer_events(start: date) -> int:
 
 # ------------------------------------------------------------------ 一輪
 
+def volume_raised_before_tail(volume_days: Any, today: date) -> bool:
+    """2026-12-11 例行檢查：上櫃量補大的日子有沒有比「黑龍表每次一定重算的最新幾天」更早（黑龍表存了 volume、val5，
+    平常只重算最新 3 天，更早的要整張重算才會換掉舊的量）。保守算：今天之前最近 2 個交易日一定在重算範圍裡。"""
+    days = sorted(str(d) for d in volume_days)
+    if not days:
+        return False
+    try:
+        from trading_days import previous_trading_day
+
+        cutoff = previous_trading_day(previous_trading_day(today))
+    except Exception:  # noqa: BLE001
+        cutoff = today - timedelta(days=4)
+    return days[0] < cutoff.isoformat()
+
+
 def run_once(*, rebuild_heilong: bool = True) -> dict[str, Any]:
     """補一輪：上市→上櫃→還原事件→（有新東西就）重算黑龍表。同時只跑一個。"""
     if not _run_lock.acquire(blocking=False):
@@ -478,7 +503,7 @@ def run_once(*, rebuild_heilong: bool = True) -> dict[str, Any]:
         tse = backfill_tse(start, today)
         otc = import_otc_from_mirror(start, today)
         repair = repair_otc_from_mirror(today)
-        _update(otcRepair={k: repair.get(k) for k in ("months", "checked", "repaired", "days", "filled", "filledDays", "error")})
+        _update(otcRepair={k: repair.get(k) for k in ("months", "checked", "repaired", "days", "filled", "filledDays", "volumeRaised", "volumeDays", "error")})
         _update(phase="events")
         official = refresh_official_events(start.year, today.year)
         inferred = infer_events(start)
@@ -494,7 +519,7 @@ def run_once(*, rebuild_heilong: bool = True) -> dict[str, Any]:
         _update(coverage=after)
         heilong: dict[str, Any] | None = None
         changed = (tse.get("inserted", 0) or otc.get("inserted", 0) or otc.get("events", 0) or inferred or dividends.get("changed", 0) or repair.get("repaired", 0)
-                   or repair.get("filled", 0) or (before.get("bars") != after.get("bars")))
+                   or repair.get("filled", 0) or repair.get("volumeRaised", 0) or (before.get("bars") != after.get("bars")))
         if rebuild_heilong and changed:
             _update(phase="heilong")
             try:
@@ -502,7 +527,8 @@ def run_once(*, rebuild_heilong: bool = True) -> dict[str, Any]:
 
                 # 修過舊日子的上櫃日K（不只最新 3 天）也要整張重算，不然黑龍表留著錯的均線分數
                 bulk = (int(tse.get("inserted", 0) or 0) + int(otc.get("inserted", 0) or 0) >= BULK_INSERTED
-                        or bool(repair.get("repaired")) or bool(repair.get("filled")))
+                        or bool(repair.get("repaired")) or bool(repair.get("filled"))
+                        or volume_raised_before_tail(repair.get("volumeDays") or {}, today))
                 heilong = rebuild_heilong_table(force=bulk)
             except Exception as exc:  # noqa: BLE001
                 logger.exception("bars history: heilong rebuild failed")

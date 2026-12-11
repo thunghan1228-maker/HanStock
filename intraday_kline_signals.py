@@ -29,13 +29,14 @@ from market_data_hub import BAR_INTERVAL_5M_MS
 from otc_index import taipei_minute_of_day, taipei_trade_date
 from stock_bars_5m_store import (
     bars_5m_coverage_complete,
+    bars_5m_coverage_report,
     load_stock_bars_5m_before,
     load_stock_bars_5m_on,
     prune_stock_bars_5m,
     save_stock_bars_5m,
     save_stock_bars_5m_many,
 )
-from stock_groups import SPECIAL_GROUP_NAMES, STOCK_GROUPS
+from stock_groups import SPECIAL_GROUP_NAMES, STOCK_GROUPS, tick_scan_codes
 
 logger = logging.getLogger("hanstock.intraday_kline_signals")
 
@@ -843,6 +844,21 @@ def get_intraday_kline_signal_monitor() -> IntradayKlineSignalMonitor:
     return _monitor
 
 
+def _correction_priority(code: str, trade_date: str, base_codes: set[str]) -> str:
+    """收盤後校正重抓這檔要用哪一份永豐額度（2026-12-11 例行檢查）。
+
+    只有「一般族群股、而且當天根數不齊」（以前就會重抓的那種）用 backfill（可以用到收盤後校正保留的額度）。
+    新加進來的逐筆股、或根數齊了只是價格跟官方日K對不上的（新的檢查，12/11 那種一次幾百檔），用 interactive_strict：
+    剩不到保留額度（HANSTOCK_HISTORY_INTERACTIVE_RESERVE_MB）、或量不到剩多少，就改走 FinMind／Yahoo，不會把最後那點額度燒光。"""
+    if code not in base_codes:
+        return "interactive_strict"
+    try:
+        report = bars_5m_coverage_report(code, trade_date)
+    except Exception:  # noqa: BLE001
+        return "backfill"
+    return "backfill" if not report.get("structureOk") else "interactive_strict"
+
+
 def backfill_today_kline_signals(
     *, service: Any = None, hub: Any = None, trade_date: str | None = None, delay: float = 0.3,
     local_only: bool = False,
@@ -882,13 +898,22 @@ def backfill_today_kline_signals(
 
     trade_date = trade_date or datetime.now(TW_TZ).strftime("%Y-%m-%d")
     # 只重算 55 個一般族群的股票（2026-09-24 使用者：不在族群裡的不要掃，浪費 Shioaji 歷史額度）
-    codes = sorted({
+    base_codes = sorted({
         str(code).strip().upper()
         for name, stocks in STOCK_GROUPS.items() if name not in SPECIAL_GROUP_NAMES
         for code, _ in stocks
     })
+    # 2026-12-11 例行檢查：台積電只在「股期標的」、不在一般族群，收盤後校正從來沒重算過它的 5 分K（每天少 13:25 那根）；
+    # 「其他」那組、XQ 細產業新增的逐筆股（tick_scan_codes 多出來的 227 檔）也一樣。這些排在族群股後面，
+    # 而且一律用 interactive 額度（剩不到保留額度就走 Yahoo 備援），不吃收盤後校正保留給族群股的那份。
+    # 這些只修 K 棒、不重算 K 線訊號：即時路徑也只掃族群股（market_data_hub industry_group_codes），
+    # 不然收盤後 20MA 轉折、盤中選股會冒出一堆不在族群裡的股票。盤中 local_only 只重播族群股。
+    base_set = set(base_codes)
+    extra_codes = [] if local_only else sorted({str(code).strip().upper() for code in tick_scan_codes()} - base_set)
+    codes = base_codes + extra_codes
     monitor = get_intraday_kline_signal_monitor()
     processed = 0
+    codes_interactive = 0
     bars_replayed = 0
     signals_emitted = 0
     bars_stored = 0
@@ -930,23 +955,29 @@ def backfill_today_kline_signals(
                 # （創高黑龍改成 09:00 起算當天，早上 9～11 點符合的要補得回來；盤中重新部署
                 # 記憶體狀態歸零後漏掉的訊號也一起補齊），跟歷史 kbars 重抓一樣先刪掉這檔今天的
                 # K 線訊號再整批重算。
-                local_bars = load_stock_bars_5m_on(code, trade_date)
-                if local_bars:
-                    replay(code, local_bars)
+                if code in base_set:
+                    local_bars = load_stock_bars_5m_on(code, trade_date)
+                    if local_bars:
+                        replay(code, local_bars)
                 codes_skipped_complete += 1
                 processed += 1
                 continue
-            # priority=backfill：永豐額度留給收盤後校正的那一份也可以用（開圖等即時需求剩不到保留額度就走備援）
-            result = get_stock_history_bars_5m(code, calendar_days=3, service=service, hub=hub, priority="backfill")
+            # priority=backfill：永豐額度留給收盤後校正的那一份也可以用（開圖等即時需求剩不到保留額度就走備援）；
+            # 新加的檢查用 interactive_strict（見 _correction_priority）
+            priority = _correction_priority(code, trade_date, base_set)
+            if priority != "backfill":
+                codes_interactive += 1
+            result = get_stock_history_bars_5m(code, calendar_days=3, service=service, hub=hub, priority=priority)
             all_bars = sorted(result.get("bars", []), key=lambda b: int(b["ts"]))
             todays_bars = [b for b in all_bars if taipei_trade_date(int(b["ts"])) == trade_date]
             # kbars 裡 trade_date 之前那幾天的 K 棒直接當 MA20 種子（比本機 bars_5m 更不依賴
             # 前一天有沒有存到）；週一 calendar_days=3 抓不到上週五時，reset 會退回本機資料。
             prior_bars = [b for b in all_bars if taipei_trade_date(int(b["ts"])) < trade_date]
-            if todays_bars:
-                replay(code, todays_bars, seed_bars=prior_bars)
-            else:
-                monitor.reset_for_backfill(code, trade_date, seed_bars=prior_bars)
+            if code in base_set:   # 逐筆股只存 K 棒（下面），不碰訊號、不動偵測狀態（2026-12-11 例行檢查）
+                if todays_bars:
+                    replay(code, todays_bars, seed_bars=prior_bars)
+                else:
+                    monitor.reset_for_backfill(code, trade_date, seed_bars=prior_bars)
             # 這幾天的 5 分 K 一併存進 bars_5m：明天開盤 MA20 的種子就齊了，即時路徑
             # 沒訂閱到的股票也有。
             try:
@@ -966,6 +997,8 @@ def backfill_today_kline_signals(
     return {
         "tradeDate": trade_date,
         "codeCount": len(codes),
+        "extraCodeCount": len(extra_codes),
+        "codesInteractive": codes_interactive,
         "codesProcessed": processed,
         "codesSkippedComplete": codes_skipped_complete,
         "codesSkippedGap": codes_skipped_gap,

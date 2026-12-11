@@ -86,9 +86,13 @@ class YahooParserTests(unittest.TestCase):
 
         bars = parse_yahoo_chart(payload, "2026-09-22", "2026-09-22")
 
-        self.assertEqual([b["ts"] for b in bars], [ts("2026-09-22", 9, 0)])  # None 那根跳過，13:30 不在正式盤
+        # None 那根跳過；13:30 是收盤撮合，個股要留（2026-12-11 例行檢查，原本丟掉 → 5 分K 少最後一根）
+        self.assertEqual([b["ts"] for b in bars], [ts("2026-09-22", 9, 0), ts("2026-09-22", 13, 30)])
         self.assertEqual(bars[0]["volume"], 25)
         self.assertEqual(bars[0]["close"], 100.5)
+        # 櫃買指數那條路（keep_close_match=False）照舊不留 13:30
+        index_bars = parse_yahoo_chart(payload, "2026-09-22", "2026-09-22", keep_close_match=False)
+        self.assertEqual([b["ts"] for b in index_bars], [ts("2026-09-22", 9, 0)])
 
     def test_chart_error_raises(self) -> None:
         with self.assertRaises(RuntimeError):
@@ -571,6 +575,135 @@ class IndexSourceTests(unittest.TestCase):
         self.assertTrue(probe["finmind"]["ok"])
         self.assertIn(("finmind", "TPEX"), seen)
         self.assertEqual(sorted({s for s, _ in seen if s != "finmind"}), ["%5ETWO", "%5ETWOII"])
+
+
+def yahoo_session_payload(days: list[str], *, regular_close: float, close_match: float, close_match_ohl_missing: bool = False) -> dict:
+    """Yahoo 1 分K 的樣子（2026-12-11 正式環境實測）：09:00～13:24 每分鐘都有、13:25～13:29 收盤集合競價沒有成交（沒有這幾分鐘）、
+    13:30 那分鐘量 0、收盤價＝官方收盤；之後 13:31 也可能多一根。價格是 float32。"""
+    stamps, opens, highs, lows, closes, volumes = [], [], [], [], [], []
+    for day in days:
+        minute = 9 * 60
+        while minute < 13 * 60 + 25:
+            stamps.append(ts(day, minute // 60, minute % 60) // 1000)
+            opens.append(regular_close)
+            highs.append(regular_close + 0.4000015258789)   # float32 雜訊
+            lows.append(regular_close)
+            closes.append(regular_close)
+            volumes.append(3000)
+            minute += 1
+        stamps.append(ts(day, 13, 30) // 1000)
+        opens.append(None if close_match_ohl_missing else close_match)
+        highs.append(None if close_match_ohl_missing else close_match)
+        lows.append(None if close_match_ohl_missing else close_match)
+        closes.append(close_match)
+        volumes.append(0)
+        stamps.append(ts(day, 13, 31) // 1000)
+        opens.append(close_match); highs.append(close_match); lows.append(close_match); closes.append(close_match); volumes.append(0)
+    return {"chart": {"result": [{
+        "timestamp": stamps,
+        "indicators": {"quote": [{"open": opens, "high": highs, "low": lows, "close": closes, "volume": volumes}]},
+    }], "error": None}}
+
+
+class ClosingMatchMinuteTests(unittest.TestCase):
+    """2026-12-11 例行檢查：Yahoo 1 分K 有 13:30 收盤撮合那分鐘（台積電 C2010 V0），_make_bar 把它丟了，
+    aggregate_1m_to_5m（PR #481）根本看不到 → 5 分K 每天 53 根、最後一根 13:20、收 2020（官方 2010）。"""
+
+    def test_yahoo_then_aggregate_gives_54_bars_a_day_and_the_last_close_is_the_close_match(self) -> None:
+        from otc_index import aggregate_1m_to_5m
+
+        days = ["2026-12-10", "2026-12-11"]
+        for missing in (False, True):
+            with self.subTest(close_match_ohl_missing=missing):
+                payload = yahoo_session_payload(days, regular_close=2020.0, close_match=2010.0, close_match_ohl_missing=missing)
+                bars_1m = parse_yahoo_chart(payload, days[0], days[-1])
+                bars_5m = aggregate_1m_to_5m(bars_1m, include_current=True, now_ms=ts("2026-12-11", 20, 0))
+                for day in days:
+                    day_bars = [b for b in bars_5m if module.taipei_trade_date(b["ts"]) == day]
+                    self.assertEqual(len(day_bars), 54)
+                    last = day_bars[-1]
+                    self.assertEqual(last["ts"], ts(day, 13, 25))
+                    self.assertEqual(last["close"], 2010.0)
+                    self.assertEqual(last["low"], 2010.0)
+                    self.assertEqual(day_bars[-2]["ts"], ts(day, 13, 20))
+                    self.assertEqual(day_bars[-2]["close"], 2020.0)
+                # 13:31 那根不是正式盤，不留；1 分K 最後一根是 13:30
+                self.assertEqual(bars_1m[-1]["ts"], ts("2026-12-11", 13, 30))
+
+    def test_float32_noise_is_rounded_to_two_decimals(self) -> None:
+        bars = parse_yahoo_chart(yahoo_session_payload(["2026-12-11"], regular_close=85.0, close_match=85.4), "2026-12-11", "2026-12-11")
+        self.assertEqual(bars[0]["high"], 85.4)
+        self.assertEqual(bars[-1]["close"], 85.4)
+
+    def test_otc_index_and_five_minute_interval_keep_the_old_session_filter(self) -> None:
+        payload = yahoo_session_payload(["2026-12-11"], regular_close=250.0, close_match=251.0)
+        index_bars = fetch_yahoo_minute_bars("OTC_INDEX", "2026-12-11", "2026-12-11", fetcher=lambda url, params: payload)
+        self.assertEqual(module.taipei_trade_date(index_bars[-1]["ts"]), "2026-12-11")
+        self.assertEqual(index_bars[-1]["ts"], ts("2026-12-11", 13, 24))
+        stock_5m = fetch_yahoo_minute_bars("2330", "2026-12-11", "2026-12-11", market="TSE", interval="5m", fetcher=lambda url, params: payload)
+        self.assertEqual(stock_5m[-1]["ts"], ts("2026-12-11", 13, 24))
+        stock_1m = fetch_yahoo_minute_bars("2330", "2026-12-11", "2026-12-11", market="TSE", fetcher=lambda url, params: payload)
+        self.assertEqual(stock_1m[-1]["ts"], ts("2026-12-11", 13, 30))
+
+
+class FinMindLevelBlockTests(unittest.TestCase):
+    """2026-12-11 例行檢查：FinMind 免費帳號回「Your level is register」，原本只停 10 分鐘，之後每檔又白打一次。
+    改成今天剩下的時間都不再問 FinMind（Yahoo 第一），隔天再試。"""
+
+    LEVEL_BODY = '{"msg":"Your level is register. Please update your user level","status":400}'
+
+    def setUp(self) -> None:
+        module._reset_runtime_state()
+        self.env = patch.dict(os.environ, {"FINMIND_TOKEN": "dummy"})
+        self.env.start()
+
+    def tearDown(self) -> None:
+        self.env.stop()
+        module._reset_runtime_state()
+
+    def _fetcher(self, calls: list[str]):
+        def fetcher(url, params):
+            if url.startswith(module.FINMIND_DATA_URL):
+                calls.append("finmind")
+                raise module.SourceHttpError(400, "Bad Request", self.LEVEL_BODY)
+            calls.append("yahoo")
+            return yahoo_payload(1000)
+        return fetcher
+
+    def test_level_error_drops_finmind_for_the_rest_of_the_taipei_day(self) -> None:
+        calls: list[str] = []
+        with patch.object(module, "_taipei_today", return_value="2026-12-11"):
+            _, first = fetch_minute_bars_chain("2374", "2026-09-22", "2026-09-22", market="TSE", fetcher=self._fetcher(calls))
+            module._finmind_blocked_until = 0.0   # 10 分鐘的短暫封鎖過了也一樣不打
+            _, second = fetch_minute_bars_chain("2317", "2026-09-22", "2026-09-22", market="TSE", fetcher=self._fetcher(calls))
+            status = module.history_sources_status()
+        self.assertEqual((first, second), ("yahoo", "yahoo"))
+        self.assertEqual(calls, ["finmind", "yahoo", "yahoo"])
+        self.assertEqual(status["order"], ["yahoo"])
+        self.assertEqual(status["finmind"]["levelBlockedDate"], "2026-12-11")
+        self.assertTrue(status["finmind"]["levelBlockedToday"])
+
+        calls.clear()
+        with patch.object(module, "_taipei_today", return_value="2026-12-14"):   # 隔天（週一）再試一次
+            module._finmind_blocked_until = 0.0
+            fetch_minute_bars_chain("2374", "2026-09-22", "2026-09-22", market="TSE", fetcher=self._fetcher(calls))
+            self.assertEqual(module.source_order(), ("yahoo",))   # 又被拒 → 週一也只走 Yahoo
+        self.assertEqual(calls[0], "finmind")
+
+    def test_other_4xx_errors_keep_the_short_block_only(self) -> None:
+        def fetcher(url, params):
+            if url.startswith(module.FINMIND_DATA_URL):
+                raise module.SourceHttpError(400, "Bad Request", '{"msg":"bad date"}')
+            return yahoo_payload(1000)
+
+        fetch_minute_bars_chain("2374", "2026-09-22", "2026-09-22", market="TSE", fetcher=fetcher)
+        self.assertEqual(module.source_order(), ("finmind", "yahoo"))
+        self.assertIsNone(module.history_sources_status()["finmind"]["levelBlockedDate"])
+
+    def test_index_call_never_sets_the_day_block(self) -> None:
+        with self.assertRaises(module.SourceHttpError):
+            module.fetch_finmind_minute_bars("OTC_INDEX", "2026-09-22", "2026-09-22", fetcher=self._fetcher([]), block_on_error=False)
+        self.assertEqual(module.source_order(), ("finmind", "yahoo"))
 
 
 if __name__ == "__main__":
