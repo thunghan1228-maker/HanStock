@@ -21,6 +21,7 @@ import os
 import threading
 import time
 from bisect import bisect_left
+from collections import deque
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable
 
@@ -1384,8 +1385,12 @@ def attach_hot_groups(series: dict[str, StockSeries], groups: dict[str, list[str
 
 
 def pullback_base(s: StockSeries, i: int, *, need_group: bool = True, group_top: int = HOT_GROUP_TOP,
-                  max_shares: int = SMALL_MID_MAX_SHARES) -> dict[str, Any] | None:
-    """強勢族群拉回的選股條件（不含大盤濾網、不含拉回／突破那一天的型態）。"""
+                  max_shares: int = SMALL_MID_MAX_SHARES, pure: bool = False) -> dict[str, Any] | None:
+    """強勢族群拉回的選股條件（不含大盤濾網、不含拉回／突破那一天的型態）。
+    pure＝True（2026-12-12 使用者：影片量價，影片版「量價回踩」比較用）：不看族群、股本、營收、法人，只留價量那幾條。
+    影片版從第 59 根起就能算（60 日最高收盤用 close[i-59..i]，60 日線第 59 根就有）；跟本機三年回測同一個定義，所以不套正式版的 i < 60。"""
+    if pure:
+        return _pure_trend(s, i) if i >= 59 and s.basic_ok(i) else None
     if not s.basic_ok(i) or i < 60:
         return None
     rank = s.hot_rank.get(s.dates[i])
@@ -1412,6 +1417,19 @@ def pullback_base(s: StockSeries, i: int, *, need_group: bool = True, group_top:
             "instDays": sum(1 for x in nets if x > 0), "capital": round(s.shares * 10 / 1e8, 1)}
 
 
+def _pure_trend(s: StockSeries, i: int) -> dict[str, Any] | None:
+    """影片版「量價回踩」的選股條件（2026-12-12 使用者：影片量價）：20 日均成交值 ≥ 5000 萬、5 日 > 20 日 > 60 日均線、
+    近 20 天內創過 60 日新高（收盤）。呼叫的人先看過 basic_ok 和 i ≥ 59。"""
+    if s.value20[i] < PULLBACK_MIN_VALUE:
+        return None
+    ma5, ma20, ma60 = s.ma5[i], s.ma20[i], s.ma60[i]
+    if ma60 is None or not (ma5 > ma20 > ma60):
+        return None
+    if max(s.close[i - 19:i + 1]) < max(s.close[i - 59:i + 1]):
+        return None
+    return {"group": "", "pure": 1}
+
+
 def pullback_setup(s: StockSeries, i: int) -> bool:
     """拉回：比近 5 天最高價低 3% 以上；最低價碰到 5 日線上方 2% 以內；收盤沒跌破 10 日線 2% 以上；量縮；沒破近 10 天低點。"""
     if i < 10 or s.ma5[i] is None or s.ma10[i] is None or s.v5[i] is None:
@@ -1427,17 +1445,181 @@ def breakout_setup(s: StockSeries, i: int) -> bool:
     return s.close[i] >= max(s.close[i - 20:i]) and s.close[i] / s.close[i - 1] >= 1.02 and s.vol[i] >= 1.5 * s.v20[i]
 
 
+# ------------------------------------------------------------------ 量價（2026-12-12 使用者：影片量價）
+# 只給回測比較用（stock_models_tuning）：強勢族群拉回加「上漲段溫和放量」、影片版「量價回踩」、天量和頂背離當排除條件。
+# 第 i 天只看 i 以前（含 i）的 K 棒，不偷看後面；需要的位置小於 0 或值是 None 的一律當不成立。正式模型的條件不受影響。
+
+RUNUP_PEAK_DAYS = 5          # 拉回前的高點：近 5 天（不含當天）
+RUNUP_TROUGH_DAYS = 20       # 起漲點：高點前 20 根
+RUNUP_MIN_BARS = 3           # 上漲段至少 3 根
+WARM_VOL_X = 1.2             # 放量：上漲段平均量 ≥ 起漲那天 20 日均量 1.2 倍
+SPIKE_VOL_X = 3.0            # 爆量／天量：量 ≥ 前一天 20 日均量 3 倍
+SHRINK_RATIO = 0.7           # 縮量更明顯：拉回這幾天平均量 ≤ 上漲段平均量 7 成
+CLIMAX_LOOKBACK = 120        # 天量：近 120 根最大量
+CLIMAX_HIGH_DAYS = 60        # 高檔：收盤 ≥ 近 60 根最高收盤 97%
+CLIMAX_HIGH_PCT = 0.97
+CLIMAX_WITHIN = 3            # 訊號那天往前 3 根（i−2～i）內出現過天量
+DIVERGENCE_FROM, DIVERGENCE_TO = 60, 10   # 頂背離：跟 i−60～i−10 那段的最高收盤比
+DIVERGENCE_VOL_RATIO = 0.8   # 5 日均量比當時少 2 成以上
+VOL_RULES = (None, "warm", "warmShrink", "noSpike")
+
+
+def runup_leg(s: StockSeries, i: int) -> tuple[int, int] | None:
+    """拉回那天（i）前面的上漲段（2026-12-12 使用者：影片量價）。
+    p＝i−5～i−1 最高價那根（同價取後面的）＝拉回開始的高點；t＝p−20～p−1 最低價那根（同價取後面的）＝起漲點。
+    上漲段＝t+1～p，至少 3 根（p−t ≥ 3），不然回 None。"""
+    if i < RUNUP_PEAK_DAYS or i >= len(s.dates):
+        return None
+    p = max(range(i - RUNUP_PEAK_DAYS, i), key=lambda k: (s.high[k], k))
+    lo = max(0, p - RUNUP_TROUGH_DAYS)
+    if p - 1 < lo:
+        return None
+    t = min(range(lo, p), key=lambda k: (s.low[k], -k))
+    if p - t < RUNUP_MIN_BARS:
+        return None
+    return t, p
+
+
+def warm_volume(s: StockSeries, i: int) -> dict[str, Any]:
+    """上漲段溫和放量（2026-12-12 使用者：影片量價）。上漲段 R＝runup_leg 的 t+1～p，基準量＝起漲那天（t）的 20 日均量。
+    w1 放量：R 的平均量 ≥ 基準量 1.2 倍；w2 溫和、不是爆量：R 裡沒有一天量 ≥ 前一天 20 日均量 3 倍；
+    w3 量價配合：R 裡上漲日（收盤比前一天高）的平均量 > 下跌日的平均量（沒有下跌日算成立、沒有上漲日不成立）；
+    warm＝三個都成立；shrink 縮量更明顯：從高點拉回這幾天（p+1～i）的平均量 ≤ R 平均量 7 成。
+    上漲段不成立（不到 3 根）或資料不夠：五個都是 False。另外帶算的數字（四捨五入，名單上顯示用）。"""
+    out: dict[str, Any] = {"w1": False, "w2": False, "w3": False, "warm": False, "shrink": False}
+    leg = runup_leg(s, i)
+    if leg is None:
+        return out
+    t, p = leg
+    run = range(t + 1, p + 1)
+    base = s.v20[t]
+    prior = [s.v20[k - 1] for k in run]
+    if base is None or any(v is None for v in prior):
+        return out
+    run_vol = sum(s.vol[k] for k in run) / len(run)
+    up = [s.vol[k] for k in run if s.close[k] > s.close[k - 1]]
+    down = [s.vol[k] for k in run if s.close[k] < s.close[k - 1]]
+    up_vol = sum(up) / len(up) if up else None
+    down_vol = sum(down) / len(down) if down else None
+    pull_vol = sum(s.vol[p + 1:i + 1]) / (i - p)
+    w1 = run_vol >= WARM_VOL_X * base
+    w2 = not any(s.vol[k] >= SPIKE_VOL_X * v for k, v in zip(run, prior))
+    w3 = up_vol is not None and (down_vol is None or up_vol > down_vol)
+    spikes = [s.vol[k] / v for k, v in zip(run, prior) if v > 0]
+    out.update({
+        "w1": w1, "w2": w2, "w3": w3, "warm": w1 and w2 and w3, "shrink": pull_vol <= SHRINK_RATIO * run_vol,
+        "runFrom": s.dates[t], "peak": s.dates[p], "runBars": p - t, "baseVol": round(base),
+        "runVolX": round(run_vol / base, 2) if base > 0 else None, "maxSpikeX": round(max(spikes), 2) if spikes else None,
+        "upVol": None if up_vol is None else round(up_vol), "downVol": None if down_vol is None else round(down_vol),
+        "pullVolX": round(pull_vol / run_vol, 2) if run_vol > 0 else None,
+    })
+    return out
+
+
+def _vol_rule_ok(vol: dict[str, Any], rule: str) -> bool:
+    if rule == "warm":
+        return vol["warm"]
+    if rule == "warmShrink":
+        return vol["warm"] and vol["shrink"]
+    return vol["w2"]                       # noSpike：只排除上漲段爆量
+
+
+def _rolling_argmax(values: list[float], w: int) -> list[int | None]:
+    """每個 k：values[k−w+1..k] 最大的那一根（同值取後面的）；前面不到 w 根是 None。單調佇列，O(n)。"""
+    out: list[int | None] = [None] * len(values)
+    q: deque[int] = deque()
+    for k, v in enumerate(values):
+        while q and values[q[-1]] <= v:
+            q.pop()
+        q.append(k)
+        if q[0] <= k - w:
+            q.popleft()
+        if k >= w - 1:
+            out[k] = q[0]
+    return out
+
+
+def volume_risk_flags(s: StockSeries) -> dict[str, list[bool]]:
+    """每一天的量價風險（2026-12-12 使用者：影片量價），整串算一次存在 s 上（O(n)），各模型共用；第 i 個只用到 i 以前的 K 棒。
+    climax 天量：i−2～i 有一根 k 量 ≥ 前一天 20 日均量 3 倍、是近 120 根（k−119～k）最大量、收盤 ≥ 近 60 根（k−59～k）最高收盤 97%（高檔）。
+    climaxBad 天量收低／長上影：上面那根天量收盤比開盤低，或上影線（最高－開收較高者）≥ 整根（最高－最低）一半。
+    divergence 頂背離：q＝i−60～i−10 收盤最高那根（同價取後面的）；近 3 天（i−2～i）最高收盤 > q 的收盤，
+    但近 3 天 5 日均量最大的也 < q 那天 5 日均量 8 成（價創高、量沒跟上）。"""
+    f = getattr(s, "_vrisk", None)
+    if f is not None:
+        return f
+    n = len(s.dates)
+    vol_top = _rolling_argmax(s.vol, CLIMAX_LOOKBACK)
+    close_top = _rolling_argmax(s.close, CLIMAX_HIGH_DAYS)
+    span = DIVERGENCE_FROM - DIVERGENCE_TO + 1
+    div_top = _rolling_argmax(s.close, span)        # 在 k＝i−10 那根結束的 51 根＝i−60～i−10
+    climax, climax_bad, divergence = [False] * n, [False] * n, [False] * n
+    last_climax = last_bad = -n - CLIMAX_WITHIN     # 最近一根天量（收低／長上影的天量）在哪
+    for i in range(n):
+        v20 = s.v20[i - 1] if i >= 1 else None
+        if (vol_top[i] is not None and close_top[i] is not None and v20 is not None and s.vol[i] >= SPIKE_VOL_X * v20
+                and s.vol[i] >= s.vol[vol_top[i]] and s.close[i] >= CLIMAX_HIGH_PCT * s.close[close_top[i]]):
+            last_climax = i
+            rng = s.high[i] - s.low[i]
+            if s.close[i] < s.open[i] or (rng > 0 and s.high[i] - max(s.open[i], s.close[i]) >= 0.5 * rng):
+                last_bad = i
+        climax[i] = last_climax > i - CLIMAX_WITHIN
+        climax_bad[i] = last_bad > i - CLIMAX_WITHIN
+        if i < DIVERGENCE_FROM:
+            continue
+        q = div_top[i - DIVERGENCE_TO]
+        recent_v5 = s.v5[i - 2:i + 1]
+        if q is None or s.v5[q] is None or any(v is None for v in recent_v5):
+            continue
+        divergence[i] = max(s.close[i - 2:i + 1]) > s.close[q] and max(recent_v5) < DIVERGENCE_VOL_RATIO * s.v5[q]
+    f = {"climax": climax, "climaxBad": climax_bad, "divergence": divergence}
+    s._vrisk = f   # type: ignore[attr-defined]
+    return f
+
+
+def _risk_flag(s: StockSeries, i: int, kind: str) -> bool:
+    return 0 <= i < len(s.dates) and volume_risk_flags(s)[kind][i]
+
+
+def climax_flag(s: StockSeries, i: int) -> bool:
+    """天量（2026-12-12 使用者：影片量價）：i−2～i 出現過高檔、近 120 根最大、≥ 前一天 20 日均量 3 倍的量。定義見 volume_risk_flags。"""
+    return _risk_flag(s, i, "climax")
+
+
+def climax_bad_flag(s: StockSeries, i: int) -> bool:
+    """天量收低／長上影（2026-12-12 使用者：影片量價）：天量那根收盤比開盤低，或上影線 ≥ 整根一半。"""
+    return _risk_flag(s, i, "climaxBad")
+
+
+def divergence_flag(s: StockSeries, i: int) -> bool:
+    """頂背離（2026-12-12 使用者：影片量價）：近 3 天收盤創 i−60～i−10 那段的新高，但 5 日均量比那時候少 2 成以上。"""
+    return _risk_flag(s, i, "divergence")
+
+
 def group_pullback_signal(s: StockSeries, i: int, *, setup: str = "pullback", need_group: bool = True, market: bool = True,
-                          group_top: int = HOT_GROUP_TOP, max_shares: int = SMALL_MID_MAX_SHARES) -> dict[str, Any] | None:
+                          group_top: int = HOT_GROUP_TOP, max_shares: int = SMALL_MID_MAX_SHARES,
+                          vol_rule: str | None = None, pure: bool = False) -> dict[str, Any] | None:
+    """強勢族群拉回的訊號。vol_rule／pure 是回測比較用的（2026-12-12 使用者：影片量價；預設跟正式版一模一樣）：
+    vol_rule＝"warm" 上漲段溫和放量、"warmShrink" 溫和放量＋縮量更明顯、"noSpike" 只排除上漲段爆量；pure＝不看族群／股本／營收／法人。"""
+    if vol_rule not in VOL_RULES:
+        raise ValueError(f"vol_rule 不認得：{vol_rule!r}")
     if market and not s.market_ok(i):
         return None
     if not (pullback_setup(s, i) if setup == "pullback" else breakout_setup(s, i)):
         return None
-    why = pullback_base(s, i, need_group=need_group, group_top=group_top, max_shares=max_shares)
+    why = pullback_base(s, i, need_group=need_group, group_top=group_top, max_shares=max_shares, pure=pure)
     if not why:
         return None
+    vol = None
+    if vol_rule is not None:              # 最後才看量（其他條件都過了才算，比較快）
+        vol = warm_volume(s, i)
+        if not _vol_rule_ok(vol, vol_rule):
+            return None
     stop = max(s.high[i] * (1 - PULLBACK_STOP_PCT / 100), s.low[i])
-    return {**why, "buyAbove": round(s.high[i], 2), "stopAt": round(stop, 2), "setup": setup}
+    out = {**why, "buyAbove": round(s.high[i], 2), "stopAt": round(stop, 2), "setup": setup}
+    if vol is not None:
+        out["vol"] = vol
+    return out
 
 
 def cond_group_pullback(s: StockSeries, i: int) -> dict[str, Any] | None:
