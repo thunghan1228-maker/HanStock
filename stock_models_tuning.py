@@ -19,6 +19,11 @@
 
 為了不要調出「回測好看、實際沒用」的規則，每個比較都切成前後兩半，兩半都變好的才值得採用。
 集保（大戶持股）只有最近約半年：用到集保的（五個籌碼模型、營收起飛爆量＋集保）只比有集保的那段，其他比整年。
+
+2026-12-12 使用者：影片量價（看了講價量的影片），這一輪加比：
+1. 強勢族群拉回加「上漲段溫和放量」（三種寫法），和影片版「量價回踩」（不看族群／營收／法人）跟正式版並排比（PULLBACK_VARIANTS 後面六個）。
+2. 量價風險（volumeRisk）：天量、頂背離當排除條件，套在現有的做多模型（一般出場的那十個＋強勢族群拉回），看拿掉這些訊號會不會比較好。
+定義在 stock_models 的 warm_volume／volume_risk_flags；只改比較，正式模型不受影響。
 """
 
 from __future__ import annotations
@@ -62,6 +67,39 @@ PULLBACK_VARIANTS: list[dict[str, Any]] = [
      "setup": "pullback", "group": True, "entry": "trigger", "stop": "near", "hold": 3},
     {"key": "noGroup", "label": "不篩族群", "desc": "其他一樣，不限最強族群（看族群這一層有沒有幫助）",
      "setup": "pullback", "group": False, "entry": "trigger", "stop": "near", "hold": 5},
+]
+# 2026-12-12 使用者：影片量價。上漲段＝拉回前近 5 天的最高價那根，往前 20 根裡最低價那根之後到高點（至少 3 根）；出場都跟正式版一樣
+_RUNUP = "拉回前那段上漲（從高點前 20 根裡的最低點，漲到近 5 天的最高點，至少 3 根）"
+_WARM = (f"{_RUNUP}：平均量 ≥ 起漲那天 20 日均量 1.2 倍（放量）、沒有一天量 ≥ 前一天 20 日均量 3 倍（不是爆量）、"
+         "上漲日的平均量比下跌日大（量價配合）")
+_SHRINK = "從高點拉回這幾天的平均量 ≤ 上漲段平均量的 7 成（量縮更明顯）"
+_PURE = ("影片版：不看族群、股本、營收、法人；只看 20 日均成交值 ≥ 5000 萬、5 日 > 20 日 > 60 日均線、近 20 天內創過 60 日新高、"
+         "大盤在月線上，拉回條件和出場跟正式版一樣")
+PULLBACK_VARIANTS += [
+    {"key": "warm", "label": "加上漲段溫和放量", "desc": f"正式版再加：{_WARM}",
+     "setup": "pullback", "group": True, "entry": "trigger", "stop": "near", "hold": 5, "vol": "warm"},
+    {"key": "warmShrink", "label": "加溫和放量＋量縮更明顯", "desc": f"正式版再加：{_WARM}；而且{_SHRINK}",
+     "setup": "pullback", "group": True, "entry": "trigger", "stop": "near", "hold": 5, "vol": "warmShrink"},
+    {"key": "noSpike", "label": "只排除上漲段爆量", "desc": f"正式版只加一條：{_RUNUP}沒有一天量 ≥ 前一天 20 日均量 3 倍（不要求放量和量價配合）",
+     "setup": "pullback", "group": True, "entry": "trigger", "stop": "near", "hold": 5, "vol": "noSpike"},
+    {"key": "pure", "label": "量價回踩（影片版）", "desc": _PURE,
+     "setup": "pullback", "group": False, "entry": "trigger", "stop": "near", "hold": 5, "pure": True},
+    {"key": "pureWarm", "label": "量價回踩＋溫和放量", "desc": f"{_PURE}；再加{_WARM}",
+     "setup": "pullback", "group": False, "entry": "trigger", "stop": "near", "hold": 5, "pure": True, "vol": "warm"},
+    {"key": "pureWarmShrink", "label": "量價回踩＋溫和放量＋量縮更明顯", "desc": f"{_PURE}；再加{_WARM}；而且{_SHRINK}",
+     "setup": "pullback", "group": False, "entry": "trigger", "stop": "near", "hold": 5, "pure": True, "vol": "warmShrink"},
+]
+
+# 量價風險（2026-12-12 使用者：影片量價）：天量、頂背離當排除條件，看拿掉那些訊號會不會比較好。定義在 sm.volume_risk_flags
+VOLUME_RISK_RULES: list[dict[str, Any]] = [
+    {"key": "base", "label": "原規則（不排除）", "desc": "模型原本的訊號全部照做", "drop": ()},
+    {"key": "noClimax", "label": "排除天量", "desc": "訊號那天或前 2 天出現天量就不買：量 ≥ 前一天 20 日均量 3 倍、是近 120 天最大量、"
+                                                    "而且在高檔（收盤 ≥ 近 60 天最高收盤的 97%）", "drop": ("climax",)},
+    {"key": "noClimaxBad", "label": "排除天量收低／長上影", "desc": "只排除天量那天收盤比開盤低，或上影線佔整根 K 棒一半以上的（天量條件同上）",
+     "drop": ("climaxBad",)},
+    {"key": "noDivergence", "label": "排除頂背離", "desc": "近 3 天裡有一天收盤高過 10～60 天前那段的最高收盤，但近 3 天的 5 日均量都比那時少 2 成以上"
+                                                       "（價創新高、量沒跟上）就不買", "drop": ("divergence",)},
+    {"key": "noEither", "label": "天量或頂背離都排除", "desc": "天量、頂背離任一個出現就不買", "drop": ("climax", "divergence")},
 ]
 
 # 弱勢族群當沖空（第 12 個模型）：三種進場、停損 4% vs 8%、族群和券資比那兩層有沒有用
@@ -142,6 +180,35 @@ def _window_info(window: list[str]) -> dict[str, Any]:
     return {"from": window[0], "mid": window[len(window) // 2], "to": window[-1], "days": len(window)}
 
 
+def volume_risk_keys() -> list[str]:
+    """量價風險比較的模型：一般出場（抱 10 天／跌破月線，sm.simulate）的做多模型，再加強勢族群拉回（它自己的出場）。
+    有自己出場規則的（最小阻力線、RSI、布林、日線站上關鍵點）和做空的不比。"""
+    keys = [m["key"] for m in sm.MODELS
+            if m["key"] in sm.CONDITIONS and m["key"] not in sm.SIMULATORS and m.get("side", "long") == "long"
+            and not m["key"].startswith(("mrl", "rsi")) and m["key"] != "dtShort"]
+    return keys + ["groupPullback"]
+
+
+def drop_risky(series: dict[str, sm.StockSeries], signals: dict[str, list[tuple[int, dict[str, Any]]]], drop: tuple[str, ...],
+               mid: str) -> tuple[dict[str, list[tuple[int, dict[str, Any]]]], dict[str, int]]:
+    """拿掉訊號那天有 drop 裡任一個量價風險的訊號；回 (留下的訊號, 拿掉幾個：整段／前半／後半)。風險旗標每檔算一次（存在 StockSeries 上）。"""
+    kept: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+    removed = {"all": 0, "a": 0, "b": 0}
+    for code, sig in signals.items():
+        s = series[code]
+        flags = sm.volume_risk_flags(s) if drop else None
+        keep = []
+        for i, why in sig:
+            if flags is not None and any(flags[f][i] for f in drop):
+                removed["all"] += 1
+                removed["a" if s.dates[i] < mid else "b"] += 1
+            else:
+                keep.append((i, why))
+        if keep:
+            kept[code] = keep
+    return kept, removed
+
+
 def compute_tuning(ctx: dict[str, Any]) -> dict[str, Any]:
     started = time.monotonic()
     if ctx.get("status") != "ok":
@@ -154,6 +221,7 @@ def compute_tuning(ctx: dict[str, Any]) -> dict[str, Any]:
 
     # 1. 出場規則：十個模型 × 四種
     exit_models = []
+    model_sigs: dict[str, dict[str, list[tuple[int, dict[str, Any]]]]] = {}   # 正式版的訊號，量價風險那段接著用（不再算一次）
     for spec in sm.MODELS:
         key = spec["key"]
         if key.startswith("mrl") or key.startswith("rsi") or key.startswith("bbWalk") or key.startswith("bbSqueeze") or key == "bbOpen":   # 最小阻力線、RSI 共振、布林沿上軌走有自己的出場規則（均線／移動停損），不套「持有幾天」比較
@@ -162,6 +230,7 @@ def compute_tuning(ctx: dict[str, Any]) -> dict[str, Any]:
         if len(window) < 20:
             continue
         signals = _signals(series, sm.CONDITIONS[key], window)
+        model_sigs[key] = signals
         variants = []
         for rule in EXIT_RULES:
             trades = select_trades(series, signals, hold_days=rule["hold"], ma20_exit=rule["ma20"], stop_pct=rule["stop"])
@@ -184,7 +253,8 @@ def compute_tuning(ctx: dict[str, Any]) -> dict[str, Any]:
     for v in PULLBACK_VARIANTS:
         def cond(s: sm.StockSeries, i: int, v: dict[str, Any] = v) -> dict[str, Any] | None:
             return sm.group_pullback_signal(s, i, setup=v["setup"], need_group=v["group"], market=v.get("market", True),
-                                            group_top=v.get("top", sm.HOT_GROUP_TOP), max_shares=v.get("shares", sm.SMALL_MID_MAX_SHARES))
+                                            group_top=v.get("top", sm.HOT_GROUP_TOP), max_shares=v.get("shares", sm.SMALL_MID_MAX_SHARES),
+                                            vol_rule=v.get("vol"), pure=v.get("pure", False))
 
         trades = []
         for code, sig in _signals(series, cond, full).items():
@@ -213,6 +283,30 @@ def compute_tuning(ctx: dict[str, Any]) -> dict[str, Any]:
             trades.extend(sm.simulate_dt_short(series[code], sig, entry=v["entry"], stop_pct=v["stop"]))
         dt_short.append({"key": v["key"], "label": v["label"], **_halves(trades, series, full)})
 
+    # 5. 量價風險（2026-12-12 使用者：影片量價）：正式版訊號拿掉天量／頂背離那幾個，出場照各模型原本的
+    pb = PULLBACK_VARIANTS[0]
+    volume_risk = []
+    for key in volume_risk_keys():
+        window = chip_win if key in TDCC_KEYS else full
+        if len(window) < 20:
+            continue
+        spec = next(m for m in sm.MODELS if m["key"] == key)
+        signals = model_sigs[key] if key in model_sigs else _signals(series, sm.CONDITIONS[key], window)
+        mid = window[len(window) // 2]
+        variants = []
+        for rule in VOLUME_RISK_RULES:
+            kept, removed = drop_risky(series, signals, rule["drop"], mid)
+            trades = []
+            if key == "groupPullback":
+                for code, sig in kept.items():
+                    trades.extend(sm.simulate_pullback(series[code], sig, entry=pb["entry"], stop_mode=pb["stop"], hold_days=pb["hold"]))
+            else:
+                trades = select_trades(series, kept)
+            variants.append({"key": rule["key"], "label": rule["label"], "removed": removed["all"],
+                             "removedHalves": {"a": removed["a"], "b": removed["b"]}, **_halves(trades, series, window)})
+        volume_risk.append({"key": key, "name": spec["name"], "window": _window_info(window),
+                            "signals": sum(len(v) for v in signals.values()), "variants": variants})
+
     return {
         "status": "ok", "asOf": ctx["until"], "generatedAt": sm._now().isoformat(timespec="seconds"),
         "exitRules": [{k: r[k] for k in ("key", "label", "desc")} for r in EXIT_RULES],
@@ -222,10 +316,15 @@ def compute_tuning(ctx: dict[str, Any]) -> dict[str, Any]:
         "pullback": {"window": _window_info(full), "variants": pullback},
         "dtShortRules": [{k: v[k] for k in ("key", "label", "desc")} for v in DT_SHORT_VARIANTS],
         "dtShort": {"window": _window_info(full), "variants": dt_short},
+        "volumeRiskRules": [{k: r[k] for k in ("key", "label", "desc")} for r in VOLUME_RISK_RULES],
+        "volumeRisk": volume_risk,
         "notes": [
             "進場規則跟原本一樣（訊號隔天開盤買，開盤就漲停買不到的跳過）；每筆 10 萬，已扣手續費和稅",
             "用到集保的模型只比有集保的那段（約半年），其他比整年；都切成前後兩半，兩半都變好的才值得採用",
             "已經加上大盤濾網（加權指數在月線上）的：五個籌碼模型、營收起飛爆量、投信卡位營收成長、法人先買散戶跟進；current＝正式版現在用哪一個",
+            ("2026-12-12 使用者：影片量價——強勢族群拉回多比「上漲段溫和放量」三種寫法和影片版「量價回踩」（不看族群／營收／法人）；"
+             "量價風險（volumeRisk）比的是把天量、頂背離那幾個訊號拿掉（removed＝拿掉幾個），出場照各模型原本的。"
+             "要前後兩半都變好、而且筆數夠多才值得採用；筆數很少的差異可能只是運氣。正式模型這一輪沒有改"),
         ],
         "computeSeconds": round(time.monotonic() - started, 1),
     }
