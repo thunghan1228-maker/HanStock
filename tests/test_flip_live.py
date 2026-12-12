@@ -209,7 +209,7 @@ class FlipLiveTests(unittest.TestCase):
                 return {c: ({"close": 94.0, "open": 100.0, "high": 100.0, "low": 93.5, "price_chg": -6.0, "total_volume": 12000,
                              "quote_age_seconds": 3, "tick_time": DAY + "T09:31:00"} if c == "2317" else None) for c in codes}
 
-        fv._status["lastSharedAt"] = 0.0
+        fv._status["lastSharedAt"] = time.monotonic() - 1e6   # 很久沒收到共享報價（不能寫 0：CI 機器剛開機時 monotonic 可能還不到 90 秒）
         fv._loop_state["evCheckedAt"] = 1e18
         with patch("quote_service.get_quote_service", lambda: FakeService()):
             did = fv.tick(_at(9, 31))
