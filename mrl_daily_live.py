@@ -8,6 +8,7 @@
   - 網頁 /api/hub/mrl-signals?tf=daily 讀這份，每台電腦看到的一樣
 
 報價：後端本來就訂著逐筆的股票（族群股五百多檔）直接用，不花永豐的查詢額度；剩下的才問永豐 Snapshot（問不到再問證交所）。
+同一份報價也分給翻轉直線盤中提醒（flip_live.py，add_quote_listener），不為它多問一次永豐（2026-12-12）。
 """
 
 from __future__ import annotations
@@ -192,7 +193,10 @@ def _tick_quotes(codes: list[str], day: str) -> dict[str, dict[str, Any]]:
         price = t.get("close")
         if not price or price <= 0:
             continue
-        out[code] = {"price": price, "high": t.get("high") or price, "low": t.get("low") or price, "volume": t.get("total_volume") or 0}
+        chg = t.get("price_chg")
+        ref = price - chg if chg is not None and price - chg > 0 else None   # 參考價＝現價−漲跌（翻轉直線用來認除權息日）
+        out[code] = {"price": price, "high": t.get("high") or price, "low": t.get("low") or price, "volume": t.get("total_volume") or 0,
+                     "open": t.get("open") or price, "ref": ref}
     return out
 
 
@@ -214,7 +218,8 @@ def _snapshot_quotes(codes: list[str], day: str) -> dict[str, dict[str, Any]]:
     for code, b in (bars or {}).items():
         if not isinstance(b, dict) or (b.get("date") and b.get("date") != day) or not b.get("close"):
             continue
-        out[code] = {"price": b["close"], "high": b.get("high") or b["close"], "low": b.get("low") or b["close"], "volume": b.get("volume") or 0}
+        out[code] = {"price": b["close"], "high": b.get("high") or b["close"], "low": b.get("low") or b["close"], "volume": b.get("volume") or 0,
+                     "open": b.get("open") or b["close"], "ref": b.get("prevClose")}
     return out
 
 
@@ -227,6 +232,22 @@ def live_quotes(codes: list[str], day: str) -> dict[str, dict[str, Any]]:
 # ------------------------------------------------------------------ 一輪
 
 _model: dict[str, Any] = {"at": 0.0, "mrl": None}
+# 每輪拿到的報價分給別的盤中引擎用（翻轉直線 flip_live.py，2026-12-12）：同一份報價、不多問永豐一次。
+# 收到的是 (交易日, 現在, {代號: {price, high, low, volume(張), open, ref}})，不要改它；出錯不影響最小阻力線這一輪。
+# listener 是在這裡的執行緒同步叫的：只把報價交出去、叫醒自己的執行緒（翻轉直線就是這樣），不要在這裡算或寫資料庫，免得拖慢這一輪的提醒。
+_quote_listeners: list[Callable[[str, datetime, dict[str, dict[str, Any]]], None]] = []
+
+
+def add_quote_listener(fn: Callable[[str, datetime, dict[str, dict[str, Any]]], None]) -> None:
+    with _lock:
+        if fn not in _quote_listeners:
+            _quote_listeners.append(fn)
+
+
+def remove_quote_listener(fn: Callable[[str, datetime, dict[str, dict[str, Any]]], None]) -> None:
+    with _lock:
+        if fn in _quote_listeners:
+            _quote_listeners.remove(fn)
 
 
 def _mrl_block() -> dict[str, Any] | None:
@@ -250,6 +271,13 @@ def run_once(now: datetime | None = None, *, quotes: Callable[[list[str], str], 
     live = mrl["live"]
     codes = sorted(live)
     got = (quotes or live_quotes)(codes, day)
+    with _lock:
+        listeners = list(_quote_listeners)
+    for fn in listeners:
+        try:
+            fn(day, now, got)
+        except Exception:  # noqa: BLE001
+            logger.exception("盤中報價分給翻轉直線時出錯")
     seen = seen_today(day) if persist else {}
     params = mrl.get("params") or {}
     ts = int(now.timestamp() * 1000)
