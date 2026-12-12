@@ -111,6 +111,8 @@ class DailyRunTests(unittest.TestCase):
     def test_streamed_ticks_are_used_first_and_snapshots_only_for_the_rest(self):
         day = "2026-12-08"
         ticks = {"2330": {"close": 1000.0, "high": 1010.0, "low": 990.0, "total_volume": 5000, "quote_age_seconds": 3, "tick_time": day + "T10:00:00"},
+                 "2454": {"close": 1200.0, "open": 1190.0, "high": 1210.0, "low": 1180.0, "price_chg": 15.0, "total_volume": 800, "quote_age_seconds": 3,
+                          "tick_time": day + "T10:00:00"},   # 有漲跌：參考價＝現價−漲跌（翻轉直線認除權息日用）
                  "2317": {"close": 200.0, "high": 201.0, "low": 199.0, "total_volume": 10, "quote_age_seconds": 3, "tick_time": "2026-12-07T13:30:00"},   # 昨天的：不算
                  "1101": None}
 
@@ -125,9 +127,10 @@ class DailyRunTests(unittest.TestCase):
             return {c: _q(50.0) for c in codes}
 
         with patch("quote_service.get_quote_service", lambda: FakeService()), patch.object(md, "_snapshot_quotes", fake_snapshots):
-            got = md.live_quotes(["1101", "2317", "2330"], day)
+            got = md.live_quotes(["1101", "2317", "2330", "2454"], day)
         self.assertEqual(asked["codes"], ["1101", "2317"])
-        self.assertEqual(got["2330"], {"price": 1000.0, "high": 1010.0, "low": 990.0, "volume": 5000})
+        self.assertEqual((got["2454"]["open"], got["2454"]["ref"]), (1190.0, 1185.0))
+        self.assertEqual(got["2330"], {"price": 1000.0, "high": 1010.0, "low": 990.0, "volume": 5000, "open": 1000.0, "ref": None})
         self.assertEqual(got["2317"]["price"], 50.0)
 
 

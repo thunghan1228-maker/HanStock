@@ -113,16 +113,20 @@ def daily_bars_storage_status() -> dict[str, Any]:
     }
 
 
-def adjust_daily_bar_dicts(stock_code: str, bars: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def adjust_daily_bar_dicts(stock_code: str, bars: list[dict[str, Any]],
+                           events: list[tuple[str, float]] | None = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """還原日線（2026-12-02 使用者：K 線圖溫老師版照 XQ 的「還原日線圖」）：套分割／減資（price_adjust）＋除息（dividend_adjust，上市、上櫃都套）。
     事件日以前的開高低收乘上因子（之後所有事件連乘）、量除以因子；回 (還原後的日K, [{date, factor}] 套到的事件)。
-    2026-12-03 使用者給富喬 XQ 截圖：10/15 配股除權（因子約 0.949）XQ 有還原、我們沒有，10 月以前的天燈線整段差 5% → 除權、除權息也還原。"""
+    2026-12-03 使用者給富喬 XQ 截圖：10/15 配股除權（因子約 0.949）XQ 有還原、我們沒有，10 月以前的天燈線整段差 5% → 除權、除權息也還原。
+    events＝呼叫端已經讀好的這檔事件（price_adjust.load_events＋dividend_adjust.load_events(include_rights=True) 兩份合起來）：
+    翻轉直線（flip_live.py）一次算全部股票，事件表只讀一次、不用每檔各讀兩張表；沒給就跟原本一樣自己讀。"""
     import dividend_adjust
     import price_adjust
 
     code = str(stock_code).strip().upper()
-    events = list(price_adjust.load_events([code]).get(code, [])) + list(dividend_adjust.load_events([code], include_rights=True).get(code, []))
-    events.sort()
+    if events is None:
+        events = list(price_adjust.load_events([code]).get(code, [])) + list(dividend_adjust.load_events([code], include_rights=True).get(code, []))
+    events = sorted(events)
     if not events or not bars:
         return bars, []
     tuples = [(str(b["ts"])[:10], b["open"], b["high"], b["low"], b["close"], b["volume"]) for b in bars]

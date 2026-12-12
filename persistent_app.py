@@ -169,6 +169,9 @@ async def _persistent_lifespan(fastapi_app):
             from mrl_daily_live import start_mrl_daily_live_collector
 
             start_mrl_daily_live_collector()  # 最小阻力線日線盤中提醒：後端每 30 秒比一次、存起來，每台電腦看到的一樣（2026-12-08 使用者）
+            from flip_live import start_flip_live_collector
+
+            start_flip_live_collector()  # 翻轉直線・自選股盤中提醒：用最小阻力線那份報價（不多問永豐）算今天這根有沒有紅綠直線（2026-12-12 使用者）
             from stock_futures_board import start_stock_futures_close_grabber
 
             start_stock_futures_close_grabber()  # 股期看板：收盤後、夜盤前自己抓幾次，記下 13:45 白天盤收盤那筆（2026-12-09）
@@ -644,6 +647,23 @@ def get_mrl_signals(trade_date: str | None = Query(None), limit: int = Query(200
 
     signals = load_signals(date, limit=limit)
     return {"status": "ok", "tradeDate": date, "count": len(signals), "signals": signals}
+
+
+@app.get("/api/hub/flip-signals")
+def get_flip_signals(trade_date: str | None = Query(None), codes: str | None = Query(None, max_length=8000),
+                     limit: int = Query(3000, ge=1, le=20000)) -> dict[str, Any]:
+    """翻轉直線（K 線圖蔡老師版／綜合版日K的紅綠直線）盤中提醒＋收盤確認（flip_live.py，2026-12-12 使用者）。只讀已存的資料。
+    codes＝只回這幾檔（自選股，逗號分隔）；全市場（流動股）現在幾檔翻綠／翻紅（market、counts）不管有沒有給 codes 都回。"""
+    if trade_date:
+        try:
+            datetime.strptime(trade_date, "%Y-%m-%d")
+        except ValueError as exc:
+            from fastapi import HTTPException
+            raise HTTPException(status_code=422, detail="trade_date 必須是 YYYY-MM-DD") from exc
+    from flip_live import api_payload
+
+    wanted = [c.strip().upper() for c in codes.split(",") if c.strip()][:1000] if codes else None
+    return api_payload(trade_date, codes=wanted, limit=limit)
 
 
 @app.get("/api/hub/intraday-signals/dates")
