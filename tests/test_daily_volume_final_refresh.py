@@ -249,6 +249,30 @@ class OneOffCorrectionTests(DbCase):
         self.assertEqual(module.volume_fix_status()["tse"]["raised"], 3 * 520)
         self.assertFalse(module.start_volume_fix_later(0))   # 做過了：不排背景執行緒
 
+    def test_one_year_range_reaches_thousandfold_low_volumes(self):
+        # 2026-12-12 例行檢查：上市 11xx～17xx 在 2026-03-30～08-14 的量只有千分之一（台泥 1101 存 18 張），30 天的補正碰不到
+        self.assertGreaterEqual(module.VOLUME_FIX_DAYS, 250)
+        self.assertNotEqual(module.VOLUME_FIX_KEY, "volume_fix_30d_2026_12_11")   # 換新 key：正式站上 30 天那次已經做過，這次要再跑
+        old_day = "2026-05-04"
+        rows = [_bar(f"{2000 + i}", old_day, 300) for i in range(520)]
+        rows.append(_bar("1101", old_day, 18, close=24.35))
+        _save_day(rows)
+        self.calls = []
+
+        def twse(trade_date):
+            self.calls.append(trade_date.isoformat())
+            if trade_date.isoformat() != old_day:
+                return self.twse(trade_date)
+            return [_bar(f"{2000 + i}", old_day, 300) for i in range(520)] + [_bar("1101", old_day, 18442, close=24.35)]
+
+        result = module.correct_recent_volumes(sleep=lambda _s: None, twse_loader=twse, otc_month_loader=self.months,
+                                               now=datetime(2026, 12, 12, 9, 0, tzinfo=TW))
+        self.assertEqual(result["status"], "done")
+        self.assertIn(old_day, self.calls)
+        self.assertEqual(_row("1101", old_day)[4], 18442)
+        self.assertEqual(_row("2000", old_day)[4], 300)        # 本來就對的不動
+        self.assertEqual(result["byDay"][old_day], {"tse": 1})
+
     def test_stops_on_error_and_does_not_record(self):
         self.calls = []
 
