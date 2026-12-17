@@ -107,3 +107,32 @@ def test_load_without_date_falls_back_to_latest_day():
         data = load_snapshots()
     assert data["date"] == "2026-10-19"
     assert list(data["slots"]) == ["09:30"]
+
+
+def test_keeps_rules_version_and_unquoted_codes():
+    """2026-12-17：紀錄帶規則版本 rv（前端 TD_RULES_VER，版本不一樣的紀錄不接）和這一輪沒報價的代號 nq（沒報價不等於跑）。"""
+    save_snapshot(_payload(rv=1, nq=["1718", " 2489 ", "1718", "bad!", 123, None, "x" * 50, "6419"]), now=NOW)
+    snap = load_snapshots("2026-10-19")["slots"]["09:30"]
+    assert snap["rv"] == 1 and isinstance(snap["rv"], int)
+    assert snap["nq"] == ["1718", "2489", "6419"]
+    # 舊版前端沒送：rv＝null（前端照接）、nq＝空清單
+    save_snapshot(_payload(slot="09:35"), now=NOW.replace(minute=36))
+    old = load_snapshots("2026-10-19")["slots"]["09:35"]
+    assert old["rv"] is None and old["nq"] == []
+
+
+@pytest.mark.parametrize("raw, want", [
+    (2, 2), (2.0, 2), ("3", 3), (9999, 9999),
+    (True, None), (False, None), (0, None), (-1, None), (10000, None), (1.5, None), ("1.5", None), ("abc", None),
+    ([1], None), ({"v": 1}, None), (None, None), (float("nan"), None), (float("inf"), None),
+])
+def test_rules_version_type_checked(raw, want):
+    assert homework_snapshots.clean_payload({"rv": raw})["rv"] == want
+
+
+def test_unquoted_codes_capped_and_type_checked():
+    many = [f"{1000 + i}" for i in range(300)]
+    assert homework_snapshots.clean_payload({"nq": many})["nq"] == many[:homework_snapshots.MAX_NQ]
+    assert homework_snapshots.MAX_NQ == 100
+    assert homework_snapshots.clean_payload({"nq": "1718,2489"})["nq"] == []          # 不是清單：不收
+    assert homework_snapshots.clean_payload({"nq": {"1718": 1}})["nq"] == []

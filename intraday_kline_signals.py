@@ -49,6 +49,12 @@ BLACK_DRAGON_MIN_MA_SCORE = 10  # 六均線兩兩比較共15組，至少10組排
 _LIMIT_EPS = 1e-6
 
 
+# 2026-12-17 對老師 123：盤中部署重開，重開前最後一根跟重開後第一根中間只要缺一根，以前整檔當晚訂閱、
+# 今天最高只從重開後算（7717 重開後最高 +2.6%、2471 +1.0%，其實早上衝過 +5.48%、+5.45%，沒到 2.75% 就不算衝高），123 抓不到。
+# 重開造成的缺口（重開後第一根前面）最多 3 根（15 分鐘）照樣用本機 09:00 起的 5 分K 補狀態；09:00 起那段本身還是要連續。
+WARM_START_MAX_GAP_BARS = 3
+
+
 def _contiguous_from_open(bars: list[dict[str, Any]]) -> bool:
     """今天的 5 分K 是不是從 09:00 那根開始、中間一根都沒缺（重播／補狀態前先確認基準不會算錯）。"""
     if not bars or taipei_minute_of_day(int(bars[0]["ts"])) != 9 * 60:
@@ -306,6 +312,7 @@ _k12_save_lock = threading.Lock()
 _k12_last_save: dict[str, Any] = {"sig": None, "at": 0.0}
 K12_SAVE_MIN_SECONDS = 20.0
 K12_KEEP_DAYS = 5
+K12_BACKUP_MAX_LAG_MS = 10 * 60 * 1000   # 同一天的備份最多比引擎最新那根 5 分K 舊這麼多（2026-12-17）
 
 
 def _k12_schema(connection) -> None:
@@ -357,13 +364,22 @@ def load_k12_snapshot() -> dict[str, Any] | None:
 
 
 def k12_snapshot_with_backup(monitor: "IntradayKlineSignalMonitor") -> dict[str, Any]:
-    """端點用：引擎有狀態就回現在的（順便備份）；引擎是空的（剛重開）或只有更舊的交易日，回備份的（restored＝True）。"""
+    """端點用：引擎有狀態就回現在的（順便備份）；引擎是空的（剛重開）或只有更舊的交易日，回備份的（restored＝True）。
+    同一個交易日的備份只在引擎還沒有比備份新的 5 分K 時給，而且不給比引擎最新那根舊 10 分鐘以上的。"""
     snap = monitor.k12_snapshot()
     stored = load_k12_snapshot()
     # 剛重開、引擎還在回補（追蹤的檔數還沒到備份那時候的數字）：先給備份，也不拿這份不完整的蓋掉備份
     # （2026-10-29 部署後重開：引擎先追到 40 檔、名單 0 筆，原本會把備份的 36 筆蓋掉、畫面變空）
+    # 2026-12-17 對老師 123：盤中 10:25、11:53 部署重開後，引擎追的檔數一直沒回到備份那時候的數字，
+    # kill12 整天回 10:25 的備份（restored），123 停在 10:25、老師 8 檔我們 0 檔。
+    # 改成只在引擎還沒有比備份新的 5 分K 時給備份；引擎一有更新的 K 棒就回引擎的（並存成新的備份），
+    # 同一天的備份比引擎最新那根舊 10 分鐘以上一律不給。
     if stored and snap.get("tradeDate") and snap.get("tradeDate") == stored.get("tradeDate") and int(stored.get("tracked") or 0) > int(snap.get("tracked") or 0):
-        return {**stored, "restored": True}
+        live_ts, stored_ts = int(snap.get("lastBarTs") or 0), int(stored.get("lastBarTs") or 0)
+        engine_has_newer_bar = live_ts > stored_ts
+        backup_too_old = live_ts - stored_ts > K12_BACKUP_MAX_LAG_MS   # 上一條已經擋掉；單獨留著當硬上限，以後放寬上一條也不會給太舊的
+        if not engine_has_newer_bar and not backup_too_old:
+            return {**stored, "restored": True}
     if snap.get("tracked") and snap.get("tradeDate") and (not stored or str(snap["tradeDate"]) >= str(stored.get("tradeDate") or "")):
         save_k12_snapshot(snap)
         return snap
@@ -421,13 +437,18 @@ class IntradayKlineSignalMonitor:
         """2026-10-05：盤中重新部署（程式重開）後，每檔第一根收到的已經不是 905K，以前直接標成晚訂閱，
         當天 905／創高黑龍這些要靠開盤基準的訊號整天都不會再偵測。本機 bars_5m 有今天從 09:00 起連續、
         而且剛好接到這一根前面的 K 棒時，先把它們安靜地重播一遍把狀態補回來（不發訊號、不存——那段時間的
-        訊號重開前已經存過，漏掉的收盤後校正會照本機 K 棒重算補齊）；不連續就照舊當晚訂閱。"""
+        訊號重開前已經存過，漏掉的收盤後校正會照本機 K 棒重算補齊）；不連續就照舊當晚訂閱。
+        2026-12-17：重開那段（停機＋重新連線）最多可以缺 WARM_START_MAX_GAP_BARS 根——09:00 起連續的照樣重播，
+        缺的那幾根就跳過（跟程式沒重開、中間幾根沒收到 tick 時引擎照常接下去一樣）。只讀本機 bars_5m，不打永豐。"""
         try:
             earlier = [b for b in load_stock_bars_5m_on(code, trade_date) if int(b["ts"]) < int(bar["ts"])]
         except Exception:  # noqa: BLE001
             logger.warning("重開後補今天狀態失敗 code=%s", code, exc_info=True)
             return
-        if not _contiguous_from_open(earlier) or int(bar["ts"]) - int(earlier[-1]["ts"]) != BAR_INTERVAL_5M_MS:
+        if not _contiguous_from_open(earlier):
+            return
+        gap = int(bar["ts"]) - int(earlier[-1]["ts"])
+        if gap <= 0 or gap % BAR_INTERVAL_5M_MS or gap // BAR_INTERVAL_5M_MS - 1 > WARM_START_MAX_GAP_BARS:
             return
         for earlier_bar in earlier:
             earlier_close_ts = int(earlier_bar["ts"]) + BAR_INTERVAL_5M_MS

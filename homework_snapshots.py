@@ -20,6 +20,8 @@ MAX_ROWS = 300
 SLOT_WINDOW_MINUTES = 10
 ZONES = {"upper", "middle", "lower", "harvest"}
 SS_TAGS = {"強勢股觀察中", "強勢紅K", "240", "260"}   # 強中強(888) 的四份名單
+MAX_NQ = 100        # nq：這一輪沒報價的代號最多收幾檔
+MAX_RULES_VER = 9999
 CODE_RE = re.compile(r"^[0-9A-Z]{4,6}$")
 SLOT_RE = re.compile(r"^(0[9]|1[0-3]):[0-5][05]$")
 _table_lock = threading.Lock()
@@ -104,6 +106,33 @@ def _clean_ss(raw: Any, min_tags: int = 2) -> Optional[dict[str, Any]]:
     return {"code": code, "name": _text(raw.get("name"), 16), "tags": tags}
 
 
+def _rules_ver(value: Any) -> Optional[int]:
+    """規則版本 rv：正整數（1～MAX_RULES_VER）；布林、小數、其他型別一律當沒給。"""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    if isinstance(value, str) and value.strip().isdigit():
+        value = int(value.strip())
+    return value if isinstance(value, int) and 0 < value <= MAX_RULES_VER else None
+
+
+def _clean_codes(raw: Any, limit: int) -> list[str]:
+    """代號清單：只收字串、格式對的、去重，最多 limit 檔。"""
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    for item in raw[:limit * 2]:
+        if not isinstance(item, str):
+            continue
+        code = item.strip().upper()
+        if CODE_RE.match(code) and code not in out:
+            out.append(code)
+            if len(out) >= limit:
+                break
+    return out
+
+
 def clean_payload(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError("格式不對")
@@ -126,6 +155,11 @@ def clean_payload(raw: Any) -> dict[str, Any]:
         "otcLabel": _text(raw.get("otcLabel"), 8),
         "otcPct": _num(raw.get("otcPct")),
         "quoteTime": _text(raw.get("quoteTime"), 8),
+        # 2026-12-17：規則版本（前端 TD_RULES_VER）。盤中改了 32／123 規則，稍早用舊規則記的紀錄接上新規則算的會整批變成「跑」，
+        # 前端看到版本不一樣的紀錄就不接；以前沒收這欄，前端的檢查一直沒作用
+        "rv": _rules_ver(raw.get("rv")),
+        # 2026-12-17：這一輪沒報價的代號（前端 tdLiveSnap 的 nq）：沒報價不等於跑，回放時才分得出來
+        "nq": _clean_codes(raw.get("nq"), MAX_NQ),
     }
 
 

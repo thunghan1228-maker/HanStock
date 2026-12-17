@@ -967,6 +967,48 @@ def test_restart_without_contiguous_stored_bars_stays_late(monkeypatch):
     assert "blackDragon" not in kinds(later)
 
 
+def _restart_env(monkeypatch, stored: list[dict]):
+    monitor = new_monitor(monkeypatch, prev_close=105.0, prev_high=1000.0, ma_alignment_score=12)
+    monkeypatch.setattr(module, "load_daily_bars", lambda code, limit=1: [{"high": 108.0, "close": 105.0}] * 5)
+    monkeypatch.setattr(module, "_group_lookup_cache", None)
+    monkeypatch.setattr(module, "STOCK_GROUPS", {"測試群組": [("2330", "台積電")]})
+    loads: list[tuple[str, str]] = []
+    monkeypatch.setattr(module, "load_stock_bars_5m_on", lambda code, trade_date: loads.append((code, trade_date)) or stored)
+    monkeypatch.setattr(module, "queue_bar_5m", lambda code, b: None)
+    monkeypatch.setattr(module, "flush_pending_bars_5m", lambda **kwargs: 0)
+    return monitor, loads
+
+
+def test_restart_warm_start_bridges_gap_left_by_the_restart(monkeypatch):
+    # 2026-12-17：盤中部署重開，重開前最後一根（10:30）跟重開後第一根（10:45）中間缺 10:35、10:40 兩根，
+    # 以前整檔當晚訂閱、今天最高只從重開後算（7717、2471 早上衝過 +5% 的 123 抓不到）。缺 3 根以內照樣補狀態
+    stored = [bar(9, 30, 104, 106, 103, 105.5) if b["ts"] == ts(9, 30) else b for b in _morning_bars(10, 30)]
+    stored[3] = bar(9, 15, 104, 111.0, 103, 105.5)                                    # 早上衝到 111（+5.7%）
+    monitor, loads = _restart_env(monkeypatch, stored)
+    first = monitor.on_bar_completed("2330", bar(10, 45, 105, 106, 104, 105.5))
+    assert first == []                                                                # 補狀態那段不發訊號
+    assert loads == [("2330", "2026-09-18")]                                          # 只讀本機 bars_5m
+    state = monitor._states["2330"]
+    assert state.today_open == 104 and not state.late_subscription
+    assert state.day_high == 111.0 and state.bar_count == len(stored) + 1
+    assert len(state.k12_highs) == len(stored) + 1                                    # 缺的兩根不補假的 K 棒
+    later = monitor.on_bar_completed("2330", bar(10, 50, 106, 109.5, 103, 103.0))    # 創前 5 日高、收低於開盤 104
+    assert "blackDragon" in kinds(later)
+
+
+@pytest.mark.parametrize("missing, warm", [(0, True), (1, True), (3, True), (4, False), (8, False)])
+def test_restart_warm_start_gap_limit(monkeypatch, missing, warm):
+    stored = _morning_bars(10, 30)
+    monitor, _loads = _restart_env(monkeypatch, stored)
+    first_after = ts(10, 30) + (missing + 1) * FIVE_MIN_MS
+    minute = (first_after - ts(0, 0)) // 60000
+    monitor.on_bar_completed("2330", bar(minute // 60, minute % 60, 105, 106, 104, 105.5))
+    state = monitor._states["2330"]
+    assert state.late_subscription is (not warm)
+    assert (state.today_open == 104) is warm
+    assert module.WARM_START_MAX_GAP_BARS == 3
+
+
 def test_backfill_does_not_sleep_between_skipped_codes(monkeypatch):
     monkeypatch.setattr(module, "save_intraday_signals", lambda rows: rows)
     monkeypatch.setattr(module, "load_daily_bars", lambda code, limit=1: [])
@@ -1244,6 +1286,55 @@ def test_k12_backup_kept_while_engine_is_still_catching_up(monkeypatch, k12_db):
     served = module.k12_snapshot_with_backup(partial)
     assert served.get("restored") is True and [x["code"] for x in served["items"]] == ["2330"]
     assert [x["code"] for x in module.load_k12_snapshot()["items"]] == ["2330"]           # 備份沒被空名單蓋掉
+
+
+def _k12_backup_of_four(monkeypatch):
+    """備份那時候追了 4 檔、名單 1 檔（2330），最新一根是 09:05 那根（09:10 收）。"""
+    monitor = _k12_on_monitor(monkeypatch)
+    day = monitor.k12_snapshot()["tradeDate"]
+    for code in ("1301", "1303", "2317"):
+        monitor._states[code] = module._KlineState(trade_date=day)
+        monitor._states[code].last_bar_ts = 1
+    module.k12_snapshot_with_backup(monitor)
+    stored = module.load_k12_snapshot()
+    assert stored["tracked"] == 4 and stored["lastBarTs"] == ts(9, 10)
+    module._k12_last_save.update({"sig": None, "at": 0.0})
+    return day, stored
+
+
+def _k12_partial_engine(day: str, last_bar_ts: int, codes=("1101", "1102")) -> IntradayKlineSignalMonitor:
+    engine = IntradayKlineSignalMonitor()
+    for code in codes:
+        engine._states[code] = module._KlineState(trade_date=day)
+        engine._states[code].last_bar_ts = last_bar_ts
+    return engine
+
+
+def test_k12_backup_served_only_until_engine_has_a_newer_bar(monkeypatch, k12_db):
+    # 2026-12-17：盤中部署重開後引擎追的檔數一直比備份少，kill12 整天回 10:25 的備份（123 停住、老師 8 檔我們 0 檔）
+    day, stored = _k12_backup_of_four(monkeypatch)
+    same_bar = module.k12_snapshot_with_backup(_k12_partial_engine(day, stored["lastBarTs"]))   # 引擎最新那根跟備份一樣新：還在回補
+    assert same_bar.get("restored") is True and [x["code"] for x in same_bar["items"]] == ["2330"]
+    newer = _k12_partial_engine(day, stored["lastBarTs"] + FIVE_MIN_MS)                         # 引擎有比備份新的一根：回引擎的
+    served = module.k12_snapshot_with_backup(newer)
+    assert "restored" not in served and served["tracked"] == 2 and served["lastBarTs"] == stored["lastBarTs"] + FIVE_MIN_MS
+    assert served["items"] == []
+    saved = module.load_k12_snapshot()                                                          # 並存成新的備份
+    assert saved["tracked"] == 2 and saved["lastBarTs"] == stored["lastBarTs"] + FIVE_MIN_MS
+    # 之後再重開（引擎還是空的）：給的是這份新的備份
+    again = module.k12_snapshot_with_backup(IntradayKlineSignalMonitor())
+    assert again.get("restored") is True and again["lastBarTs"] == stored["lastBarTs"] + FIVE_MIN_MS
+
+
+def test_k12_same_day_backup_never_more_than_ten_minutes_behind(monkeypatch, k12_db):
+    day, stored = _k12_backup_of_four(monkeypatch)
+    for lag_min in (5, 10, 15, 90):
+        module._k12_last_save.update({"sig": None, "at": 0.0})
+        module.save_k12_snapshot(stored)                                                        # 每輪都放回 4 檔那份備份
+        module._k12_last_save.update({"sig": None, "at": 0.0})
+        served = module.k12_snapshot_with_backup(_k12_partial_engine(day, stored["lastBarTs"] + lag_min * 60 * 1000))
+        assert "restored" not in served and served["lastBarTs"] == stored["lastBarTs"] + lag_min * 60 * 1000, lag_min
+    assert module.K12_BACKUP_MAX_LAG_MS == 10 * 60 * 1000
 
 
 def test_k12_backup_not_rewritten_when_unchanged(monkeypatch, k12_db):
