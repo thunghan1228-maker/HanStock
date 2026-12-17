@@ -25,6 +25,7 @@ from main_force_store import (
 )
 from main_force_backfill_jobs import list_main_force_backfill_jobs, prune_pending_backfill_jobs, queue_backfill_for_all_group_stocks, request_main_force_backfill
 from disposition_stocks import disposition_status, get_disposition_map, start_disposition_collector
+from quote_book import quote_book_payload
 from stock_groups import industry_group_codes, tick_scan_codes
 from brew_launch_history import (
     PREOPEN_FROM_MINUTE,
@@ -1199,6 +1200,18 @@ def get_group_quotes_endpoint(codes: str = Query("", description="代號，逗�
         return JSONResponse({"status": "error", "error": str(error)}, status_code=400)
     except Exception as error:  # noqa: BLE001
         return JSONResponse({"status": "error", "error": f"證交所報價抓不到：{error}"}, status_code=502)
+
+
+@app.get("/api/hub/quote-book")
+def get_quote_book_endpoint(code: str = Query("", description="股票代號（一檔）")) -> Any:
+    """證交所五檔代抓（2026-12-17 使用者：看盤版面 2355 五檔整片「—」）。tw-groups worker 向證交所要五檔被擋
+    （520／525、不回）時改問這裡；格式跟 worker 的 /api/quote-book 一樣，同一檔 3 秒共用、問不到 2 分鐘內給上一份（見 quote_book.py）。"""
+    try:
+        return quote_book_payload(code)
+    except ValueError as error:
+        return JSONResponse({"status": "error", "error": str(error)}, status_code=400)
+    except Exception as error:  # noqa: BLE001
+        return JSONResponse({"status": "error", "error": str(error)}, status_code=502)
 
 
 PREOPEN_MIN_TICKS = 30  # 盤前試撮逐筆至少要有這麼多檔，才提前解除「暫留昨收」（Shioaji 沒連上、還沒有試撮就維持原樣到 08:45）
