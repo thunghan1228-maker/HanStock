@@ -5,6 +5,7 @@
   我們自己的營收彙總表（revenue_month，觀測站鏡像）有比較新的月份就補上去。年增、月增用營收自己算（跟觀測站一樣）。
 - 月底收盤：FinMind TaiwanStockPrice 每個月最後一個交易日的收盤（未還原，跟對方的圖一樣）。
 - 單季毛利率／營益率／淨利率：我們的季報彙總表（financials.all_singles）。
+- 營收卡 card（2026-12-17）：revenue_hunt.card，跟營收獵股同一套算法（revenue_metrics）。
 分數（各 100 分，數字越大越好）：
 - 基本面＝（年增分＋月增分＋利益率分）÷ 3：
   - 年增分＝最近 3 個月年增平均在全市場排第幾（百分位）；月增分＝最近 3 個月月增平均的百分位；
@@ -273,10 +274,19 @@ def chart(code: str, *, now: datetime | None = None, fetcher: Callable[[str, str
     from brew_launch_history import group_and_name
 
     group, gname = group_and_name(code)
+    # 2026-12-17 使用者：個股營收卡（照先探營收獵股班版面）——營收分數、連續成長、轉正月份、下月低標、三率、離月線年線、籌碼、
+    # 同族群年增中位數；跟營收獵股（/api/hub/revenue-hunt）同一套算法、同一份資料（觀測站優先、缺的月份才用 FinMind 補），數字一樣。
+    try:
+        from revenue_hunt import card as revenue_card
+
+        card = revenue_card(code)
+    except Exception:  # noqa: BLE001  營收卡算不出來不能讓整張圖壞掉
+        logger.exception("個股營收卡算不出來 %s", code)
+        card = None
     return {
         "status": "ok", "code": code, "name": info.get("name") or (gname if gname != code else code), "market": info.get("market"),
         "industry": info.get("industry"), "group": group, "latest": latest, "months": months, "quarters": quarters,
         "recent": {"yoy": [m["yoy"] for m in months[-3:]], "mom": [m["mom"] for m in months[-3:]]},
         "scores": {"fundamental": fundamental, "technical": technical(code)},
-        "fetchedAt": fetched,
+        "fetchedAt": fetched, "card": card,
     }

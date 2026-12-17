@@ -78,6 +78,7 @@ class DbTests(unittest.TestCase):
         module._cache.clear()
 
     def tearDown(self) -> None:
+        module._force_at["at"] = None
         self.db_patch.stop()
         self.temp_dir.cleanup()
 
@@ -101,6 +102,117 @@ class DbTests(unittest.TestCase):
 
         with patch.object(module, "_mirror_url", lambda name, volatile: name):
             return module.collect(now=datetime(2026, 10, 9, 18, 40, tzinfo=TW), fetcher=fake)
+
+    def test_collect_only_refreshes_recent_and_new_months(self) -> None:
+        """2026-12-17：鏡像留 48 個月；每次只重抓最新 3 個月＋還沒存過的月份（不要每次重寫 9 萬列），force＝全部重抓。"""
+        self.assertEqual(module.KEEP_MONTHS, 48)
+        listed = ["2026-07", "2026-09", "2026-08", "2026-06", "bad"]
+        fetched: list[str] = []
+
+        def fake(url: str):
+            if "revenue-index" in url:
+                return {"months": listed, "updated": "x"}
+            if "revenue-mops-" in url:
+                month = url.split("revenue-mops-")[1][:7]
+                fetched.append(month)
+                return mops(month, [["2408", "南亞科", "TSE", "半導體業", 100, 90, 80, 11.1, 25.0, 100, 80, 25.0, None]])
+            raise RuntimeError("404 " + url)
+
+        def run(force: bool = False) -> dict:
+            fetched.clear()
+            with patch.object(module, "_mirror_url", lambda name, volatile: name):
+                return module.collect(now=datetime(2026, 10, 9, 18, 40, tzinfo=TW), fetcher=fake, force=force)
+
+        first = run()
+        self.assertEqual((fetched, first["skipped"]), (["2026-09", "2026-08", "2026-07", "2026-06"], 0))
+        second = run()
+        self.assertEqual((fetched, second["skipped"]), (["2026-09", "2026-08", "2026-07"], 1))
+        listed.append("2025-12")                                             # 補抓了舊月份
+        third = run()
+        self.assertEqual((fetched, third["months"]), (["2026-09", "2026-08", "2026-07", "2025-12"], {m: 1 for m in fetched}))
+        self.assertEqual(run(force=True)["skipped"], 0)
+        self.assertEqual(module.load_months(), ["2026-09", "2026-08", "2026-07", "2026-06", "2025-12"])
+        p = module.build_payload(now=datetime(2026, 10, 9, 18, 40, tzinfo=TW))
+        self.assertEqual((p["month"], len(p["months"]), [r[0] for r in p["rows"]]), ("2026-09", 5, ["2408"]))   # 只回選的那個月
+
+    def test_collect_refetches_half_stored_and_short_months(self) -> None:
+        """存過＝有列也有 meta：只有列沒有 meta、只有 meta 沒有列的都重抓；列數不到各月中位數 9 成（當初抓得不完整、鏡像補抓修過）也重抓。"""
+        listed = ["2026-09", "2026-08", "2026-07", "2026-06", "2026-05", "2026-04", "2026-03", "2026-02"]
+        fetched: list[str] = []
+        sizes = {m: 10 for m in listed}
+
+        def rows(month: str) -> list[list]:
+            return [[f"{1101 + i}", f"公司{i}", "TSE", "水泥工業", 100, 90, 80, 11.1, 25.0, 100, 80, 25.0, None] for i in range(sizes[month])]
+
+        def fake(url: str):
+            if "revenue-index" in url:
+                return {"months": listed, "updated": "x"}
+            if "revenue-mops-" in url:
+                month = url.split("revenue-mops-")[1][:7]
+                fetched.append(month)
+                return mops(month, rows(month))
+            raise RuntimeError("404 " + url)
+
+        def run() -> dict:
+            fetched.clear()
+            with patch.object(module, "_mirror_url", lambda name, volatile: name):
+                return module.collect(now=datetime(2026, 10, 9, 18, 40, tzinfo=TW), fetcher=fake)
+
+        sizes["2026-04"] = 6                                                 # 第一次抓到的 4 月不完整（6 列）
+        run()
+        self.assertEqual(module.stored_months(), {**{m: 10 for m in listed}, "2026-04": 6})
+        with database.get_connection() as connection:
+            connection.execute("DELETE FROM revenue_meta WHERE key = 'month:2026-06'")   # 有列、沒有 meta
+            connection.execute("DELETE FROM revenue_month WHERE ym = '2026-05'")         # 有 meta、沒有列
+        sizes["2026-04"] = 10                                                # 鏡像補抓修好了
+        second = run()
+        self.assertEqual(fetched, ["2026-09", "2026-08", "2026-07", "2026-06", "2026-05", "2026-04"])
+        self.assertEqual((second["short"], second["skipped"]), (["2026-04"], 2))
+        third = run()                                                        # 都補齊了：只抓最新 3 個月
+        self.assertEqual((fetched, third["short"], third["skipped"]), (["2026-09", "2026-08", "2026-07"], [], 5))
+        self.assertEqual(module.stored_months(), {m: 10 for m in listed})
+
+    def test_run_collect_one_at_a_time_and_force_throttled(self) -> None:
+        """同一時間只跑一輪（POST 跟背景排程不要同時寫）；force 最多 10 分鐘一次，太密就照平常抓。"""
+        calls: list[bool] = []
+
+        def fake_collect(now=None, fetcher=None, force=False):
+            calls.append(force)
+            return {"months": {}, "errors": []}
+
+        with patch.object(module, "collect", fake_collect):
+            self.assertEqual(module.run_collect(force=True), {"months": {}, "errors": []})
+            self.assertEqual(module.run_collect(force=True), {"months": {}, "errors": [], "forceThrottled": True})
+            self.assertEqual(calls, [True, False])
+            module._force_at["at"] -= module.FORCE_GAP_SECONDS + 1             # 過了 10 分鐘
+            module.run_collect(force=True)
+            self.assertEqual(calls[-1], True)
+            self.assertTrue(module._collect_lock.acquire(blocking=False))     # 另一輪正在跑
+            try:
+                self.assertEqual(module.run_collect()["status"], "busy")
+            finally:
+                module._collect_lock.release()
+            self.assertEqual(len(calls), 3)                                   # busy 那次沒有跑
+            module.run_collect()
+            self.assertEqual(calls[-1], False)
+        with patch.object(module, "collect", side_effect=RuntimeError("鏡像壞了")):
+            self.assertEqual(module.run_collect(), {"error": "鏡像壞了"})
+        self.assertTrue(module._collect_lock.acquire(blocking=False))         # 出錯也會放開
+        module._collect_lock.release()
+
+    def test_collect_endpoint_force_param(self) -> None:
+        from fastapi.testclient import TestClient
+
+        import persistent_app
+
+        client = TestClient(persistent_app.app)
+        with patch.object(persistent_app, "revenue_run_collect", return_value={"months": {}}) as run:
+            for query, force in (("", False), ("?force=1", True), ("?force=true", True), ("?force=0", False)):
+                response = client.post(f"/api/hub/revenue/collect{query}")
+                self.assertEqual((response.status_code, response.json()), (200, {"status": "ok", "result": {"months": {}}}), query)
+                self.assertEqual(run.call_args.kwargs, {"force": force}, query)
+            self.assertEqual(client.post("/api/hub/revenue/collect?force=abc").status_code, 422)
+            self.assertEqual(run.call_count, 4)
 
     def test_payload_rows_flags_and_history(self) -> None:
         result = self.collect()
@@ -162,6 +274,26 @@ class DbTests(unittest.TestCase):
         self.assertEqual(d["months"][0]["accel"], 38.62)
         self.assertEqual(d["months"][0]["next"], 2.0)
         self.assertEqual(module.stock_detail("9999")["status"], "none")
+
+    def test_stock_detail_newest_13_months(self) -> None:
+        """鏡像留 48 個月後，查個股營收只回最新 13 個月（表格不要變 47 列）；最舊那個月也算得出加速；meta 一次讀完。"""
+        months = [f"{2023 + (i // 12)}-{i % 12 + 1:02d}" for i in range(47)]       # 2023-01 ～ 2026-11
+        baseline = {m: f"{module._next_month_first(m)[:8]}02T12:31+08:00" for m in months}
+        first = {m: baseline[m] if m == "2026-11" else f"{module._next_month_first(m)[:8]}05T18:31+08:00" for m in months}
+        with database.get_connection() as connection:
+            module._schema(connection)
+            connection.executemany(
+                "INSERT INTO revenue_month (code, ym, market, name, rev, yoy, first_seen) VALUES ('2408', ?, 'TSE', '南亞科', ?, ?, ?)",
+                [(m, 100_000.0 + i, float(i), first[m]) for i, m in enumerate(months)])
+        for m in months:
+            module._meta_set(f"month:{m}", {"baseline": baseline[m], "count": 1})
+        with patch.object(module, "_meta_get", side_effect=AssertionError("每列開一次連線")):
+            d = module.stock_detail("2408")
+        self.assertEqual([m["month"] for m in d["months"]], months[::-1][:13])
+        self.assertEqual(d["months"][-1]["month"], "2025-11")
+        self.assertEqual([m.get("accel") for m in d["months"]], [1.0] * 13)   # 最舊那個月（2025-11）也跟 2025-10 比
+        # 公布基準照 meta：11 月跟第一次抓的那批同時出現 → 公布日不確定；10 月 11/05 公布 → 確定
+        self.assertEqual([(m["announce"], m["known"]) for m in d["months"][:2]], [("2026-12-02", False), ("2026-11-05", True)])
 
 
 if __name__ == "__main__":

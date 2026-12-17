@@ -18,9 +18,11 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 import time
 from datetime import date, datetime, timedelta, timezone
+from statistics import median
 from typing import Any, Callable, Optional
 
 from chips_daily import _default_fetcher, _mirror_url
@@ -30,7 +32,11 @@ logger = logging.getLogger(__name__)
 TW_TZ = timezone(timedelta(hours=8))
 
 MIRROR_INDEX = "revenue-index.json"
-KEEP_MONTHS = 13            # 鏡像裡最多拉幾個月
+KEEP_MONTHS = 48            # 鏡像裡最多拉幾個月（2026-12-17 使用者：營收卡／營收獵股要看連續成長，13 → 48，鏡像補抓 2023-01 起）
+REFRESH_MONTHS = 3          # 最新 3 個月每次都重抓（當月陸續公布、上月可能更正）；更舊的存過就不再重抓（不要每次重寫 9 萬列）
+SHORT_RATIO = 0.9           # 存過的舊月份列數不到各月中位數的 9 成＝當初抓得不完整（鏡像補抓修過），也重抓
+FORCE_GAP_SECONDS = 10 * 60  # /collect?force=1（48 個月全部重抓）最多 10 分鐘一次；太密就照平常只抓該抓的
+DETAIL_MONTHS = 13          # 查個股營收只回最新 13 個月（鏡像留 48 個月，表格不要變成 47 列）
 POLL_SECONDS = 20 * 60      # 每 20 分鐘看鏡像有沒有更新（排程主機抓完也會直接戳）
 ACCEL_POINTS = 10.0         # 年增比上月多／少 10 個百分點以上＝加速／放緩
 LATE_RUN_HOURS = 3          # 23:30 那輪拖到半夜才跑完，算前一天
@@ -39,6 +45,8 @@ FIELDS = ["code", "name", "market", "yoy", "mom", "cumYoy", "revYi", "close", "v
 MARKET_LABEL = {"TSE": "上市", "OTC": "上櫃"}
 
 _state: dict[str, Any] = {"lastCollect": None, "lastError": None, "result": None, "indexUpdated": None}
+_collect_lock = threading.Lock()     # 同一時間只跑一輪 collect（背景排程跟 POST /collect 不要同時寫）
+_force_at: dict[str, float | None] = {"at": None}
 _cache: dict[str, Any] = {}
 _lock = threading.Lock()
 _thread: Optional[threading.Thread] = None
@@ -149,13 +157,31 @@ def _now() -> datetime:
     return datetime.now(TW_TZ)
 
 
-def collect(now: datetime | None = None, fetcher: Callable[[str], Any] | None = None) -> dict[str, Any]:
+def stored_months() -> dict[str, int]:
+    """已經存過的月份 {月份: 列數}：revenue_month 有列、revenue_meta 也記過那個月。"""
+    initialize_database()
+    with get_connection() as connection:
+        _schema(connection)
+        have = {str(r["ym"]): int(r["n"]) for r in connection.execute("SELECT ym, COUNT(*) AS n FROM revenue_month GROUP BY ym").fetchall()}
+        meta = {str(r["key"])[len("month:"):] for r in connection.execute("SELECT key FROM revenue_meta WHERE key LIKE 'month:%'").fetchall()}
+    return {m: n for m, n in have.items() if m in meta}
+
+
+def collect(now: datetime | None = None, fetcher: Callable[[str], Any] | None = None, force: bool = False) -> dict[str, Any]:
+    """拉鏡像：清單裡最新 KEEP_MONTHS 個月；最新 REFRESH_MONTHS 個月每次重抓，更舊的只抓還沒存過的（force＝全部重抓）。
+    2026-12-17：存過的舊月份列數不到各月中位數的 9 成（當初鏡像抓得不完整、後來補抓修過）也重抓，不用另外下 force。"""
     now = now or _now()
     call = fetcher or _default_fetcher
-    result: dict[str, Any] = {"at": now.isoformat(timespec="seconds"), "months": {}, "errors": []}
+    result: dict[str, Any] = {"at": now.isoformat(timespec="seconds"), "months": {}, "errors": [], "skipped": 0, "short": []}
     index = call(_mirror_url(MIRROR_INDEX, volatile=True))
-    months = [str(m) for m in (index.get("months") if isinstance(index, dict) else None) or []][:KEEP_MONTHS]
-    for month in months:
+    listed = {str(m) for m in (index.get("months") if isinstance(index, dict) else None) or [] if re.fullmatch(r"\d{4}-\d{2}", str(m))}
+    months = sorted(listed, reverse=True)[:KEEP_MONTHS]
+    stored = {} if force else stored_months()
+    floor = SHORT_RATIO * median(stored.values()) if stored else 0
+    result["short"] = [m for m in months[REFRESH_MONTHS:] if m in stored and stored[m] < floor]
+    todo = [m for i, m in enumerate(months) if i < REFRESH_MONTHS or m not in stored or stored[m] < floor]
+    result["skipped"] = len(months) - len(todo)
+    for month in todo:
         try:
             mirror = call(_mirror_url(f"revenue-mops-{month}.json", volatile=True))
             got, rows = parse_mirror(mirror)
@@ -403,26 +429,37 @@ def report_section(as_of: str) -> dict[str, Any] | None:
 
 
 def stock_detail(code: str) -> dict[str, Any]:
-    """查個股營收：每個月的年增、月增、累計年增、月營收、公布日、公布隔日漲跌。"""
+    """查個股營收：最新 DETAIL_MONTHS 個月，每個月的年增、月增、累計年增、月營收、公布日、公布隔日漲跌。
+    2026-12-17：鏡像留到 48 個月後只回最新 13 個月（跟以前一樣長，前端表格不會變成 47 列）；多拿一個月只用來算最舊那個月的加速／放緩；
+    各月的公布基準（revenue_meta）一次讀完，不要每列開一次連線。"""
     code = str(code or "").strip().upper()
     initialize_database()
     with get_connection() as connection:
         _schema(connection)
-        rows = connection.execute("SELECT * FROM revenue_month WHERE code = ? ORDER BY ym DESC", (code,)).fetchall()
-    if not rows:
+        rows = connection.execute("SELECT * FROM revenue_month WHERE code = ? ORDER BY ym DESC LIMIT ?", (code, DETAIL_MONTHS + 1)).fetchall()
+        shown = rows[:DETAIL_MONTHS]
+        metas = {}
+        if shown:
+            keys = [f"month:{r['ym']}" for r in shown]
+            for m in connection.execute(f"SELECT key, value FROM revenue_meta WHERE key IN ({','.join('?' for _ in keys)})", keys).fetchall():
+                try:
+                    metas[str(m["key"])] = json.loads(m["value"]) or {}
+                except (TypeError, ValueError):
+                    continue
+    if not shown:
         return {"status": "none", "code": code}
-    series = _closes([code], (date.fromisoformat(rows[-1]["ym"] + "-01") + timedelta(days=20)).isoformat()).get(code, [])
+    series = _closes([code], (date.fromisoformat(shown[-1]["ym"] + "-01") + timedelta(days=20)).isoformat()).get(code, [])
     months = []
-    for r in rows:
-        meta = _meta_get(f"month:{r['ym']}") or {}
+    for r in shown:
+        meta = metas.get(f"month:{r['ym']}") or {}
         day, known = announce_day(r["first_seen"], meta.get("baseline"), r["ym"])
         months.append({"month": r["ym"], "yoy": r["yoy"], "mom": r["mom"], "cumYoy": r["cum_yoy"],
                        "revYi": round(r["rev"] / 100_000, 2) if r["rev"] is not None else None,
                        "announce": day, "known": known, "next": next_day_change(series, day) if day and known else None,
                        "note": r["note"]})
-    for i, m in enumerate(months[:-1]):
-        prev = months[i + 1]
-        if prev["month"] == _prev_month(m["month"]) and m["yoy"] is not None and prev["yoy"] is not None:
+    for i, m in enumerate(months):
+        prev = rows[i + 1] if i + 1 < len(rows) else None
+        if prev is not None and prev["ym"] == _prev_month(m["month"]) and m["yoy"] is not None and prev["yoy"] is not None:
             m["accel"] = round(m["yoy"] - prev["yoy"], 2)
     return {"status": "ok", "code": code, "name": rows[0]["name"], "market": MARKET_LABEL.get(rows[0]["market"], rows[0]["market"]),
             "industry": rows[0]["industry"], "close": series[-1][1] if series else None, "months": months}
@@ -436,14 +473,30 @@ def collector_status() -> dict[str, Any]:
                 "mirrorUpdated": _state["indexUpdated"]}
 
 
-def run_collect() -> dict[str, Any]:
+def run_collect(force: bool = False) -> dict[str, Any]:
+    """2026-12-17：同一時間只跑一輪（上一輪還在跑 → 回 busy，不排隊；那一輪跑完會記下鏡像的 updated，之後有更新背景排程會再抓）；
+    force（48 個月全部重抓）最多 10 分鐘一次，太密就照平常只抓最新 3 個月＋還沒存過、不完整的月份。"""
+    if not _collect_lock.acquire(blocking=False):
+        return {"status": "busy", "message": "上一輪還在抓，這次不重複抓"}
     try:
-        return collect()
+        throttled = False
+        if force:
+            now = time.monotonic()
+            if _force_at["at"] is not None and now - _force_at["at"] < FORCE_GAP_SECONDS:
+                force, throttled = False, True
+            else:
+                _force_at["at"] = now
+        result = collect(force=force)
+        if throttled:
+            result["forceThrottled"] = True
+        return result
     except Exception as exc:  # noqa: BLE001
         logger.exception("營收成長榜抓資料失敗")
         with _lock:
             _state["lastError"] = f"{type(exc).__name__}: {exc}"
         return {"error": str(exc)}
+    finally:
+        _collect_lock.release()
 
 
 def _loop() -> None:
