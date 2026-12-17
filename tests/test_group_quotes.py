@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import tempfile
 import threading
+import time
 import unittest
 import urllib.parse
 from pathlib import Path
@@ -426,6 +427,239 @@ class GroupQuotesTests(unittest.TestCase):
         self.assertEqual(got["quotes"]["1000"]["price"], 103.0)
         self.assertNotIn("1001", got["quotes"])
         self.assertEqual(got["missing"], 79)
+
+    # ---- 2026-12-17 對老師名單：證交所整批擋後端時，沒訂逐筆的族群股（化學二 4 檔）整檔沒價格、族群名次亂跳 ----
+    @staticmethod
+    def _today_fetcher(**kwargs):
+        """mis_fetcher 換成今天的日期（整批失敗那條只拿今天抓到過的）。"""
+        from datetime import datetime as dt
+
+        day = dt.now(module.TW_TZ).strftime("%Y%m%d")
+        base = mis_fetcher(**kwargs)
+
+        def fetch(url: str):
+            data = base(url)
+            data["msgArray"] = [dict(i, d=day) for i in data["msgArray"]]
+            return data
+        return fetch
+
+    def test_total_failure_fills_from_todays_best_then_overlays_ticks(self) -> None:
+        from datetime import datetime as dt
+
+        today = dt.now(module.TW_TZ).strftime("%Y-%m-%d")
+        module.group_quotes_payload("1000,1001,1002", fetcher=self._today_fetcher(clock="10:20:00"))   # 稍早抓到過：成交 101、量 800
+        ticks = {"1000": self._live_tick("1000", 103.0, 3.0, 900, clock="10:26:10"),     # 量比較多：逐筆比較新，蓋上去
+                 "1001": self._live_tick("1001", 99.0, -1.0, 500, clock="10:05:00"),     # 量比較少：這筆逐筆比較舊，留舊報價
+                 "1003": self._live_tick("1003", 98.0, -2.0, 300, clock="10:26:00")}     # 沒抓到過、有逐筆
+        self._provider(ticks)
+        codes = "1000,1001,1002,1003,1004"
+        mis_calls: list[str] = []
+        got = module.group_quotes_payload(codes, fetcher=self._today_fetcher(fail_codes={"1000"}, calls=mis_calls))
+        q = got["quotes"]
+        self.assertEqual(sorted(q), ["1000", "1001", "1002", "1003"])                     # 1004 今天沒抓到過也沒逐筆：照舊缺
+        self.assertEqual((q["1000"]["price"], q["1000"]["priceSource"], q["1000"]["volume"], q["1000"]["name"]), (103.0, "tick", 900, "股1000"))
+        # 沿用的：priceSource 照原本（成交價 trade），另標 stale（2026-12-17 審查：不蓋掉原本的來源）
+        self.assertEqual((q["1001"]["price"], q["1001"]["priceSource"], q["1001"]["stale"], q["1001"]["volume"]), (101.0, "trade", True, 800))
+        self.assertEqual((q["1002"]["price"], q["1002"]["prevClose"], q["1002"]["change"], q["1002"]["priceSource"], q["1002"]["stale"]),
+                         (101.0, 100.0, 1.0, "trade", True))
+        self.assertEqual((q["1002"]["quoteDate"], q["1002"]["quoteTime"]), (today, "10:20:00"))
+        self.assertAlmostEqual(q["1002"]["changePercent"], 1.0)
+        self.assertEqual((q["1003"]["price"], q["1003"]["prevClose"], q["1003"]["priceSource"]), (98.0, 100.0, "tick"))
+        self.assertNotIn("stale", q["1000"])
+        self.assertNotIn("stale", q["1003"])
+        self.assertEqual((got["staleCount"], got["missing"], got["failedChunks"], got["source"]), (2, 1, 1, "shioaji"))
+        self.assertEqual((got["quoteDate"], got["quoteTime"]), (today, "10:26:10"))
+        self.assertGreater(module._mis_down_until, 0)
+        # 擋著的 60 秒內（不打證交所）也一樣先拿今天抓到過的
+        key = codes
+        at, payload = module._group_quotes_cache["payloads"][key]
+        module._group_quotes_cache["payloads"][key] = (at - 60, payload)
+        mis_calls.clear()
+        again = module.group_quotes_payload(codes, fetcher=self._today_fetcher(calls=mis_calls))
+        self.assertEqual(mis_calls, [])
+        self.assertEqual((again["staleCount"], again["missing"], again["quotes"]["1002"]["stale"]), (2, 1, True))
+        # 端點照舊再蓋一次逐筆（量比較多的才蓋），沿用的那幾檔還在
+        client = TestClient(persistent_app.app)
+        module._group_quotes_cache["payloads"][key] = (at - 60, payload)
+        with patch.object(module, "_default_fetcher", self._today_fetcher(fail_codes={"1000"})), \
+                patch.object(persistent_app, "get_quote_service") as service:
+            service.return_value.get_stock_quotes.return_value = ticks
+            body = client.get("/api/hub/group-quotes?codes=" + codes).json()
+        self.assertEqual((body["status"], body["staleCount"], sorted(body["quotes"])), ("ok", 2, ["1000", "1001", "1002", "1003"]))
+
+    def test_total_failure_does_not_use_yesterdays_quotes(self) -> None:
+        module.group_quotes_payload("1000,1001", fetcher=mis_fetcher())       # 2026-10-06 的報價（不是今天）
+        self._provider({"1001": self._live_tick("1001", 99.0, -1.0, 500)})
+        got = module.group_quotes_payload("1000,1001,1002", fetcher=mis_fetcher(fail_codes={"1000"}))
+        self.assertEqual((sorted(got["quotes"]), got["staleCount"], got["missing"]), (["1001"], 0, 2))
+        module._reset_group_quotes()
+        module.group_quotes_payload("1000,1001", fetcher=mis_fetcher())
+        module.set_group_quote_tick_provider(None)
+        with self.assertRaises(RuntimeError):                                     # 沒逐筆、今天也沒抓到過：照舊丟例外
+            module.group_quotes_payload("1000,1001,1002", fetcher=mis_fetcher(fail_codes={"1000"}))
+
+    def test_total_failure_without_ticks_gives_todays_quotes_only_in_session(self) -> None:
+        module.group_quotes_payload("1000,1001", fetcher=self._today_fetcher(clock="13:29:55"))
+        got = module.group_quotes_payload("1000,1001,1002", fetcher=self._today_fetcher(fail_codes={"1000"}))   # 盤中、沒有逐筆提供者
+        self.assertEqual((sorted(got["quotes"]), got["staleCount"], got["source"], got["quoteTime"]), (["1000", "1001"], 2, "stale", "13:29:55"))
+        module._group_quotes_cache["payloads"].clear()
+        with patch.object(module, "_market_open", return_value=False):          # 盤外照舊丟例外（worker 會改自己打證交所）
+            with self.assertRaises(RuntimeError):
+                module.group_quotes_payload("1000,1001,1002", fetcher=self._today_fetcher(fail_codes={"1000"}))
+
+    def test_stale_fill_skips_other_days_and_preopen_prices_after_the_open(self) -> None:
+        from datetime import datetime as dt
+
+        best = module._group_quotes_cache["best"]
+        best.update({
+            "1000": {"price": 101.0, "prevClose": 100.0, "volume": 800, "quoteDate": "2026-12-17", "quoteTime": "10:20:00", "priceSource": "trade", "name": "甲"},
+            "1001": {"price": 97.0, "prevClose": 100.0, "volume": None, "quoteDate": "2026-12-17", "quoteTime": "08:58:00", "priceSource": "preopen", "preopen": True},
+            "1002": {"price": 99.0, "prevClose": 100.0, "volume": 50, "quoteDate": "2026-12-16", "quoteTime": "13:30:00", "priceSource": "trade"},
+        })
+        now_ts = 1_000_000.0
+        module._group_quotes_cache["seen"].update({c: now_ts - 60 for c in best})
+        at = lambda h, m: dt(2026, 12, 17, h, m, tzinfo=module.TW_TZ)   # noqa: E731
+        out, latest = module._stale_quotes_from_best(["1000", "1001", "1002", "1003"], at(10, 30), now_ts)
+        self.assertEqual((sorted(out), latest), (["1000"], "10:20:00"))    # 試撮價（09:00 前）、昨天的都不拿
+        one = out["1000"]
+        self.assertEqual((one["price"], one["prevClose"], one["change"], one["volume"], one["name"], one["priceSource"], one["stale"], one["limitUp"]),
+                         (101.0, 100.0, 1.0, 800, "甲", "trade", True, False))
+        pre, _ = module._stale_quotes_from_best(["1001"], at(8, 59), now_ts)       # 還在試撮時段：試撮價照用，來源跟 preopen 都留著
+        self.assertEqual((pre["1001"]["price"], pre["1001"]["priceSource"], pre["1001"]["preopen"], pre["1001"]["stale"]), (97.0, "preopen", True, True))
+
+    def test_stale_fill_only_quotes_the_exchange_returned_recently(self) -> None:
+        # 2026-12-17 審查：worker 看不到 stale、缺不到一成就整份照收；擋一整個下午不能一直給擋之前的價格。
+        # 證交所最後一次回這檔超過 15 分鐘就不沿用（照舊當缺，worker 缺超過一成會自己打證交所）
+        self.assertEqual(module.STALE_QUOTE_MAX_AGE_SECONDS, 15 * 60)
+        self._provider({})                                                          # 有逐筆提供者、但這幾檔沒逐筆
+        module.group_quotes_payload("1000,1001,1002", fetcher=self._today_fetcher(clock="10:20:00"))
+        seen = module._group_quotes_cache["seen"]
+        self.assertEqual(sorted(seen), ["1000", "1001", "1002"])
+        seen["1001"] -= module.STALE_QUOTE_MAX_AGE_SECONDS + 1                      # 1001：證交所 15 分鐘多沒回過了
+        seen["1002"] -= module.STALE_QUOTE_MAX_AGE_SECONDS - 30                     # 1002：14 分半前：照沿用
+        got = module.group_quotes_payload("1000,1001,1002,1003", fetcher=self._today_fetcher(fail_codes={"1000"}))
+        self.assertEqual((sorted(got["quotes"]), got["staleCount"], got["missing"]), (["1000", "1002"], 2, 2))
+        # 證交所回了比較舊的一盤（舊主機），best 沒換、但這檔算剛回過：照沿用
+        old_host = self._today_fetcher(clock="10:10:00")
+        module._group_quotes_cache["payloads"].clear()
+        module._mis_down_until = 0.0                                                # 暫停重試的 60 秒過了
+        module.group_quotes_payload("1001", fetcher=old_host)
+        self.assertEqual(module._group_quotes_cache["best"]["1001"]["quoteTime"], "10:20:00")
+        module._group_quotes_cache["payloads"].clear()
+        got = module.group_quotes_payload("1000,1001,1002,1003", fetcher=self._today_fetcher(fail_codes={"1000"}))
+        self.assertEqual((sorted(got["quotes"]), got["staleCount"]), (["1000", "1001", "1002"], 3))
+
+    def test_total_failure_source_follows_ticks_actually_used(self) -> None:
+        # 2026-12-17 審查：逐筆都比沿用的那筆舊（量比較少）、一筆都沒用到時，source 不能寫 shioaji
+        module.group_quotes_payload("1000,1001", fetcher=self._today_fetcher(clock="10:20:00"))    # 量 800
+        self._provider({"1000": self._live_tick("1000", 99.0, -1.0, 500, clock="10:05:00")})
+        module._group_quotes_cache["payloads"].clear()
+        got = module.group_quotes_payload("1000,1001", fetcher=self._today_fetcher(fail_codes={"1000"}))
+        self.assertEqual((got["source"], got["staleCount"], got["quotes"]["1000"]["price"]), ("stale", 2, 101.0))
+        module._group_quotes_cache["payloads"].clear()
+        self._provider({"1000": self._live_tick("1000", 103.0, 3.0, 900, clock="10:26:00")})
+        got = module.group_quotes_payload("1000,1001", fetcher=self._today_fetcher(fail_codes={"1000"}))
+        self.assertEqual((got["source"], got["staleCount"], got["quotes"]["1000"]["priceSource"]), ("shioaji", 1, "tick"))
+
+    def test_cached_stale_payload_not_served_after_the_close(self) -> None:
+        # 2026-12-17 審查：13:45 前沿用舊價的那份，盤外快取放 12 小時、背景重抓擋著又一直失敗，會整晚給舊價。
+        # 收盤後當沒快取：重抓得到就給新的，還是擋著就丟例外（worker 改自己打證交所）
+        codes = "1000,1001,1002"
+        self._provider({})                                                         # 有逐筆提供者、但這幾檔沒逐筆
+        module.group_quotes_payload(codes, fetcher=self._today_fetcher(clock="13:29:55"))
+        module._group_quotes_cache["payloads"].clear()
+        stale = module.group_quotes_payload(codes, fetcher=self._today_fetcher(fail_codes={"1000"}))
+        self.assertEqual(stale["staleCount"], 3)
+        self.assertIs(module.group_quotes_payload(codes, fetcher=self._today_fetcher(fail_codes={"1000"})), stale)   # 盤中 5 秒內照舊共用
+        at, payload = module._group_quotes_cache["payloads"][codes]
+        with patch.object(module, "_market_open", return_value=False):
+            module._group_quotes_cache["payloads"][codes] = (at - 60, payload)
+            with self.assertRaises(RuntimeError):
+                module.group_quotes_payload(codes, fetcher=self._today_fetcher(fail_codes={"1000"}))
+            calls: list[str] = []
+            module._mis_down_until = 0.0                                           # 暫停重試的 60 秒過了、證交所也不擋了
+            fresh = module.group_quotes_payload(codes, fetcher=self._today_fetcher(clock="13:30:00", calls=calls))
+            self.assertTrue(calls)
+            self.assertNotIn("staleCount", fresh)
+            self.assertIs(module.group_quotes_payload(codes, fetcher=self._today_fetcher(fail_codes={"1000"})), fresh)  # 沒沿用的照舊用快取
+
+    def test_partial_failure_does_not_carry_trial_prices_past_the_open(self) -> None:
+        # 2026-12-17 審查（原本就有）：部分段落失敗時沿用的那幾檔，09:00 開盤後不拿 09:00 前的試撮價（跟整批失敗那條一樣）
+        from datetime import datetime as dt
+
+        clock = {"now": dt(2026, 12, 17, 8, 50, tzinfo=module.TW_TZ)}
+
+        class FixedClock(dt):
+            @classmethod
+            def now(cls, tz=None):
+                return clock["now"]
+
+        def fetcher(fail_codes=None, t="08:50:00"):
+            base = mis_fetcher(fail_codes=fail_codes, clock=t)
+
+            def fetch(url: str):
+                data = base(url)
+                data["msgArray"] = [dict(i, d="20261217") for i in data["msgArray"]]
+                return data
+            return fetch
+
+        codes = ",".join(str(1000 + i) for i in range(160))
+        with patch.object(module, "datetime", FixedClock):
+            module.group_quotes_payload(codes, fetcher=fetcher())                       # 08:50 全部抓到（試撮時段的價）
+            clock["now"] = dt(2026, 12, 17, 8, 55, tzinfo=module.TW_TZ)
+            module._group_quotes_cache["payloads"].clear()
+            pre = module.group_quotes_payload(codes, fetcher=fetcher(fail_codes={"1000"}, t="08:55:00"))
+            self.assertEqual((len(pre["quotes"]), pre["missing"]), (160, 0))             # 還沒開盤：照沿用
+            clock["now"] = dt(2026, 12, 17, 9, 10, tzinfo=module.TW_TZ)
+            module._group_quotes_cache["payloads"].clear()
+            got = module.group_quotes_payload(codes, fetcher=fetcher(fail_codes={"1000"}, t="09:09:55"))
+            self.assertEqual((len(got["quotes"]), got["missing"]), (80, 80))             # 1000～1079 只有 08:50 的：不沿用
+            self.assertNotIn("1000", got["quotes"])
+            clock["now"] = dt(2026, 12, 17, 9, 20, tzinfo=module.TW_TZ)
+            module._group_quotes_cache["payloads"].clear()
+            module.group_quotes_payload(codes, fetcher=fetcher(t="09:15:00"))
+            clock["now"] = dt(2026, 12, 17, 9, 30, tzinfo=module.TW_TZ)
+            module._group_quotes_cache["payloads"].clear()
+            got = module.group_quotes_payload(codes, fetcher=fetcher(fail_codes={"1000"}, t="09:29:55"))
+            self.assertEqual((len(got["quotes"]), got["quotes"]["1000"]["quoteTime"]), (160, "09:15:00"))   # 開盤後抓到的照沿用
+
+    def test_quotes_carry_their_date_so_mis_trial_prices_count(self) -> None:
+        # 2026-12-17 審查（原本就有）：報價中心回的每檔沒有 quoteDate，count_mis_preopen／盤前標記永遠是 0，
+        # 「永豐試撮逐筆不夠時看證交所試撮價」提前解除暫留那條（2026-11-23）從來沒生效過
+        from datetime import datetime as dt
+
+        now = dt.now(module.TW_TZ)
+        day = now.strftime("%Y%m%d")
+
+        def preopen_book(url: str):
+            query = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+            codes = [c.split("_")[1].replace(".tw", "") for c in query["ex_ch"][0].split("|") if c.startswith("tse_")]
+            return {"msgArray": [{"c": c, "n": "股" + c, "z": "-", "b": "101_100.5_", "a": "101.5_102_", "y": "100", "v": "0",
+                                  "u": "110", "w": "90", "d": day, "t": "08:41:00"} for c in codes]}
+
+        codes = [str(1000 + i) for i in range(40)]
+        with patch.object(module, "_preopen_window", return_value=True):
+            payload = module.group_quotes_payload(",".join(codes), fetcher=preopen_book)
+        one = payload["quotes"]["1000"]
+        self.assertEqual((one["priceSource"], one["preopen"], one["quoteDate"], one["quoteTime"]), ("preopen", True, now.strftime("%Y-%m-%d"), "08:41:00"))
+        self.assertEqual(module.count_mis_preopen(payload["quotes"], now), 40)
+        # 證交所整批擋、沿用的那份也一樣：盤前標記照算、推估價（mid）照舊讓逐筆蓋
+        at = dt(2026, 12, 17, 8, 45, tzinfo=module.TW_TZ)
+        best = module._group_quotes_cache["best"]
+        best.clear()
+        best.update({
+            "1802": {"price": 48.05, "prevClose": 52.9, "volume": None, "quoteDate": "2026-12-17", "quoteTime": "08:44:00", "priceSource": "preopen", "preopen": True},
+            "1803": {"price": 50.0, "prevClose": 50.0, "volume": 800, "quoteDate": "2026-12-17", "quoteTime": "10:20:00", "priceSource": "mid"},
+        })
+        module._group_quotes_cache["seen"].update({"1802": time.time(), "1803": time.time()})
+        out, _ = module._stale_quotes_from_best(["1802"], at)
+        got = module.overlay_realtime_ticks({"status": "ok", "quotes": out, "quoteDate": "2026-12-17"}, {}, now=at)
+        self.assertEqual((got.get("preopen"), got.get("preopenMis")), (True, 1))
+        later = dt(2026, 12, 17, 10, 30, tzinfo=module.TW_TZ)
+        out, _ = module._stale_quotes_from_best(["1803"], later)
+        tick = self._live_tick("1803", 50.5, 0.5, 500, clock="10:25:00", day="2026-12-17")             # 量比較少，但沿用的是推估價：照蓋
+        got = module.overlay_realtime_ticks({"status": "ok", "quotes": out, "quoteDate": "2026-12-17"}, {"1803": tick}, now=later)
+        self.assertEqual((got["quotes"]["1803"]["price"], got["quotes"]["1803"]["priceSource"]), (50.5, "tick"))
 
     def test_no_provider_or_off_hours_still_raises(self) -> None:
         self._provider({"1000": self._live_tick("1000", 103.0, 3.0, 700)})

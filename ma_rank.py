@@ -367,7 +367,8 @@ def _build_live(data: dict[str, Any], day: str) -> dict[str, Any] | None:
             return None
         quotes.update(payload.get("quotes") or {})
         quote_time = payload.get("quoteTime") or quote_time
-    if len(quotes) < max(1, int(len(codes) * LIVE_MIN_QUOTE_RATIO)):
+    # 證交所整批擋時報價中心會沿用今天稍早的價（stale）：那些不算「有報價」，不然被擋的時候這道檢查形同虛設（2026-12-17 審查）
+    if sum(1 for q in quotes.values() if not (q or {}).get("stale")) < max(1, int(len(codes) * LIVE_MIN_QUOTE_RATIO)):
         return None
     history = _history_closes(codes, day)
     recs: dict[str, dict[str, Any]] = {}

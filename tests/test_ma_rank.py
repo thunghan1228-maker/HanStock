@@ -145,7 +145,7 @@ class MaRankTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             module.strength("x")
 
-    def _live_setup(self, prices: dict[str, float], quote_date: str = "2026-10-12"):
+    def _live_setup(self, prices: dict[str, float], quote_date: str = "2026-10-12", stale: frozenset[str] = frozenset()):
         """10/12（週一）10:30：歷史日K 300 根——強勢股（1111、2222、4444、5555）一路漲、3333 一路跌；prices＝現價。"""
         def bars(code: str) -> list:
             up = code != "3333"
@@ -153,7 +153,8 @@ class MaRankTests(unittest.TestCase):
 
         self.now = datetime(2026, 10, 12, 10, 30, tzinfo=TW)
         payload = {"status": "ok", "quoteDate": quote_date, "quoteTime": "10:30:00",
-                   "quotes": {c: {"price": p, "prevClose": 100.0, "changePercent": p - 100.0} for c, p in prices.items()}}
+                   "quotes": {c: {"price": p, "prevClose": 100.0, "changePercent": p - 100.0, **({"stale": True} if c in stale else {})}
+                              for c, p in prices.items()}}
         return (patch("brew_launch_history.group_quotes_payload", return_value=payload),
                 patch.object(module, "_load_bars", side_effect=lambda codes, **kw: {c: bars(c) for c in codes}))
 
@@ -192,6 +193,20 @@ class MaRankTests(unittest.TestCase):
         with q, b:
             module._live_cache.update({"day": None, "base": None, "at": 0.0, "data": None})
             self.assertNotIn("live", module.strength("strong"))
+
+    def test_strength_live_does_not_count_stale_quotes(self) -> None:
+        # 2026-12-17 審查：證交所整批擋時報價中心沿用今天稍早的價（stale）補滿，「報價要有一半以上」那道檢查不能被它們撐過去
+        prices = {"1111": 400.0, "2222": 400.0, "3333": 0.5, "4444": 400.0, "5555": 400.0}
+        q, b = self._live_setup(prices, stale=frozenset({"2222", "3333", "4444", "5555"}))      # 5 檔只有 1 檔是這一輪的
+        with q, b:
+            module._live_cache.update({"day": None, "base": None, "at": 0.0, "data": None})
+            self.assertNotIn("live", module.strength("strong"))
+        q, b = self._live_setup(prices, stale=frozenset({"4444", "5555"}))                      # 3 檔是這一輪的：照算，沿用的也拿來算
+        with q, b:
+            module._live_cache.update({"day": None, "base": None, "at": 0.0, "data": None})
+            out = module.strength("strong")
+            self.assertTrue(out["live"])
+            self.assertEqual([[r["code"] for r in g["rows"]] for g in out["groups"]], [["2222", "4444"], ["1111", "2222"]])
 
     def test_ranking_and_hits_live(self) -> None:
         # 2026-10-24 使用者：均線分數排行、前二十名常客盤中也要即時——跟今日強勢股同一套，現價當今天收盤

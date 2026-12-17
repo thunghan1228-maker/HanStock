@@ -701,7 +701,12 @@ GROUP_QUOTES_OFF_FRESH_SECONDS = 120
 GROUP_QUOTES_OFF_STALE_SECONDS = 12 * 3600
 GROUP_QUOTES_MAX_CODES = 600
 GROUP_QUOTES_KEEP_KEYS = 8
-_group_quotes_cache: dict[str, Any] = {"payloads": {}, "best": {}, "threads": {}}
+# 證交所整批擋時沿用今天抓到過的（priceSource 照原本、另標 stale）：證交所最後一次回這檔超過這麼久就不沿用（2026-12-17 審查：
+# tw-groups worker 看不到 stale，缺不到一成就整份照收、不會自己改打證交所；擋一整個下午不能一直給擋之前的價格）。
+# 超過的照舊當缺，缺超過一成 worker 會自己打證交所、網頁自己的沿用會標出來
+STALE_QUOTE_MAX_AGE_SECONDS = 15 * 60
+# "seen"＝{代號: 證交所最後一次回這檔的 time.time()}（不管那一盤有沒有比 best 新）
+_group_quotes_cache: dict[str, Any] = {"payloads": {}, "best": {}, "threads": {}, "seen": {}}
 _group_quotes_lock = threading.Lock()
 _group_quotes_fetch_locks: dict[str, threading.Lock] = {}
 
@@ -723,7 +728,7 @@ def _reset_group_quotes() -> None:
     global _mis_down_until
     _mis_down_until = 0.0
     with _group_quotes_lock:
-        _group_quotes_cache.update(payloads={}, best={}, threads={})
+        _group_quotes_cache.update(payloads={}, best={}, threads={}, seen={})
         _group_quotes_fetch_locks.clear()
 
 
@@ -742,9 +747,9 @@ def _tick_quote(tick: dict[str, Any] | None, day: str) -> tuple[dict[str, Any], 
 
     up, down = limit_prices(prev)
     return {
-        "price": close, "change": round(close - prev, 4), "changePercent": (close - prev) / prev * 100,
+        "price": close, "prevClose": prev, "change": round(close - prev, 4), "changePercent": (close - prev) / prev * 100,
         "open": tick.get("open"), "limitUp": close >= up - 1e-6, "limitDown": close <= down + 1e-6,
-        "volume": total, "name": None,
+        "volume": total, "name": None, "priceSource": "tick",
     }, stamp[11:19]
 
 
@@ -770,6 +775,49 @@ def _ticks_as_quotes(codes: list[str], day: str | None = None) -> tuple[dict[str
 
 def _stamp(q: dict[str, Any]) -> tuple[str, str]:
     return (str(q.get("quoteDate") or ""), str(q.get("quoteTime") or ""))
+
+
+def _quote_from_best(q: dict[str, Any], *, stale: bool = False) -> dict[str, Any]:
+    """報價中心記住的那一筆（_group_quotes_cache["best"]）轉成回給前端的一格。
+    priceSource（preopen／mid／fallback…）、preopen、報價日期時間照原本的帶著（盤前試撮的判斷、overlay_realtime_ticks 的「推估價」
+    都看這些）；stale＝True 是證交所這一輪抓不到、沿用今天稍早那一筆，另外標 "stale": True，不蓋掉原本的來源（2026-12-17 審查）。"""
+    price, prev = q["price"], q["prevClose"]
+    out = {
+        "price": price, "prevClose": prev, "change": round(price - prev, 4), "changePercent": (price - prev) / prev * 100,
+        "open": q.get("open"), "limitUp": bool(q.get("limitUp")), "limitDown": bool(q.get("limitDown")),
+        "volume": q.get("volume"), "name": q.get("name"), "priceSource": q.get("priceSource"),
+        "quoteDate": q.get("quoteDate"), "quoteTime": q.get("quoteTime"),
+    }
+    if q.get("preopen"):
+        out["preopen"] = True
+    if stale:
+        out["stale"] = True
+    return out
+
+
+def _preopen_cutoff(now: datetime) -> str:
+    """09:00 開盤後不沿用 09:00 前的報價（試撮價，還沒真的成交）；開盤前不限。"""
+    return "09:00:00" if now.hour * 60 + now.minute >= PREOPEN_UNTIL_MINUTE else ""
+
+
+def _stale_quotes_from_best(codes: list[str], now: datetime, now_ts: float | None = None) -> tuple[dict[str, dict[str, Any]], str]:
+    """證交所這一輪整批抓不到：codes 裡今天抓到過的最新一筆（標 stale），回（{代號: 報價}, 最新時間）。
+    只拿今天的，昨天的不冒充今天（跟部分失敗那條一樣）；09:00 開盤後也不拿 09:00 前的試撮價（還沒真的成交）；
+    證交所最後一次回這檔超過 STALE_QUOTE_MAX_AGE_SECONDS 的不拿（擋太久就當缺，讓 worker 自己打證交所）。
+    呼叫的人要拿著 _group_quotes_lock。"""
+    day = now.strftime("%Y-%m-%d")
+    min_clock = _preopen_cutoff(now)
+    oldest_seen = (time.time() if now_ts is None else now_ts) - STALE_QUOTE_MAX_AGE_SECONDS
+    best, seen = _group_quotes_cache["best"], _group_quotes_cache["seen"]
+    out: dict[str, dict[str, Any]] = {}
+    latest = ""
+    for code in codes:
+        q = best.get(code)
+        if not q or _stamp(q)[0] != day or _stamp(q)[1] < min_clock or float(seen.get(code) or 0) < oldest_seen:
+            continue
+        out[code] = _quote_from_best(q, stale=True)
+        latest = max(latest, _stamp(q)[1])
+    return out, latest
 
 
 def _fetch_group_quotes(codes: list[str], key: str, fetcher: Callable[[str], Any] | None) -> dict[str, Any]:
@@ -800,13 +848,34 @@ def _fetch_group_quotes(codes: list[str], key: str, fetcher: Callable[[str], Any
             if len(failed) == len(chunks) and _tick_provider is not None:
                 _mis_down_until = time.time() + MIS_DOWN_SECONDS
         if len(failed) == len(chunks):
-            ticked, tick_day, tick_clock = _ticks_as_quotes(codes)
-            if not ticked:
+            # 2026-12-17 對老師名單：盤中證交所整批擋後端（含擋完 60 秒內不重試那段），以前只拿逐筆成交回，
+            # 永豐沒訂逐筆的族群股（化學二 1718、1714、4707、1409，光電 2489、6419…都在 TICK_DROP_CODES）整檔沒價格，
+            # 被拿出族群平均：化學二 7 檔缺 4 檔、名次 36（老師 47），IP 少了力旺從 40 名跳到 23 名。
+            # 改成跟部分失敗那條一樣先拿今天抓到過的最新一筆（只限今天、證交所 15 分鐘內回過的；priceSource 照原本、另標 stale），
+            # 再把逐筆成交蓋上去。
+            # 只在盤中（08:25～13:45）這樣做；盤外照舊（沒有逐筆就丟例外，tw-groups worker 會改自己打證交所）。
+            now = datetime.now(TW_TZ)
+            today = now.strftime("%Y-%m-%d")
+            merged: dict[str, dict[str, Any]] = {}
+            stale_time = ""
+            if _market_open(now):
+                with _group_quotes_lock:
+                    merged, stale_time = _stale_quotes_from_best(codes, now)
+            ticked, _tick_day, tick_clock = _ticks_as_quotes(codes, today)
+            for code, q in ticked.items():
+                old = merged.get(code)
+                # 逐筆的累積量比那筆舊報價少＝這筆逐筆比較舊（例如後來沒訂了），留舊報價
+                if old is None or old.get("volume") is None or (q.get("volume") or 0) >= old["volume"]:
+                    merged[code] = {**q, "name": q.get("name") or (old or {}).get("name")}
+            if not merged:
                 raise RuntimeError(failed[0] if failed else "證交所沒有回應")
+            stale_count = sum(1 for q in merged.values() if q.get("stale"))
             payload = {
-                "status": "ok", "quotes": ticked, "quoteDate": tick_day, "quoteTime": tick_clock or None,
-                "missing": len(codes) - len(ticked), "failedChunks": len(failed), "source": "shioaji",
-                "fetchedAt": datetime.now(TW_TZ).isoformat(timespec="seconds"),
+                "status": "ok", "quotes": merged, "quoteDate": today, "quoteTime": max(stale_time, tick_clock) or None,
+                "missing": len(codes) - len(merged), "failedChunks": len(failed),
+                # 有一檔真的用到逐筆才算 shioaji（逐筆量都比較少、全部留舊報價的，是 stale）
+                "source": "shioaji" if stale_count < len(merged) else "stale",
+                "staleCount": stale_count, "fetchedAt": datetime.now(TW_TZ).isoformat(timespec="seconds"),
             }
             with _group_quotes_lock:
                 payloads = _group_quotes_cache["payloads"]
@@ -816,8 +885,10 @@ def _fetch_group_quotes(codes: list[str], key: str, fetcher: Callable[[str], Any
                     _group_quotes_fetch_locks.pop(old_key, None)
             return payload
         with _group_quotes_lock:
-            best = _group_quotes_cache["best"]
+            best, seen = _group_quotes_cache["best"], _group_quotes_cache["seen"]
+            fetched_at = time.time()
             for code, q in quotes.items():
+                seen[code] = fetched_at
                 old = best.get(code)
                 if q.get("price") and q.get("prevClose") and (old is None or _stamp(q) >= _stamp(old)):
                     if (old is not None and q.get("priceSource") == "fallback" and old.get("priceSource") != "fallback"
@@ -831,16 +902,16 @@ def _fetch_group_quotes(codes: list[str], key: str, fetcher: Callable[[str], Any
             out: dict[str, dict[str, Any]] = {}
             latest_date = latest_time = ""
             today = max((_stamp(best[c])[0] for c in codes if c in best), default="")
+            # 這一輪沒抓到、沿用稍早那筆的：今天 09:00 開盤後不拿今天 09:00 前的試撮價（跟整批失敗那條一樣，2026-12-17 審查）
+            now = datetime.now(TW_TZ)
+            calendar_day, carry_min_clock = now.strftime("%Y-%m-%d"), _preopen_cutoff(now)
             for code in codes:
                 q = best.get(code)
                 if not q or _stamp(q)[0] < today:      # 跨日了這段還沒抓到：不拿昨天的冒充今天
                     continue
-                price, prev = q["price"], q["prevClose"]
-                out[code] = {
-                    "price": price, "prevClose": prev, "change": round(price - prev, 4), "changePercent": (price - prev) / prev * 100,
-                    "open": q.get("open"), "limitUp": bool(q.get("limitUp")), "limitDown": bool(q.get("limitDown")),
-                    "volume": q.get("volume"), "name": q.get("name"), "priceSource": q.get("priceSource"),
-                }
+                if code not in quotes and _stamp(q)[0] == calendar_day and _stamp(q)[1] < carry_min_clock:
+                    continue
+                out[code] = _quote_from_best(q)
                 day, clock = _stamp(q)
                 if day > latest_date or (day == latest_date and clock > latest_time):
                     latest_date, latest_time = day, clock
@@ -962,7 +1033,9 @@ def _quote_windows() -> tuple[int, int]:
 def group_quotes_payload(raw_codes: Any, *, fetcher: Callable[[str], Any] | None = None) -> dict[str, Any]:
     """證交所即時報價代抓（2026-10-06 使用者：tw-groups 那邊 Cloudflare 抓證交所一直失敗，首頁報價、醞釀／發動、刀劍空全空）。
     從這台主機抓（跟醞釀／發動掃描同一套 fetch_mis_quotes），每 80 檔一段同時抓；每檔留最新的一筆；
-    盤中 5 秒內直接給、30 秒內先給舊的再背景抓；收盤後／盤前 2 分鐘內直接給、12 小時內先給舊的再背景抓。全部段落都失敗才丟例外。"""
+    盤中 5 秒內直接給、30 秒內先給舊的再背景抓；收盤後／盤前 2 分鐘內直接給、12 小時內先給舊的再背景抓。
+    全部段落都失敗時盤中給今天抓到過的（每檔標 stale、整份 staleCount）再蓋逐筆成交；兩樣都沒有才丟例外。
+    沿用舊價的那份（staleCount＞0）收盤後不再先給，當沒快取重抓。"""
     seen: list[str] = []
     for token in str(raw_codes or "").replace(" ", ",").split(","):
         code = token.strip().upper()
@@ -974,6 +1047,10 @@ def group_quotes_payload(raw_codes: Any, *, fetcher: Callable[[str], Any] | None
     key = ",".join(codes)
     with _group_quotes_lock:
         hit = _group_quotes_cache["payloads"].get(key)
+    if hit and hit[1].get("staleCount") and not _market_open():
+        # 整批失敗時沿用舊價的那份（staleCount＞0）收盤後（13:45 後）不再先給：盤外快取放到 12 小時，背景重抓擋著時又一直失敗，
+        # 會整晚給 13:45 前沿用的舊價（2026-12-17 審查）。當沒快取重抓；還是擋著就丟例外，worker 改自己打證交所
+        hit = None
     if hit:
         age = time.time() - hit[0]
         fresh_s, stale_s = _quote_windows()
