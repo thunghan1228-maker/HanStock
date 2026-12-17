@@ -2256,7 +2256,8 @@ def get_revenue_hunt() -> dict[str, Any]:
 
 @app.post("/api/hub/revenue/collect")
 def post_revenue_collect(force: bool = Query(False)) -> dict[str, Any]:
-    """馬上從鏡像拉一次（排程主機推完營收彙總表會戳這裡）。平常只重抓最新 3 個月＋還沒存過的月份；force=1 全部重抓。"""
+    """馬上從鏡像拉一次（排程主機推完營收彙總表會戳這裡）。平常只重抓最新 3 個月＋還沒存過、不完整的月份；force=1 全部重抓
+    （最多 10 分鐘一次，太密就照平常抓；上一輪還在跑 → result 回 busy）。"""
     return {"status": "ok", "result": revenue_run_collect(force=force)}
 
 

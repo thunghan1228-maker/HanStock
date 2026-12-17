@@ -171,6 +171,21 @@ class RevenueHuntTests(unittest.TestCase):
         rows = self.rows(second)
         self.assertEqual((rows["2357"]["ym"], rows["4916"]["groupMedYoy"]), ("2026-11", round((69.5 + 20.0) / 2, 1)))
 
+    def test_cache_refreshes_when_card_fetched_finmind(self) -> None:
+        """2026-12-17：有人點開營收卡新抓了 FinMind（revenue_chart_cache 變了）→ 名單也重算，跟卡片的連續成長一樣。"""
+        first = module.payload()
+        self.assertEqual((self.rows(first)["7717"]["streak"], self.rows(first)["7717"]["turnYm"]), (7, "2026-05"))
+        chart = {ym: v * 1e8 for ym, v in yi_months(REV_7717).items() if ym < "2026-07"}
+        chart["2025-04"] = 0.9e8                                             # 去年 4 月更正成 0.9 億：2026-04 的 0.95 億也算成長
+        with database.get_connection() as c:
+            c.execute("INSERT OR REPLACE INTO revenue_chart_cache (code, fetched_at, revenue, closes) VALUES ('7717', '2026-12-17T11:00:00+08:00', ?, '{}')",
+                      (json.dumps(chart),))
+        second = module.payload()
+        self.assertIsNot(second, first)
+        row = self.rows(second)["7717"]
+        self.assertEqual((row["streak"], row["turnYm"]), (8, "2026-04"))
+        self.assertEqual((module.card("7717")["streak"], module.card("7717")["turnYm"]), (8, "2026-04"))
+
     def test_card_matches_hunt_row(self) -> None:
         rows = self.rows(module.payload())
         shared = [f for f in module.FIELDS if f in module.CARD_FIELDS and f != "y3"]

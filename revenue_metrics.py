@@ -9,9 +9,11 @@
 
 名詞（以這家公司最新一個已公布月份 ym 為準）：
 - 年增＝(當月 ÷ 去年同月 − 1) × 100；去年同月用同一列觀測站的「去年同月」，沒有才用序列裡 12 個月前那個月；去年同月 ≤ 0 → null。
-- 連續成長＝從 ym 往回數，連續「當月營收 > 去年同月營收」的月數（去年同月 ≤ 0 不算成長；中間缺月就斷）；轉正月份＝那段的第一個月。
-- 下月低標＝去年下個月的營收（億）：下個月營收超過它，年增才是正的、連續成長才不會斷。
-- 營收分數（我們的算法，0～5）：年增幅度、持續、累計、加速、獲利 5 項各 0～1 分（四捨五入兩位），加總 ÷ 有算的項數 × 5，取一位小數。
+- 連續成長＝從 ym 往回數，連續「當月營收 > 去年同月營收」的月數（照字面直接比，去年同月 ≤ 0 也照比——年增是 null，但前端自己補算
+  也是這樣比，兩邊才一樣；中間缺月就斷）；轉正月份＝那段的第一個月。
+- 下月低標＝去年下個月的營收（億）：下個月營收超過它，連續成長才不會斷（去年 ≤ 0 也照給；沒有資料才 null）。
+- 營收分數（我們的算法，0～5）：年增幅度、持續、累計、加速、獲利 5 項各 0～1 分（四捨五入兩位），加總 ÷ 有算的項數 × 5，取一位小數；
+  加速要前 3 個月的年增都有才算（缺任何一個月就不算這項；近 3 月不滿 3 個月照規格用有的月份平均）。
 """
 
 from __future__ import annotations
@@ -105,9 +107,11 @@ def yoy_of(series: Mapping[str, Mapping[str, Any]], ym: str) -> float | None:
 
 
 def grew(series: Mapping[str, Mapping[str, Any]], ym: str) -> bool:
-    """當月營收 > 去年同月營收（去年同月 ≤ 0 或缺月都不算）。"""
+    """當月營收 > 去年同月營收（缺月不算）。
+    2026-12-17 使用者（規格 §1「當月營收 > 去年同月營收」）：照字面直接比，去年同月 ≤ 0 也照比（年增照樣是 null），
+    跟前端沒有 card 時自己用 months 補算的一樣，卡片跟補算才不會對不上。"""
     rev, base = _rev(series, ym), base_of(series, ym)
-    return rev is not None and base is not None and base > 0 and rev > base
+    return rev is not None and base is not None and rev > base
 
 
 def mom_of(series: Mapping[str, Mapping[str, Any]], ym: str) -> float | None:
@@ -150,9 +154,10 @@ def streak_of(series: Mapping[str, Mapping[str, Any]], ym: str) -> tuple[int, st
 
 
 def next_low(series: Mapping[str, Mapping[str, Any]], ym: str) -> dict[str, Any] | None:
-    """下月低標：{ym: 下個月, yi: 去年下個月的營收（億）}；沒有資料或去年 ≤ 0 → None。"""
+    """下月低標：{ym: 下個月, yi: 去年下個月的營收（億）}；沒有資料 → None。
+    跟連續成長同一個比法（下個月營收 > 它就不會斷），去年 ≤ 0 也照給。"""
     base = _rev(series, ym_add(ym, -11))
-    if base is None or base <= 0:
+    if base is None:
         return None
     return {"ym": ym_add(ym, 1), "yi": round(base / 100_000, 2)}
 
@@ -199,12 +204,14 @@ def ma_pct(close: float | None, ma: float | None) -> float | None:
 
 def rev_score(metrics: Mapping[str, Any] | None, margins: Mapping[str, Any] | None) -> tuple[float | None, dict[str, float | None]]:
     """營收分數（0～5，一位小數）＋各項 {yoy, streak, cum, accel, margin}（0～1，兩位小數；沒算的 None）。
-    近 3 月不滿 3 個月用有的月份平均；完全沒有年增 → 分數 None。"""
+    近 3 月不滿 3 個月用有的月份平均；前 3 個月的年增缺任何一個 → 加速不算；完全沒有年增 → 分數 None。"""
     parts: dict[str, float | None] = {"yoy": None, "streak": None, "cum": None, "accel": None, "margin": None}
     if not metrics:
         return None, parts
     avg3 = _avg(x["yoy"] for x in metrics.get("y3") or [])
-    prev = _avg(metrics.get("prev3") or [])
+    # 2026-12-17 規格「前 3 個月缺 → 不算這項」：前 3 個月的年增要 3 個都有才算加速（只有 1、2 個月的平均太偏）
+    prev3 = list(metrics.get("prev3") or [])
+    prev = _avg(prev3) if len(prev3) == Y3_MONTHS and all(v is not None for v in prev3) else None
     if avg3 is not None:
         parts["yoy"] = round(_clamp(avg3 / YOY_FULL), 2)
         if prev is not None:

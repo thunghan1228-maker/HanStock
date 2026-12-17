@@ -145,7 +145,9 @@ def load_tech(codes: list[str] | None = None) -> dict[str, dict[str, Any]]:
 
 
 def load_prices(codes: list[str] | None = None) -> dict[str, dict[str, Any]]:
-    """{代號: {close, date, val5}}：日K（未還原）最新收盤、每檔自己最近 5 根的平均成交值（億；成交量是張）。"""
+    """{代號: {close, date, val5}}：日K（未還原）最新收盤、每檔自己最近 5 根的平均成交值（億；成交量是張）。
+    成交值用未還原收盤＝當天真的成交金額。黑龍表 heilong_daily.val5（全站其他成交值濾網用的）是還原價算的，
+    公式一樣，只有最近 5 天內有除權息時舊那幾天會差一點；這裡的 5 日均成交值以這個（未還原）為準。"""
     from daily_bars_store import recent_bar_dates
 
     dates = recent_bar_dates(PRICE_DAYS)
@@ -280,7 +282,10 @@ def build() -> dict[str, Any]:
 
 
 def _data_key() -> tuple:
-    """資料變了才重算：營收（筆數、最新月份、最新公布、最後一次抓鏡像）、FinMind 回補筆數、季報、黑龍表、健檢、日K的最新日期。"""
+    """資料變了才重算：營收（筆數、最新月份、最新公布、最後一次抓鏡像）、FinMind 回補筆數、個股營收圖抓過的 FinMind、季報、
+    黑龍表、健檢、日K的最新日期。
+    2026-12-17：個股營收圖（revenue_chart_cache）也要算進來——有人點開營收卡新抓了 FinMind，卡片馬上用新序列，名單也要跟著重算，
+    不然最多 10 分鐘兩邊的連續成長、年增對不上。"""
     import revenue_rank
     from daily_bars_store import recent_bar_dates
 
@@ -288,6 +293,7 @@ def _data_key() -> tuple:
     key: list[Any] = [revenue_rank.collector_status().get("lastCollect")]
     with get_connection() as connection:
         for sql in ("SELECT COUNT(*), MAX(ym), MAX(first_seen) FROM revenue_month", "SELECT COUNT(*), MAX(ym) FROM model_revenue",
+                    "SELECT COUNT(*), MAX(fetched_at) FROM revenue_chart_cache",
                     "SELECT COUNT(*), MAX(updated_at) FROM fin_season_cum", "SELECT MAX(trade_date) FROM heilong_daily",
                     "SELECT MAX(trade_date) FROM checkup_daily"):
             try:

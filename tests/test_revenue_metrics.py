@@ -108,11 +108,32 @@ class MetricsTests(unittest.TestCase):
                 {"ym": "2026-09", "rev": 300, "last_year_rev": 100}]
         s = rm.build_series(mops)
         self.assertEqual((rm.yoy_of(s, "2026-11"), rm.yoy_of(s, "2026-10"), rm.yoy_of(s, "2026-09")), (None, None, 200.0))
-        self.assertEqual(rm.streak_of(s, "2026-11"), (0, None))                # 基期 ≤ 0 不算成長
+        # 2026-12-17 規格 §1「當月營收 > 去年同月營收」照字面比：500 > −200、400 > 0 都算成長（年增照樣 null），跟前端補算一樣
+        self.assertEqual(rm.streak_of(s, "2026-11"), (3, "2026-09"))
         self.assertEqual(rm.streak_of(s, "2026-09"), (1, "2026-09"))
-        s["2025-12"] = {"rev": -5.0, "ly": None, "prev": None, "cum": None, "cumLast": None, "note": None, "src": "finmind"}
-        self.assertIsNone(rm.next_low(s, "2026-11"))                         # 去年下個月 ≤ 0：沒有低標
+        self.assertEqual(rm.streak_of(rm.build_series([{"ym": "2026-11", "rev": 0, "last_year_rev": 0}]), "2026-11"), (0, None))   # 0 不 > 0
+        s["2025-12"] = {"rev": -5000.0, "ly": None, "prev": None, "cum": None, "cumLast": None, "note": None, "src": "finmind"}
+        self.assertEqual(rm.next_low(s, "2026-11"), {"ym": "2026-12", "yi": -0.05})   # 去年下個月 ≤ 0 也照給（超過它連續成長就不斷）
+        self.assertIsNone(rm.next_low(rm.build_series([{"ym": "2026-11", "rev": 5}]), "2026-11"))   # 沒有資料才 null
         self.assertIsNone(rm.mom_of(rm.build_series([{"ym": "2026-11", "rev": 5, "prev_rev": 0}]), "2026-11"))
+
+    def test_december_january_boundary(self) -> None:
+        """跨年：1 月的今年累計只算 1 月；12 月的下月低標＝明年 1 月要贏今年 1 月；連續成長跨年照數。"""
+        yi = {rm.ym_add("2024-01", i): round(1.0 + 0.01 * i, 2) for i in range(12)}             # 2024：1.00～1.11 億
+        yi.update({rm.ym_add("2025-01", i): round(1.1 + 0.02 * i, 2) for i in range(12)})       # 2025：1.10～1.32 億
+        yi["2026-01"] = 1.5
+        s = rm.build_series([], {ym: v * 1e8 for ym, v in yi.items()})
+        jan = rm.revenue_metrics(s)
+        self.assertEqual((jan["ym"], jan["yoy"], jan["cumYoy"]), ("2026-01", 36.4, 36.4))       # 1 月累計＝只有 1 月
+        self.assertEqual((jan["streak"], jan["turnYm"]), (13, "2025-01"))                       # 2024-12 沒有去年同月：斷在那裡
+        self.assertEqual(jan["nextLow"], {"ym": "2026-02", "yi": 1.12})
+        self.assertEqual([x["ym"] for x in jan["y3"]], ["2025-11", "2025-12", "2026-01"])
+        dec = rm.revenue_metrics(s, "2025-12")
+        self.assertEqual(dec["nextLow"], {"ym": "2026-01", "yi": 1.1})                          # 明年 1 月要贏 2025 年 1 月
+        cur, last = sum(yi[rm.ym_add("2025-01", i)] for i in range(12)), sum(yi[rm.ym_add("2024-01", i)] for i in range(12))
+        self.assertEqual(dec["cumYoy"], round((cur / last - 1) * 100, 1))                       # 12 月累計＝1～12 月
+        mops_jan = rm.build_series([{"ym": "2026-01", "rev": 150_000, "last_year_rev": 100_000, "cum_rev": 150_000, "cum_last": 100_000}])
+        self.assertEqual(rm.cum_yoy_of(mops_jan, "2026-01"), 50.0)
 
     def test_new_listing_short_series(self) -> None:
         s = rm.build_series([{"ym": "2026-09", "rev": 100}, {"ym": "2026-10", "rev": 120}, {"ym": "2026-11", "rev": 90}])
@@ -133,11 +154,20 @@ class MetricsTests(unittest.TestCase):
 
 class ScoreTests(unittest.TestCase):
     def test_rev_score_all_parts(self) -> None:
-        metrics = {"y3": [{"yoy": 30.0}, {"yoy": 36.0}, {"yoy": None}], "prev3": [20.0, None, 10.0], "streak": 3, "cumYoy": 10.0}
+        metrics = {"y3": [{"yoy": 30.0}, {"yoy": 36.0}, {"yoy": None}], "prev3": [20.0, 15.0, 10.0], "streak": 3, "cumYoy": 10.0}
         margins = {"om": 10.0, "omLY": 12.0, "gm": 30.0, "gmLY": 20.0}      # 有營益率就用營益率（毛利率變好不算）
         score, parts = rm.rev_score(metrics, margins)
         self.assertEqual(parts, {"yoy": 0.55, "streak": 0.25, "cum": 0.25, "accel": 0.95, "margin": 0.17})
         self.assertEqual(score, 2.2)                                         # (0.55+0.25+0.25+0.95+0.17) ÷ 5 × 5
+
+    def test_accel_needs_all_three_previous_months(self) -> None:
+        """規格「前 3 個月缺 → 不算這項」：前 3 個月的年增缺任何一個就不算加速（近 3 月不滿 3 個月照規格用有的平均）。"""
+        margins = {"om": 10.0, "omLY": 12.0}
+        for prev3 in ([20.0, None, 10.0], [10.0, None, None], [None, None, None], [20.0, 10.0], []):
+            metrics = {"y3": [{"yoy": 30.0}, {"yoy": 36.0}, {"yoy": None}], "prev3": prev3, "streak": 3, "cumYoy": 10.0}
+            score, parts = rm.rev_score(metrics, margins)
+            self.assertEqual(parts, {"yoy": 0.55, "streak": 0.25, "cum": 0.25, "accel": None, "margin": 0.17}, prev3)
+            self.assertEqual(score, 1.5)                                     # (0.55+0.25+0.25+0.17) ÷ 4 × 5
 
     def test_rev_score_clamps_and_gm_fallback(self) -> None:
         hot = {"y3": [{"yoy": 70.3}, {"yoy": 112.4}, {"yoy": 69.4}], "prev3": [128.9, 83.0, 70.3], "streak": 15, "cumYoy": 69.0}
