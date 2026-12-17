@@ -2244,10 +2244,20 @@ def get_revenue_tech(top: int = Query(20, ge=5, le=50)) -> dict[str, Any]:
     return revenue_tech_payload(top)
 
 
+@app.get("/api/hub/revenue-hunt")
+def get_revenue_hunt() -> dict[str, Any]:
+    """營收獵股（2026-12-17 使用者：照先探營收獵股班做營收排行、選股）：全市場（上市＋上櫃 4 碼一般股＋KY）每檔一列——
+    最新月份營收、年增、近 3 月年增、月增、今年累計、連續成長、轉正月份、單季毛利率／營益率（去年同季）、收盤、離月線／年線、
+    均線分數、籌碼分數、營收分數（我們的算法）、下月低標、5 日均成交值、同族群年增中位數；照營收分數、年增排。快取 10 分鐘。"""
+    from revenue_hunt import payload as revenue_hunt_payload
+
+    return revenue_hunt_payload()
+
+
 @app.post("/api/hub/revenue/collect")
-def post_revenue_collect() -> dict[str, Any]:
-    """馬上從鏡像拉一次（排程主機推完營收彙總表會戳這裡）。"""
-    return {"status": "ok", "result": revenue_run_collect()}
+def post_revenue_collect(force: bool = Query(False)) -> dict[str, Any]:
+    """馬上從鏡像拉一次（排程主機推完營收彙總表會戳這裡）。平常只重抓最新 3 個月＋還沒存過的月份；force=1 全部重抓。"""
+    return {"status": "ok", "result": revenue_run_collect(force=force)}
 
 
 @app.get("/api/hub/macro-calendar")

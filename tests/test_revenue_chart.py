@@ -107,6 +107,24 @@ class RevenueChartTests(unittest.TestCase):
         self.assertEqual((t["base"], t["score2"], t["date"]), (75, 12, "2026-11-20"))   # (1050−1000)/(1200−1000)＝25% 的位置
         self.assertEqual(t["score"], round((75 + 12 * 100 / 15) / 2))
 
+    def test_card(self) -> None:
+        """2026-12-17 個股營收卡：跟營收獵股同一套（revenue_hunt.card）；觀測站有的月份照觀測站，去年同月用 FinMind 抓過的補。"""
+        import revenue_hunt
+
+        data = module.chart("2330", now=NOW, fetcher=fake_finmind([]))
+        card = data["card"]
+        self.assertEqual(list(card), revenue_hunt.CARD_FIELDS)
+        self.assertEqual((card["ym"], card["revYi"], card["group"], card["industry"], card["score2"]), ("2026-11", 150.0, "半導體", "半導體業", 12))
+        self.assertEqual(card["yoy"], round((150 / 136 - 1) * 100, 1))      # 去年 11 月 FinMind 136 億
+        self.assertEqual([x["ym"] for x in card["y3"]], ["2026-09", "2026-10", "2026-11"])
+        # FinMind 2022-11 起每月多 1%：2023-11（第一個有去年同月的月份）起每個月都成長，連到 2026-11 共 37 個月；下月低標＝去年 12 月 137 億
+        self.assertEqual((card["streak"], card["turnYm"], card["nextLow"]), (37, "2023-11", {"ym": "2026-12", "yi": 137.0}))
+        self.assertEqual((card["season"], card["om"], card["omLY"], card["gm"], card["gmLY"]), ("2026Q3", 45.0, 30.0, 58.0, 50.0))
+        self.assertIsNotNone(card["revScore"])
+        self.assertEqual(card, revenue_hunt.card("2330"))                    # 同一份資料：直接算的跟圖上的一樣
+        with patch("revenue_hunt.card", side_effect=RuntimeError("壞了")):
+            self.assertIsNone(module.chart("2330", now=NOW, fetcher=fake_finmind([]))["card"])   # 營收卡壞了圖照樣出
+
     def test_cache_and_failure(self) -> None:
         calls: list = []
         module.chart("2330", now=NOW, fetcher=fake_finmind(calls))

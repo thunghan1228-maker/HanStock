@@ -102,6 +102,38 @@ class DbTests(unittest.TestCase):
         with patch.object(module, "_mirror_url", lambda name, volatile: name):
             return module.collect(now=datetime(2026, 10, 9, 18, 40, tzinfo=TW), fetcher=fake)
 
+    def test_collect_only_refreshes_recent_and_new_months(self) -> None:
+        """2026-12-17：鏡像留 48 個月；每次只重抓最新 3 個月＋還沒存過的月份（不要每次重寫 9 萬列），force＝全部重抓。"""
+        self.assertEqual(module.KEEP_MONTHS, 48)
+        listed = ["2026-07", "2026-09", "2026-08", "2026-06", "bad"]
+        fetched: list[str] = []
+
+        def fake(url: str):
+            if "revenue-index" in url:
+                return {"months": listed, "updated": "x"}
+            if "revenue-mops-" in url:
+                month = url.split("revenue-mops-")[1][:7]
+                fetched.append(month)
+                return mops(month, [["2408", "南亞科", "TSE", "半導體業", 100, 90, 80, 11.1, 25.0, 100, 80, 25.0, None]])
+            raise RuntimeError("404 " + url)
+
+        def run(force: bool = False) -> dict:
+            fetched.clear()
+            with patch.object(module, "_mirror_url", lambda name, volatile: name):
+                return module.collect(now=datetime(2026, 10, 9, 18, 40, tzinfo=TW), fetcher=fake, force=force)
+
+        first = run()
+        self.assertEqual((fetched, first["skipped"]), (["2026-09", "2026-08", "2026-07", "2026-06"], 0))
+        second = run()
+        self.assertEqual((fetched, second["skipped"]), (["2026-09", "2026-08", "2026-07"], 1))
+        listed.append("2025-12")                                             # 補抓了舊月份
+        third = run()
+        self.assertEqual((fetched, third["months"]), (["2026-09", "2026-08", "2026-07", "2025-12"], {m: 1 for m in fetched}))
+        self.assertEqual(run(force=True)["skipped"], 0)
+        self.assertEqual(module.load_months(), ["2026-09", "2026-08", "2026-07", "2026-06", "2025-12"])
+        p = module.build_payload(now=datetime(2026, 10, 9, 18, 40, tzinfo=TW))
+        self.assertEqual((p["month"], len(p["months"]), [r[0] for r in p["rows"]]), ("2026-09", 5, ["2408"]))   # 只回選的那個月
+
     def test_payload_rows_flags_and_history(self) -> None:
         result = self.collect()
         self.assertEqual(result["months"], {"2026-09": 4, "2026-08": 3})

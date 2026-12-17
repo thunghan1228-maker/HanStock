@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -30,7 +31,8 @@ logger = logging.getLogger(__name__)
 TW_TZ = timezone(timedelta(hours=8))
 
 MIRROR_INDEX = "revenue-index.json"
-KEEP_MONTHS = 13            # 鏡像裡最多拉幾個月
+KEEP_MONTHS = 48            # 鏡像裡最多拉幾個月（2026-12-17 使用者：營收卡／營收獵股要看連續成長，13 → 48，鏡像補抓 2023-01 起）
+REFRESH_MONTHS = 3          # 最新 3 個月每次都重抓（當月陸續公布、上月可能更正）；更舊的存過就不再重抓（不要每次重寫 9 萬列）
 POLL_SECONDS = 20 * 60      # 每 20 分鐘看鏡像有沒有更新（排程主機抓完也會直接戳）
 ACCEL_POINTS = 10.0         # 年增比上月多／少 10 個百分點以上＝加速／放緩
 LATE_RUN_HOURS = 3          # 23:30 那輪拖到半夜才跑完，算前一天
@@ -149,13 +151,28 @@ def _now() -> datetime:
     return datetime.now(TW_TZ)
 
 
-def collect(now: datetime | None = None, fetcher: Callable[[str], Any] | None = None) -> dict[str, Any]:
+def stored_months() -> set[str]:
+    """已經存過的月份：revenue_month 有列、revenue_meta 也記過那個月。"""
+    initialize_database()
+    with get_connection() as connection:
+        _schema(connection)
+        have = {str(r["ym"]) for r in connection.execute("SELECT DISTINCT ym FROM revenue_month").fetchall()}
+        meta = {str(r["key"])[len("month:"):] for r in connection.execute("SELECT key FROM revenue_meta WHERE key LIKE 'month:%'").fetchall()}
+    return have & meta
+
+
+def collect(now: datetime | None = None, fetcher: Callable[[str], Any] | None = None, force: bool = False) -> dict[str, Any]:
+    """拉鏡像：清單裡最新 KEEP_MONTHS 個月；最新 REFRESH_MONTHS 個月每次重抓，更舊的只抓還沒存過的（force＝全部重抓）。"""
     now = now or _now()
     call = fetcher or _default_fetcher
-    result: dict[str, Any] = {"at": now.isoformat(timespec="seconds"), "months": {}, "errors": []}
+    result: dict[str, Any] = {"at": now.isoformat(timespec="seconds"), "months": {}, "errors": [], "skipped": 0}
     index = call(_mirror_url(MIRROR_INDEX, volatile=True))
-    months = [str(m) for m in (index.get("months") if isinstance(index, dict) else None) or []][:KEEP_MONTHS]
-    for month in months:
+    listed = {str(m) for m in (index.get("months") if isinstance(index, dict) else None) or [] if re.fullmatch(r"\d{4}-\d{2}", str(m))}
+    months = sorted(listed, reverse=True)[:KEEP_MONTHS]
+    stored = set() if force else stored_months()
+    todo = [m for i, m in enumerate(months) if i < REFRESH_MONTHS or m not in stored]
+    result["skipped"] = len(months) - len(todo)
+    for month in todo:
         try:
             mirror = call(_mirror_url(f"revenue-mops-{month}.json", volatile=True))
             got, rows = parse_mirror(mirror)
@@ -436,9 +453,9 @@ def collector_status() -> dict[str, Any]:
                 "mirrorUpdated": _state["indexUpdated"]}
 
 
-def run_collect() -> dict[str, Any]:
+def run_collect(force: bool = False) -> dict[str, Any]:
     try:
-        return collect()
+        return collect(force=force)
     except Exception as exc:  # noqa: BLE001
         logger.exception("營收成長榜抓資料失敗")
         with _lock:
