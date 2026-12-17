@@ -952,17 +952,24 @@ def test_restart_warm_start_restores_today_state_from_stored_bars(monkeypatch):
     assert "blackDragon" in kinds(later)
 
 
-def test_restart_without_contiguous_stored_bars_stays_late(monkeypatch):
+@pytest.mark.parametrize("hole", ["no_0900_bar", "four_missing_inside"])
+def test_restart_without_usable_stored_bars_stays_late(monkeypatch, hole):
+    # 沒有 09:00 那根（開盤基準不知道）、或中間一次缺超過 3 根：照舊當晚訂閱，不拿不完整的基準
+    morning = _morning_bars(10, 40)
+    if hole == "no_0900_bar":
+        stored = morning[1:]
+    else:
+        stored = [b for b in morning if not ts(9, 45) <= b["ts"] <= ts(10, 0)]                   # 09:45～10:00 缺 4 根
     monitor = new_monitor(monkeypatch, prev_close=105.0, prev_high=1000.0, ma_alignment_score=12)
     monkeypatch.setattr(module, "load_daily_bars", lambda code, limit=1: [{"high": 108.0, "close": 105.0}] * 5)
     monkeypatch.setattr(module, "_group_lookup_cache", None)
     monkeypatch.setattr(module, "STOCK_GROUPS", {"測試群組": [("2330", "台積電")]})
-    monkeypatch.setattr(module, "load_stock_bars_5m_on", lambda code, trade_date: _morning_bars(10, 40, gap_at=(10, 0)))
+    monkeypatch.setattr(module, "load_stock_bars_5m_on", lambda code, trade_date: stored)
     monkeypatch.setattr(module, "queue_bar_5m", lambda code, b: None)
     monkeypatch.setattr(module, "flush_pending_bars_5m", lambda **kwargs: 0)
 
     monitor.on_bar_completed("2330", bar(10, 45, 105, 106, 104, 105.5))
-    assert monitor._states["2330"].late_subscription          # 缺根：照舊當晚訂閱，不拿不完整的基準
+    assert monitor._states["2330"].late_subscription
     later = monitor.on_bar_completed("2330", bar(10, 50, 106, 109.5, 103, 103.0))
     assert "blackDragon" not in kinds(later)
 
@@ -994,6 +1001,61 @@ def test_restart_warm_start_bridges_gap_left_by_the_restart(monkeypatch):
     assert len(state.k12_highs) == len(stored) + 1                                    # 缺的兩根不補假的 K 棒
     later = monitor.on_bar_completed("2330", bar(10, 50, 106, 109.5, 103, 103.0))    # 創前 5 日高、收低於開盤 104
     assert "blackDragon" in kinds(later)
+
+
+def _bars_spans(*spans: tuple[int, int, int, int]) -> list[dict]:
+    """(起時, 起分, 迄時, 迄分) 每段每 5 分一根普通 K（開 104、高 106、收 105.5）。"""
+    out = []
+    for h0, m0, h1, m1 in spans:
+        h, m = h0, m0
+        while (h, m) <= (h1, m1):
+            out.append(bar(h, m, 104, 106, 103, 105.5))
+            m += 5
+            if m == 60:
+                h, m = h + 1, 0
+    return out
+
+
+def test_second_restart_same_day_still_warm_starts(monkeypatch):
+    # 2026-12-17 審查：12/17 盤中 10:25、11:53 兩次重開。第二次重開時本機 K 棒已經有第一次留下的洞（10:25、10:30），
+    # 以前只看「09:00 起連續」整檔又當晚訂閱，早上的最高（+5.7%）丟掉、123 照樣抓不到（7717、2471）
+    stored = _bars_spans((9, 0, 10, 20), (10, 35, 11, 45))
+    stored[3] = bar(9, 15, 104, 111.0, 103, 105.5)                                     # 早上衝到 111
+    monitor, _loads = _restart_env(monkeypatch, stored)
+    monitor.on_bar_completed("2330", bar(12, 0, 105, 106, 104, 105.5))                # 11:50、11:55 也缺
+    state = monitor._states["2330"]
+    assert not state.late_subscription and state.today_open == 104
+    assert state.day_high == 111.0 and len(state.k12_highs) == len(stored) + 1
+
+
+def test_quiet_stock_with_a_no_trade_interval_warm_starts(monkeypatch):
+    # 冷門股某 5 分鐘一筆都沒成交（沒有那根）：以前整檔當晚訂閱，現在缺 3 根以內照補
+    stored = _bars_spans((9, 0, 9, 40), (9, 50, 10, 40))
+    monitor, _loads = _restart_env(monkeypatch, stored)
+    monitor.on_bar_completed("2330", bar(10, 45, 105, 106, 104, 105.5))
+    state = monitor._states["2330"]
+    assert not state.late_subscription and state.today_open == 104
+
+
+def test_first_bar_after_a_bridged_restart_gap_emits_nothing(monkeypatch):
+    # 2026-12-17 審查：重開缺了幾根，缺的那幾根裡真的發生的訊號會在重開後第一根才被偵測到（時間、價格都錯）。
+    # 這一根狀態照更新、訊號不發不存（寧可當天沒訊號、也不要給錯的；收盤後校正照本機 K 棒重算補齊）
+    saved: list[dict] = []
+    stored = [bar(9, 30, 104, 106, 103, 105.5) if b["ts"] == ts(9, 30) else b for b in _morning_bars(10, 30)]
+    monitor, _loads = _restart_env(monkeypatch, stored)
+    monkeypatch.setattr(module, "save_intraday_signals", lambda rows: saved.extend(rows) or rows)
+    first = monitor.on_bar_completed("2330", bar(10, 45, 106, 109.5, 103, 103.0))     # 創前 5 日高、收低於開盤＝創高黑龍的樣子
+    assert first == [] and saved == []
+    state = monitor._states["2330"]
+    assert state.fired_black_dragon and not state.late_subscription                    # 一天一次的旗標照記（之後不會再補發一次）
+    assert "blackDragon" not in kinds(monitor.on_bar_completed("2330", bar(10, 50, 106, 109.8, 103, 102.5)))
+    # 重開那段沒缺根（接得剛好）：第一根照舊偵測、發訊號
+    saved.clear()
+    stored_full = [bar(9, 30, 104, 106, 103, 105.5) if b["ts"] == ts(9, 30) else b for b in _morning_bars(10, 40)]
+    monitor2, _ = _restart_env(monkeypatch, stored_full)
+    monkeypatch.setattr(module, "save_intraday_signals", lambda rows: saved.extend(rows) or rows)
+    got = monitor2.on_bar_completed("2330", bar(10, 45, 106, 109.5, 103, 103.0))
+    assert "blackDragon" in kinds(got) and "blackDragon" in kinds(saved)
 
 
 @pytest.mark.parametrize("missing, warm", [(0, True), (1, True), (3, True), (4, False), (8, False)])
@@ -1326,15 +1388,27 @@ def test_k12_backup_served_only_until_engine_has_a_newer_bar(monkeypatch, k12_db
     assert again.get("restored") is True and again["lastBarTs"] == stored["lastBarTs"] + FIVE_MIN_MS
 
 
-def test_k12_same_day_backup_never_more_than_ten_minutes_behind(monkeypatch, k12_db):
+def test_k12_backup_kept_until_the_engines_newer_bar_has_settled(monkeypatch, k12_db):
+    # 2026-12-17 審查：重開後第一檔收完新的一根時，其他檔的同一根還在 4 秒收尾寬限內陸續進來；
+    # 這時候回引擎的是很短的名單（worker 快取 10 秒、功課 5 分鐘紀錄只留第一份），而且會蓋掉備份。
+    # 引擎那根收完（lastBarTs＝那根結束時間）過 15 秒才算數
+    assert module.K12_BAR_SETTLE_MS == 15_000
+    assert not hasattr(module, "K12_BACKUP_MAX_LAG_MS")          # 只看引擎最新那根的上限永遠不會生效，拿掉
     day, stored = _k12_backup_of_four(monkeypatch)
-    for lag_min in (5, 10, 15, 90):
-        module._k12_last_save.update({"sig": None, "at": 0.0})
-        module.save_k12_snapshot(stored)                                                        # 每輪都放回 4 檔那份備份
-        module._k12_last_save.update({"sig": None, "at": 0.0})
-        served = module.k12_snapshot_with_backup(_k12_partial_engine(day, stored["lastBarTs"] + lag_min * 60 * 1000))
-        assert "restored" not in served and served["lastBarTs"] == stored["lastBarTs"] + lag_min * 60 * 1000, lag_min
-    assert module.K12_BACKUP_MAX_LAG_MS == 10 * 60 * 1000
+    live_ts = stored["lastBarTs"] + FIVE_MIN_MS
+    for after_ms in (0, 4_000, 14_999):
+        early = module.k12_snapshot_with_backup(_k12_partial_engine(day, live_ts), now_ms=live_ts + after_ms)
+        assert early.get("restored") is True and [x["code"] for x in early["items"]] == ["2330"], after_ms
+        assert module.load_k12_snapshot()["tracked"] == 4                                        # 備份沒被短名單蓋掉
+    served = module.k12_snapshot_with_backup(_k12_partial_engine(day, live_ts), now_ms=live_ts + 15_000)
+    assert "restored" not in served and served["tracked"] == 2 and served["lastBarTs"] == live_ts
+    assert module.load_k12_snapshot()["tracked"] == 2
+    # 備份很舊（中間停了很久）也一樣要等那根收齊
+    module._k12_last_save.update({"sig": None, "at": 0.0})
+    module.save_k12_snapshot(stored)
+    far = stored["lastBarTs"] + 90 * 60 * 1000
+    early = module.k12_snapshot_with_backup(_k12_partial_engine(day, far), now_ms=far + 2_000)
+    assert early.get("restored") is True and early["lastBarTs"] == stored["lastBarTs"]
 
 
 def test_k12_backup_not_rewritten_when_unchanged(monkeypatch, k12_db):

@@ -124,10 +124,18 @@ def test_keeps_rules_version_and_unquoted_codes():
 @pytest.mark.parametrize("raw, want", [
     (2, 2), (2.0, 2), ("3", 3), (9999, 9999),
     (True, None), (False, None), (0, None), (-1, None), (10000, None), (1.5, None), ("1.5", None), ("abc", None),
+    # 2026-12-17 審查：str.isdigit() 認、int() 卻丟例外的（上標、全形以外的 Unicode 數字、超長數字字串）以前整份紀錄被退 422
+    ("²", None), ("1²", None), ("٣", None), pytest.param("9" * 5000, None, id="5000-digits"), ("10000", None), (" 7 ", 7), ("0007", 7),
     ([1], None), ({"v": 1}, None), (None, None), (float("nan"), None), (float("inf"), None),
 ])
 def test_rules_version_type_checked(raw, want):
     assert homework_snapshots.clean_payload({"rv": raw})["rv"] == want
+
+
+def test_odd_rules_version_does_not_reject_the_snapshot():
+    save_snapshot(_payload(rv="²", nq=["1718"]), now=NOW)
+    snap = load_snapshots("2026-10-19")["slots"]["09:30"]
+    assert snap["rv"] is None and snap["nq"] == ["1718"]
 
 
 def test_unquoted_codes_capped_and_type_checked():

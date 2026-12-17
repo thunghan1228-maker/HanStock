@@ -112,8 +112,10 @@ def _rules_ver(value: Any) -> Optional[int]:
         return None
     if isinstance(value, float) and value.is_integer():
         value = int(value)
-    if isinstance(value, str) and value.strip().isdigit():
-        value = int(value.strip())
+    if isinstance(value, str):
+        # str.isdigit() 認「²」、int() 卻會丟例外，整份紀錄跟著被退（422）；只收 1～4 位 ASCII 數字（2026-12-17 審查）
+        text = value.strip()
+        value = int(text) if re.fullmatch(r"[0-9]{1,4}", text) else None
     return value if isinstance(value, int) and 0 < value <= MAX_RULES_VER else None
 
 

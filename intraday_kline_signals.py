@@ -51,7 +51,9 @@ _LIMIT_EPS = 1e-6
 
 # 2026-12-17 對老師 123：盤中部署重開，重開前最後一根跟重開後第一根中間只要缺一根，以前整檔當晚訂閱、
 # 今天最高只從重開後算（7717 重開後最高 +2.6%、2471 +1.0%，其實早上衝過 +5.48%、+5.45%，沒到 2.75% 就不算衝高），123 抓不到。
-# 重開造成的缺口（重開後第一根前面）最多 3 根（15 分鐘）照樣用本機 09:00 起的 5 分K 補狀態；09:00 起那段本身還是要連續。
+# 重開造成的缺口（重開後第一根前面）最多 3 根（15 分鐘）照樣用本機 09:00 起的 5 分K 補狀態。
+# 2026-12-17 審查：同一天第二次重開時，本機 K 棒裡已經有第一次重開留下的洞（12/17 10:25、11:53 兩次），
+# 所以 09:00 之後每個缺口（中間的、重開那個）都一樣最多缺 3 根；冷門股某 5 分鐘一筆都沒成交（沒有那根）也照補。
 WARM_START_MAX_GAP_BARS = 3
 
 
@@ -60,6 +62,25 @@ def _contiguous_from_open(bars: list[dict[str, Any]]) -> bool:
     if not bars or taipei_minute_of_day(int(bars[0]["ts"])) != 9 * 60:
         return False
     return all(int(cur["ts"]) - int(prev["ts"]) == BAR_INTERVAL_5M_MS for prev, cur in zip(bars, bars[1:]))
+
+
+def _missing_bars_between(earlier_ts: int, later_ts: int) -> int | None:
+    """兩根 5 分K 中間缺幾根；順序不對或沒對齊 5 分鐘回 None。"""
+    gap = int(later_ts) - int(earlier_ts)
+    if gap <= 0 or gap % BAR_INTERVAL_5M_MS:
+        return None
+    return gap // BAR_INTERVAL_5M_MS - 1
+
+
+def _bridgeable_from_open(bars: list[dict[str, Any]], max_missing: int) -> bool:
+    """今天的 5 分K 從 09:00 那根開始，而且每個缺口最多缺 max_missing 根（重開補狀態用；收盤後／盤中重播照舊要 _contiguous_from_open）。"""
+    if not bars or taipei_minute_of_day(int(bars[0]["ts"])) != 9 * 60:
+        return False
+    for prev, cur in zip(bars, bars[1:]):
+        missing = _missing_bars_between(int(prev["ts"]), int(cur["ts"]))
+        if missing is None or missing > max_missing:
+            return False
+    return True
 
 _group_lookup_cache: dict[str, tuple[str, str]] | None = None
 
@@ -312,7 +333,10 @@ _k12_save_lock = threading.Lock()
 _k12_last_save: dict[str, Any] = {"sig": None, "at": 0.0}
 K12_SAVE_MIN_SECONDS = 20.0
 K12_KEEP_DAYS = 5
-K12_BACKUP_MAX_LAG_MS = 10 * 60 * 1000   # 同一天的備份最多比引擎最新那根 5 分K 舊這麼多（2026-12-17）
+# 重開後引擎最新那根 5 分K 收完（lastBarTs＝那根的結束時間）再過這麼久才算「引擎比備份新」（2026-12-17 審查）：
+# 第一檔收完那根時其他檔的同一根還在陸續收（market_data_hub BAR_FLUSH_GRACE_MS 4 秒＋輪詢 2 秒），
+# 這時候回引擎的會是很短的名單，worker 快取 10 秒、功課 5 分鐘紀錄又只留第一份（INSERT OR IGNORE），會變成那一格的永久紀錄
+K12_BAR_SETTLE_MS = 15_000
 
 
 def _k12_schema(connection) -> None:
@@ -363,22 +387,21 @@ def load_k12_snapshot() -> dict[str, Any] | None:
         return None
 
 
-def k12_snapshot_with_backup(monitor: "IntradayKlineSignalMonitor") -> dict[str, Any]:
+def k12_snapshot_with_backup(monitor: "IntradayKlineSignalMonitor", now_ms: int | None = None) -> dict[str, Any]:
     """端點用：引擎有狀態就回現在的（順便備份）；引擎是空的（剛重開）或只有更舊的交易日，回備份的（restored＝True）。
-    同一個交易日的備份只在引擎還沒有比備份新的 5 分K 時給，而且不給比引擎最新那根舊 10 分鐘以上的。"""
+    同一個交易日的備份只在引擎還沒有比備份新、而且已經收齊（收完過 K12_BAR_SETTLE_MS）的 5 分K 時給。"""
     snap = monitor.k12_snapshot()
     stored = load_k12_snapshot()
     # 剛重開、引擎還在回補（追蹤的檔數還沒到備份那時候的數字）：先給備份，也不拿這份不完整的蓋掉備份
     # （2026-10-29 部署後重開：引擎先追到 40 檔、名單 0 筆，原本會把備份的 36 筆蓋掉、畫面變空）
     # 2026-12-17 對老師 123：盤中 10:25、11:53 部署重開後，引擎追的檔數一直沒回到備份那時候的數字，
     # kill12 整天回 10:25 的備份（restored），123 停在 10:25、老師 8 檔我們 0 檔。
-    # 改成只在引擎還沒有比備份新的 5 分K 時給備份；引擎一有更新的 K 棒就回引擎的（並存成新的備份），
-    # 同一天的備份比引擎最新那根舊 10 分鐘以上一律不給。
+    # 改成只在引擎還沒有比備份新的 5 分K 時給備份；引擎一有更新、而且收齊了的 K 棒就回引擎的（並存成新的備份）。
     if stored and snap.get("tradeDate") and snap.get("tradeDate") == stored.get("tradeDate") and int(stored.get("tracked") or 0) > int(snap.get("tracked") or 0):
         live_ts, stored_ts = int(snap.get("lastBarTs") or 0), int(stored.get("lastBarTs") or 0)
-        engine_has_newer_bar = live_ts > stored_ts
-        backup_too_old = live_ts - stored_ts > K12_BACKUP_MAX_LAG_MS   # 上一條已經擋掉；單獨留著當硬上限，以後放寬上一條也不會給太舊的
-        if not engine_has_newer_bar and not backup_too_old:
+        now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+        engine_has_settled_newer_bar = live_ts > stored_ts and now_ms - live_ts >= K12_BAR_SETTLE_MS
+        if not engine_has_settled_newer_bar:
             return {**stored, "restored": True}
     if snap.get("tracked") and snap.get("tradeDate") and (not stored or str(snap["tradeDate"]) >= str(stored.get("tradeDate") or "")):
         save_k12_snapshot(snap)
@@ -433,26 +456,30 @@ class IntradayKlineSignalMonitor:
         self._states[code] = state
         return state
 
-    def _warm_start_from_stored_bars(self, code: str, state: _KlineState, bar: dict[str, Any], trade_date: str) -> None:
+    def _warm_start_from_stored_bars(self, code: str, state: _KlineState, bar: dict[str, Any], trade_date: str) -> bool:
         """2026-10-05：盤中重新部署（程式重開）後，每檔第一根收到的已經不是 905K，以前直接標成晚訂閱，
         當天 905／創高黑龍這些要靠開盤基準的訊號整天都不會再偵測。本機 bars_5m 有今天從 09:00 起連續、
         而且剛好接到這一根前面的 K 棒時，先把它們安靜地重播一遍把狀態補回來（不發訊號、不存——那段時間的
         訊號重開前已經存過，漏掉的收盤後校正會照本機 K 棒重算補齊）；不連續就照舊當晚訂閱。
-        2026-12-17：重開那段（停機＋重新連線）最多可以缺 WARM_START_MAX_GAP_BARS 根——09:00 起連續的照樣重播，
-        缺的那幾根就跳過（跟程式沒重開、中間幾根沒收到 tick 時引擎照常接下去一樣）。只讀本機 bars_5m，不打永豐。"""
+        2026-12-17：09:00 那根要在，之後每個缺口（重開那段停機＋重新連線、同一天前一次重開留下的洞、冷門股沒成交的 5 分鐘）
+        最多缺 WARM_START_MAX_GAP_BARS 根照樣重播，缺的那幾根就跳過（跟程式沒重開、中間幾根沒收到 tick 時引擎照常接下去一樣）。
+        只讀本機 bars_5m，不打永豐。
+        回 True＝補了狀態、而且重開那段有缺根：缺的那幾根裡真的發生的訊號會在這一根才被偵測到（時間、價格都錯），
+        呼叫的人這一根不發訊號（寧可當天沒訊號、也不要給錯的；收盤後校正照本機 K 棒重算補齊）。"""
         try:
             earlier = [b for b in load_stock_bars_5m_on(code, trade_date) if int(b["ts"]) < int(bar["ts"])]
         except Exception:  # noqa: BLE001
             logger.warning("重開後補今天狀態失敗 code=%s", code, exc_info=True)
-            return
-        if not _contiguous_from_open(earlier):
-            return
-        gap = int(bar["ts"]) - int(earlier[-1]["ts"])
-        if gap <= 0 or gap % BAR_INTERVAL_5M_MS or gap // BAR_INTERVAL_5M_MS - 1 > WARM_START_MAX_GAP_BARS:
-            return
+            return False
+        if not _bridgeable_from_open(earlier, WARM_START_MAX_GAP_BARS):
+            return False
+        restart_missing = _missing_bars_between(int(earlier[-1]["ts"]), int(bar["ts"]))
+        if restart_missing is None or restart_missing > WARM_START_MAX_GAP_BARS:
+            return False
         for earlier_bar in earlier:
             earlier_close_ts = int(earlier_bar["ts"]) + BAR_INTERVAL_5M_MS
             self._process_bar(code, state, earlier_bar, earlier_close_ts, trade_date, taipei_minute_of_day(earlier_close_ts))
+        return restart_missing > 0
 
     def reset_for_backfill(
         self, code: str, trade_date: str, seed_bars: list[dict[str, Any]] | None = None,
@@ -484,11 +511,15 @@ class IntradayKlineSignalMonitor:
 
         with self._lock:
             state = self._states.get(code)
+            bridged_gap = False
             if state is None or state.trade_date != trade_date:
                 state = self._reset_for_new_day(code, trade_date)
                 if persist and minute_of_day > FIRST_BAR_MAX_CLOSE_MINUTE:
-                    self._warm_start_from_stored_bars(code, state, bar, trade_date)
+                    bridged_gap = self._warm_start_from_stored_bars(code, state, bar, trade_date)
             signals = self._process_bar(code, state, bar, close_ts, trade_date, minute_of_day)
+            if bridged_gap:
+                # 重開缺了幾根後的第一根：狀態照更新（12空、一天一次的旗標），訊號不發不存（可能是缺的那幾根裡發生的）
+                signals = []
 
         if persist:
             queue_bar_5m(code, bar)
