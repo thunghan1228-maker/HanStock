@@ -26,7 +26,10 @@ logger = logging.getLogger("hanstock.extra_holder")
 MAX_CODES = 150
 READY_AFTER = dt_time(13, 36)
 PAUSE_SECONDS = 0.4
-RESERVE_BYTES = 100_000_000
+RESERVE_BYTES = 100_000_000          # 白天、收盤後校正還在用額度的時候：留 100MB 給它（跟開圖的保留門檻一樣）
+NIGHT_RESERVE_BYTES = 30_000_000     # 校正做完之後（交易日 18:00 起～隔天 08:00 額度重置前、非交易日）只留一點底
+NIGHT_FROM = dt_time(18, 0)
+QUOTA_RESET = dt_time(8, 0)
 
 _table_lock = threading.Lock()
 _table_ready_path: Optional[str] = None
@@ -73,6 +76,20 @@ def _is_trading_day(day: Any) -> bool:
         return bool(is_trading_day(day))
     except Exception:  # noqa: BLE001 — 休市日表讀不到就照平日處理
         return True
+
+
+def reserve_bytes(now: Optional[datetime] = None) -> int:
+    """背景補算要替別人留多少永豐歷史額度（2026-12-18）。
+
+    收盤後訊號校正（13:35 起）跟 30 天主力回補會把一天 500MB 吃到剩 70MB 上下；校正做完的晚上、非交易日，
+    開圖本來就剩不到 100MB 就改走 FinMind／Yahoo、30 天回補也停在 150MB，剩下的額度沒人用、隔天 08:00 就重置，
+    但 100MB 的保留門檻會讓這些只要幾 MB 的族群外股票補算整晚都停著、大戶力一直是「—」。
+    所以校正做完之後只留 NIGHT_RESERVE_BYTES 的底；白天跟校正期間照舊留 RESERVE_BYTES。"""
+    current = (now or datetime.now(TW_TZ)).astimezone(TW_TZ)
+    clock = current.time().replace(tzinfo=None)
+    if not _is_trading_day(current.date()) or clock >= NIGHT_FROM or clock < QUOTA_RESET:
+        return NIGHT_RESERVE_BYTES
+    return RESERVE_BYTES
 
 
 def target_date(now: Optional[datetime] = None) -> Optional[str]:
@@ -187,8 +204,8 @@ def enqueue(trade_date: str, codes: Iterable[str], *, service_getter: Any = None
             if quota_check is None:
                 from history_quota import history_quota
 
-                def quota_check(api: Any) -> Optional[str]:   # 背景補算：留 100MB 歷史額度給開圖、校正這些即時需求
-                    return history_quota.check_background(api, reserve_bytes=RESERVE_BYTES)
+                def quota_check(api: Any) -> Optional[str]:   # 背景補算：白天留 100MB 歷史額度給開圖、校正；晚上校正做完只留一點底
+                    return history_quota.check_background(api, reserve_bytes=reserve_bytes())
             _status["state"] = "running"
             _worker = threading.Thread(target=_run_queue, args=(service_getter, quota_check), name="extra-holder", daemon=True)
             _worker.start()
