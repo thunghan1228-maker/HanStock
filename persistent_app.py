@@ -2146,15 +2146,17 @@ def get_grail_radar_status() -> dict[str, Any]:
 
 
 @app.post("/api/hub/grail-radar/run-close")
-def post_grail_radar_run_close(date: str = Query(...), force: bool = Query(False)) -> dict[str, Any]:
-    """用官方日K重算某一天的「收盤」名單（日K修正後、或想補某天時用）。"""
+def post_grail_radar_run_close(date: str = Query(...), force: bool = Query(False), own: bool = Query(False)) -> dict[str, Any]:
+    """用官方日K重算某一天的「收盤」名單（日K修正後、或想補某天時用）。own＝只重算自選條件（月線攻防），不動老師那 15 個。"""
     from fastapi import HTTPException
 
     try:
         datetime.strptime(date, "%Y-%m-%d")
     except ValueError as exc:
         raise HTTPException(status_code=422, detail="date 必須是 YYYY-MM-DD") from exc
-    return {"status": "ok", "result": grail_radar_run_close(date, force=force)}
+    from grail_radar import OWN_KEYS
+
+    return {"status": "ok", "result": grail_radar_run_close(date, force=force, logic_keys=OWN_KEYS if own else None)}
 
 
 @app.get("/api/hub/jail")

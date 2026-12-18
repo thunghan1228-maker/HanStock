@@ -37,6 +37,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Sequence
 
+import ma20_retest
 from database import get_connection, initialize_database
 from stock_groups import SPECIAL_GROUP_NAMES, STOCK_GROUPS
 from trading_days import is_trading_day, previous_trading_day
@@ -69,6 +70,7 @@ SAINTS = [
     {"id": 32, "name": "黑龍短沖"},
     {"id": 24, "name": "小資利器之黑飛舞"},
     {"id": 30, "name": "飛龍戰法"},
+    {"id": 901, "name": "自選・月線攻防（我們自己的條件，不是老師的）"},   # 2026-12-18 使用者：日線回測月線長紅站回（多）／反彈月線長黑跌回（空）
 ]
 
 
@@ -169,6 +171,17 @@ def _red3(f: dict[str, Any]) -> bool:
             and 0.47 <= f["close_pos"] <= 0.98 and f["chg_prev"] <= 12.6 and f["chg_max4"] <= 8.5 and f["dd60"] <= -1.6
             and f["c_ma240"] >= -1 and f["ma60_ma120"] >= -8.4 and f["vol"] >= 900 and f["z_min5"] <= 0.4 and f["ushadow"] <= 3.85
             and f["run20"] >= 11)
+
+
+def _ma20pbred(f: dict[str, Any]) -> bool:
+    """月線攻防（多）：條件的算式在 ma20_retest.py（跟回測同一份）；rt 是那邊算的特徵，不夠資料或成交值太小就是 None。"""
+    rt = f.get("rt")
+    return bool(rt) and ma20_retest.long_hit(rt)
+
+
+def _ma20bkblack(f: dict[str, Any]) -> bool:
+    rt = f.get("rt")
+    return bool(rt) and ma20_retest.short_hit(rt)
 
 
 # 名稱照老師網站；時間點跟老師一樣（波段 13:00、15:00＋收盤，隔日沖 12:00／13:20／13:45；R劍照他現在的頁面算隔日沖）；
@@ -344,7 +357,28 @@ LOGICS: list[dict[str, Any]] = [
              "20 天高低差 11% 以上、離 60 日高點至少回 1.6%、收盤最多低於年線 1%、季線沒有比半年線低超過 8.4%；"
              "量 900 張以上。",
      "calibration": {"recall": 88, "precision": 91}},
+    # ── 我們自己的條件（2026-12-18 使用者：日線 20MA 往上時回測月線、一根長紅站回；空方正好相反）。不是老師的名單、沒有「對答案」，
+    #    calibration 放 None，改用 bt 寫回測結果（近 3 年全市場，scripts/ma20_retest_backtest.py）。盤中用現價當暫定收盤、收盤才算數。
+    {"key": "ma20pbred", "saintId": 901, "name": "月線回測長紅站回（多）", "kind": "波段", "rule": _ma20pbred, "times": SWING_TIMES,
+     "own": True, "side": "long",
+     "desc": "日線 20MA 往上（5 天漲 0.3% 以上、今天也比昨天高）；近 10 天收盤曾離月線 3% 以上（先在月線上面）、近 3 天最低價碰到月線或離月線不到 1.5%、"
+             "昨收離月線不超過 2%（昨天還在回檔裡）；今天收紅 K、實體 2% 以上、收盤站上月線 0.3% 以上、而且是回檔後第一根紅 K。"
+             "不管盤中有沒有跌破月線、影線多長，只看收盤。近 20 日均成交值 3,000 萬以上、股價 10 元以上。盤中用現價當暫定收盤（未定版，收盤才算數）。",
+     "bt": "回測（近 3 年全市場、6,127 次訊號、隔天開盤進、扣成本）：抱 1／3／5／10 天平均 −0.7／−0.8／−0.6／−0.2%，"
+           "跟同一天全市場平均比差 −0.1／−0.1／−0.1／+0.1 個百分點＝沒有優勢（量比 1.5 倍以上的更差，5 天落後約 0.4 個百分點）。是型態清單，不是勝率條件。",
+     "calibration": None},
+    {"key": "ma20bkblack", "saintId": 901, "name": "月線反彈長黑跌回（空）", "kind": "波段", "rule": _ma20bkblack, "times": SWING_TIMES,
+     "own": True, "side": "short",
+     "desc": "上面的鏡像：日線 20MA 往下（5 天跌 0.3% 以上、今天也比昨天低）；近 10 天收盤曾低於月線 3% 以上、近 3 天最高價碰到月線或離月線不到 1.5%、"
+             "昨收不比月線低超過 2%（昨天還在反彈裡）；今天收黑 K、實體 2% 以上、收盤跌破月線 0.3% 以上、而且是反彈後第一根黑 K。"
+             "近 20 日均成交值 3,000 萬以上、股價 10 元以上。盤中用現價當暫定收盤（未定版，收盤才算數）。這份是「避開／減碼」的警示清單，均線分數篩選不套用。",
+     "bt": "回測（近 3 年全市場、4,698 次訊號、隔天開盤進放空、扣成本、沒算借券費）：抱 5／10 天平均 +0.3／+0.1%，"
+           "比同一天全市場平均少漲 0.2／0.5 個百分點（10 天 t≈2.6、前後半段方向一樣）＝小優勢；月線斜率 −1% 以下且量比 1.2 倍以上的子集 10 天少漲 0.9 個百分點。"
+           "當避開／減碼警示，不是放空建議。",
+     "calibration": None},
 ]
+OWN_KEYS = [logic["key"] for logic in LOGICS if logic.get("own")]
+OWN_RULES_VERSION = 1           # 自選條件改了就加一：只重算這幾個邏輯存著的「收盤」名單（不動老師那 15 個）
 LOGIC_BY_KEY = {logic["key"]: logic for logic in LOGICS}
 ALL_SLOTS = sorted({t for logic in LOGICS for t in logic["times"]})
 
@@ -466,11 +500,14 @@ def compute_features(o: Sequence[float], h: Sequence[float], l: Sequence[float],
     f["nh60_2"] = h[i - 2] >= max(h[i - 61:i - 1])     # 兩天前那根創 60 日新高
     f["bigred_cnt3"] = sum(1 for j in range(i - 2, i + 1) if o[j] > 0 and (c[j] / o[j] - 1) * 100 >= 3)
     f["below_cnt10"] = sum(1 for j in range(i - 9, i + 1) if c[j] <= ma[20][j])
+    # 自選條件（月線攻防）的特徵放在 rt 底下，不動上面老師那 15 個邏輯用的特徵
+    rt = ma20_retest.features_at(o, h, l, c, v, ma[20], i)
+    f["rt"] = rt if rt is not None and ma20_retest.liquid(c, v, i) else None
     return f
 
 
 def evaluate(f: dict[str, Any], logic_keys: list[str] | None = None) -> list[str]:
-    keys = logic_keys or [logic["key"] for logic in LOGICS]
+    keys = [logic["key"] for logic in LOGICS] if logic_keys is None else logic_keys   # 空清單＝一個都不算（不是全部）
     hits = []
     for key in keys:
         try:
@@ -824,15 +861,16 @@ def run_slot(slot: str, *, now: datetime | None = None, fetcher: Callable[[str],
     return {"slot": slot, "date": day, "quotes": len(live), "counts": {key: len(rows) for key, rows in results.items()}}
 
 
-def run_close(day: str, *, force: bool = False) -> dict[str, Any]:
-    """收盤：官方日K到齊後用整根日K算全部邏輯（往日回推也是這個）。"""
+def run_close(day: str, *, force: bool = False, logic_keys: list[str] | None = None) -> dict[str, Any]:
+    """收盤：官方日K到齊後用整根日K算全部邏輯（往日回推也是這個）。logic_keys＝只算（也只存）這幾個邏輯，
+    自選條件改版時只重算自己的、不碰老師那 15 個。"""
     if not force and not _day_complete(day):
         return {"date": day, "skipped": "官方日K還沒到齊"}
+    keys = [key for key in (logic_keys or [logic["key"] for logic in LOGICS]) if key in LOGIC_BY_KEY]
     universe = _universe()
     bars = _load_bars(sorted(universe), until=day, include_until=True)
     bars = {code: series for code, series in bars.items() if series["last"] == day}   # 那天沒交易（停牌）的不算
-    results = _evaluate_all(universe, bars, [logic["key"] for logic in LOGICS], None, _shares(sorted(universe), day),
-                            _prev_scores(day))
+    results = _evaluate_all(universe, bars, keys, None, _shares(sorted(universe), day), _prev_scores(day))
     _save(day, CLOSE_SLOT, results, "official")
     return {"date": day, "stocks": len(bars), "counts": {key: len(rows) for key, rows in results.items()}}
 
@@ -851,6 +889,17 @@ def _recent_days(days: int, today: date | None = None) -> list[str]:
         cursor = previous_trading_day(cursor)
         wanted.append(cursor.isoformat())
     return sorted(wanted)
+
+
+def backfill_own(days: int = BACKFILL_DAYS, *, today: date | None = None) -> dict[str, Any]:
+    """自選條件（月線攻防）第一次上線或改版：只替這幾個邏輯補最近幾個交易日的「收盤」名單，
+    老師那 15 個存著的名單一個字都不動（RULES_VERSION 一加，全部重算，會把照老師校正過的名單改掉）。"""
+    done = []
+    for day in _recent_days(days, today):
+        result = run_close(day, logic_keys=OWN_KEYS)
+        if not result.get("skipped"):
+            done.append(day)
+    return {"filled": done, "logics": OWN_KEYS}
 
 
 def backfill_close(days: int = BACKFILL_DAYS, *, today: date | None = None, recompute: bool = False) -> dict[str, Any]:
@@ -903,7 +952,8 @@ def day_payload(day: str | None = None) -> dict[str, Any]:
         updated = max(updated or at, at)
     return {
         "status": "ok", "date": day, "dates": dates, "updated": updated, "saints": SAINTS,
-        "logics": [{k: logic[k] for k in ("key", "saintId", "name", "kind", "times", "desc", "calibration")} for logic in LOGICS],
+        "logics": [{**{k: logic[k] for k in ("key", "saintId", "name", "kind", "times", "desc", "calibration")},
+                    **({k: logic[k] for k in ("own", "side", "bt")} if logic.get("own") else {})} for logic in LOGICS],
         "closeSlot": CLOSE_SLOT, "runs": runs,
         "nextSlot": _next_slot(now) if day == today and is_trading_day(now) else None,
         "note": "條件是用嗨投資名單反推的近似條件，跟嗨投資不會完全一樣；不是買賣建議。",
@@ -990,6 +1040,10 @@ def _loop() -> None:
         _state["backfill"] = backfill_close(recompute=outdated)
         if outdated:
             _meta_set("rules_version", str(RULES_VERSION))
+        own_outdated = _meta_get("own_rules_version") != str(OWN_RULES_VERSION)
+        if own_outdated:   # 自選條件第一次上線／改版：只補自己的，過去 20 天的名單才有得看
+            _state["backfillOwn"] = backfill_own()
+            _meta_set("own_rules_version", str(OWN_RULES_VERSION))
     except Exception as error:  # noqa: BLE001
         _state["backfill"] = {"error": f"{type(error).__name__}: {error}"[:300]}
         logger.exception("飆股雷達回推失敗")

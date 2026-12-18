@@ -11,6 +11,7 @@ from unittest.mock import patch
 import database
 import grail_radar as module
 import heilong_backtest
+from test_ma20_retest import trend_then_turn
 
 TW = module.TW_TZ
 
@@ -276,12 +277,25 @@ class SlotTests(unittest.TestCase):
     def test_every_logic_runs_at_zhuang_time_points(self) -> None:
         """2026-10-13 使用者：時間點跟老師一樣——波段（穿山鱷龍、飛龍戰法）13:00／15:00，
         隔日沖（黑龍短沖含 R劍、黑飛舞家族）12:00／13:20／13:45（10/08～10/13 曾經各提早 10 分鐘）。"""
-        self.assertEqual(len(module.LOGICS), 15)
-        swing = {logic["key"] for logic in module.LOGICS if logic["kind"] == "波段"}
+        teacher = [logic for logic in module.LOGICS if not logic.get("own")]
+        self.assertEqual(len(teacher), 15)
+        self.assertEqual(len(module.LOGICS), 17)   # ＋ 2026-12-18 自選條件（月線攻防 多／空）
+        swing = {logic["key"] for logic in teacher if logic["kind"] == "波段"}
         self.assertEqual(swing, {"cross2022", "breakred", "crossconv", "fly3", "flyburst", "flybreak", "red3"})
-        for logic in module.LOGICS:
+        for logic in teacher:
             self.assertTrue(logic["desc"] and logic["calibration"])
             self.assertEqual(logic["times"], ["13:00", "15:00"] if logic["kind"] == "波段" else ["12:00", "13:20", "13:45"])
+        # 自選條件：不是老師的，沒有「對答案」數字、改用回測說明；時間點跟波段一樣；聖杯是自己的那一組
+        own = [logic for logic in module.LOGICS if logic.get("own")]
+        self.assertEqual({logic["key"]: logic["side"] for logic in own}, {"ma20pbred": "long", "ma20bkblack": "short"})
+        self.assertEqual(module.OWN_KEYS, ["ma20pbred", "ma20bkblack"])
+        for logic in own:
+            self.assertIsNone(logic["calibration"])
+            self.assertTrue(logic["desc"] and logic["bt"])
+            self.assertEqual(logic["times"], ["13:00", "15:00"])
+            self.assertEqual(logic["saintId"], 901)
+            self.assertNotIn(logic["saintId"], {s["id"] for s in module.SAINTS if s["id"] != 901})
+        self.assertIn(901, {s["id"] for s in module.SAINTS})
 
 
 class StoreTests(unittest.TestCase):
@@ -339,7 +353,10 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(run["stocks"][0]["m"], 13)
         self.assertEqual(run["source"], "mis")
         self.assertEqual(payload["closeSlot"], "收盤")
-        self.assertEqual(len(payload["logics"]), 15)
+        self.assertEqual(len(payload["logics"]), 17)
+        by_key = {logic["key"]: logic for logic in payload["logics"]}
+        self.assertTrue(by_key["ma20pbred"]["own"] and by_key["ma20pbred"]["bt"])   # 自選條件的標記、回測說明有給頁面
+        self.assertNotIn("own", by_key["rsword"])
 
     def test_trading_day_morning_opens_on_today_with_next_slot(self) -> None:
         """2026-10-08 使用者：早上打開停在昨天。交易日預設看今天（還沒有名單），告訴頁面下一輪幾點。"""
@@ -383,6 +400,122 @@ class StoreTests(unittest.TestCase):
         payload = module.day_payload(self.days[-1])
         self.assertEqual(set(payload["runs"]), {logic["key"] for logic in module.LOGICS})
         self.assertIn(self.days[-1], payload["dates"])
+
+
+class OwnLogicTests(unittest.TestCase):
+    """2026-12-18 自選條件（月線攻防，多／空）：跟老師的 15 個邏輯並排跑，名單另外存、改版只重算自己的。股票代號都是假的（91xx）。"""
+
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.db_patch = patch.object(database, "DATABASE_PATH", Path(self.temp_dir.name) / "test.db")
+        self.db_patch.start()
+        database.initialize_database()
+        module._history_cache.update({"key": None, "bars": None, "universe": None, "shares": None, "scores": None})
+        self.long = trend_then_turn(+1)     # 9101：回測月線後長紅站回（多）
+        self.short = trend_then_turn(-1)    # 9102：反彈月線後長黑跌回（空）
+        n = len(self.long[3])
+        days, cursor = [], datetime(2026, 4, 1)
+        while len(days) < n:
+            if module.is_trading_day(cursor.date()):
+                days.append(cursor.date().isoformat())
+            cursor += timedelta(days=1)
+        self.days = days
+        with database.get_connection() as connection:
+            connection.executemany("INSERT INTO stocks (stock_code, stock_name, market, updated_at) VALUES (?, ?, ?, ?)",
+                                   [("9101", "假多方", "TSE", "x"), ("9102", "假空方", "OTC", "x")])
+            for code, cols in (("9101", self.long), ("9102", self.short)):
+                o, h, l, c, v = cols
+                connection.executemany("INSERT INTO bars_1d (stock_code, bar_time, open, high, low, close, volume) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                       [(code, f"{d}T00:00:00+00:00", o[k], h[k], l[k], c[k], v[k]) for k, d in enumerate(days)])
+
+    def tearDown(self) -> None:
+        self.db_patch.stop()
+        self.temp_dir.cleanup()
+
+    def test_close_run_lists_each_side_once(self) -> None:
+        result = module.run_close(self.days[-1], force=True)
+        self.assertEqual(result["counts"]["ma20pbred"], 1)
+        self.assertEqual(result["counts"]["ma20bkblack"], 1)
+        runs = module.day_payload(self.days[-1])["runs"]
+        self.assertEqual([x["c"] for x in runs["ma20pbred"]["收盤"]["stocks"]], ["9101"])
+        self.assertEqual([x["c"] for x in runs["ma20bkblack"]["收盤"]["stocks"]], ["9102"])
+        self.assertEqual(runs["ma20pbred"]["收盤"]["source"], "official")
+        # 前一天（還在回檔、沒有長紅）兩邊都沒有
+        module.run_close(self.days[-2], force=True)
+        runs = module.day_payload(self.days[-2])["runs"]
+        self.assertEqual(runs["ma20pbred"]["收盤"]["n"], 0)
+        self.assertEqual(runs["ma20bkblack"]["收盤"]["n"], 0)
+
+    def test_intraday_slot_uses_live_price_as_provisional_close(self) -> None:
+        """盤中：用現價當暫定收盤。最後一根拿掉（只留到前一天），改用 MIS 的即時報價組出同樣的長紅／長黑 → 13:00 就有名單；
+        現價只漲 1%（還不是長紅）就沒有。"""
+        today = datetime.fromisoformat(self.days[-1])
+        o_l, h_l, l_l, c_l, v_l = (col[-1] for col in self.long)
+        o_s, h_s, l_s, c_s, v_s = (col[-1] for col in self.short)
+        with database.get_connection() as connection:
+            connection.execute("DELETE FROM bars_1d WHERE substr(bar_time, 1, 10) = ?", (self.days[-1],))
+        module._history_cache.update({"key": None, "bars": None, "universe": None, "shares": None, "scores": None})
+
+        def fetcher_for(price_long: float, price_short: float):
+            def fetcher(url: str):
+                rows = []
+                if "9101" in url:
+                    rows.append({"c": "9101", "o": f"{o_l:.2f}", "h": f"{max(h_l, price_long):.2f}", "l": f"{min(l_l, price_long):.2f}", "z": f"{price_long:.2f}",
+                                 "v": str(int(v_l[-1] if isinstance(v_l, list) else v_l)), "y": f"{self.long[3][-2]:.2f}", "d": today.strftime("%Y%m%d"), "t": "13:00:05"})
+                if "9102" in url:
+                    rows.append({"c": "9102", "o": f"{o_s:.2f}", "h": f"{max(h_s, price_short):.2f}", "l": f"{min(l_s, price_short):.2f}", "z": f"{price_short:.2f}",
+                                 "v": str(int(v_s)), "y": f"{self.short[3][-2]:.2f}", "d": today.strftime("%Y%m%d"), "t": "13:00:05"})
+                return {"msgArray": rows}
+            return fetcher
+
+        now = today.replace(hour=13, minute=0, second=10, tzinfo=TW)
+        with patch.object(module, "fetch_live_bars", wraps=module.fetch_live_bars):
+            result = module.run_slot("13:00", now=now, fetcher=fetcher_for(c_l, c_s))
+        self.assertEqual((result["counts"]["ma20pbred"], result["counts"]["ma20bkblack"]), (1, 1))
+        payload = module.day_payload(self.days[-1])
+        self.assertEqual(payload["runs"]["ma20pbred"]["13:00"]["source"], "mis")
+        self.assertEqual(payload["runs"]["ma20pbred"]["13:00"]["stocks"][0]["c"], "9101")
+        self.assertEqual(payload["runs"]["ma20bkblack"]["13:00"]["stocks"][0]["c"], "9102")
+        # 現價不夠（多只比昨收高 1%、空只比昨收低 1%）：還不是長紅／長黑
+        module._history_cache.update({"key": None, "bars": None, "universe": None, "shares": None, "scores": None})
+        weak = module.run_slot("13:00", now=now, fetcher=fetcher_for(self.long[3][-2] * 1.01, self.short[3][-2] * 0.99))
+        self.assertEqual((weak["counts"]["ma20pbred"], weak["counts"]["ma20bkblack"]), (0, 0))
+
+    def test_backfill_own_leaves_teacher_lists_alone(self) -> None:
+        """自選條件第一次上線：只補自己的名單；老師那 15 個存著的名單（就算裡面是別的東西）一個字都不動。"""
+        day = self.days[-1]
+        module._save(day, module.CLOSE_SLOT, {"rsword": [{"c": "9999"}]}, "official")
+        with patch.object(module, "_day_complete", return_value=True):
+            result = module.backfill_own(2, today=datetime.fromisoformat(day).date() + timedelta(days=1))
+        self.assertEqual(result["logics"], ["ma20pbred", "ma20bkblack"])
+        self.assertTrue(result["filled"])
+        runs = module.day_payload(day)["runs"]
+        self.assertEqual(runs["rsword"]["收盤"]["stocks"], [{"c": "9999"}])
+        self.assertEqual(runs["ma20pbred"]["收盤"]["n"], 1)
+        self.assertEqual(runs["ma20bkblack"]["收盤"]["n"], 1)
+        self.assertNotIn("cross2022", runs)    # 沒有順便算別的邏輯
+
+    def test_run_close_only_given_logics(self) -> None:
+        module.run_close(self.days[-1], force=True, logic_keys=["ma20pbred"])
+        runs = module.day_payload(self.days[-1])["runs"]
+        self.assertEqual(set(runs), {"ma20pbred"})
+        self.assertEqual(module.run_close(self.days[-1], force=True, logic_keys=["不存在"])["counts"], {})
+
+    def test_teacher_features_unchanged_by_own_features(self) -> None:
+        """自選條件的特徵放在 rt 底下，老師邏輯用的特徵（含同名的 c_ma20、body、consec_red）照舊。"""
+        o, h, l, c, v = self.long
+        f = module.compute_features(o, h, l, c, v)
+        self.assertIsNotNone(f["rt"])
+        for key in ("c_ma20", "pc_ma20", "body", "consec_red", "ma20_slope5"):
+            self.assertAlmostEqual(f[key], f["rt"][key], places=9, msg=key)   # 兩邊算法一樣、數字也一樣
+        self.assertNotIn("rt", {k for k in f if k != "rt"})
+        # 成交值太小：rt 是 None，兩個自選邏輯都不中
+        thin = [1.0] * len(v)
+        thin[-1] = v[-1]
+        f2 = module.compute_features(o, h, l, c, thin)
+        self.assertIsNone(f2["rt"])
+        self.assertEqual(module.evaluate(f2, ["ma20pbred", "ma20bkblack"]), [])
+        self.assertEqual(module.evaluate(f, ["ma20pbred", "ma20bkblack"]), ["ma20pbred"])
 
 
 if __name__ == "__main__":
