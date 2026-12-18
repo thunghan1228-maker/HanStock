@@ -96,6 +96,44 @@ def test_quota_or_login_blocker_pauses_without_saving():
         assert extra_holder._status["state"] == "paused"
 
 
+def test_reserve_is_thin_only_after_the_calibration_window():
+    """2026-12-18：晚上額度剩 73MB、低於 100MB 保留門檻，族群外股票補算整晚停著、大戶力一直「—」。"""
+    with patch.object(extra_holder, "_is_trading_day", return_value=True):
+        assert extra_holder.reserve_bytes(datetime(2026, 12, 18, 10, 0, tzinfo=TW_TZ)) == extra_holder.RESERVE_BYTES
+        assert extra_holder.reserve_bytes(datetime(2026, 12, 18, 13, 40, tzinfo=TW_TZ)) == extra_holder.RESERVE_BYTES   # 收盤後校正正在用
+        assert extra_holder.reserve_bytes(datetime(2026, 12, 18, 17, 59, tzinfo=TW_TZ)) == extra_holder.RESERVE_BYTES
+        assert extra_holder.reserve_bytes(datetime(2026, 12, 18, 18, 0, tzinfo=TW_TZ)) == extra_holder.NIGHT_RESERVE_BYTES
+        assert extra_holder.reserve_bytes(datetime(2026, 12, 18, 22, 48, tzinfo=TW_TZ)) == extra_holder.NIGHT_RESERVE_BYTES
+        assert extra_holder.reserve_bytes(datetime(2026, 12, 21, 7, 59, tzinfo=TW_TZ)) == extra_holder.NIGHT_RESERVE_BYTES   # 08:00 重置前
+        assert extra_holder.reserve_bytes(datetime(2026, 12, 21, 8, 0, tzinfo=TW_TZ)) == extra_holder.RESERVE_BYTES
+    with patch.object(extra_holder, "_is_trading_day", return_value=False):
+        assert extra_holder.reserve_bytes(datetime(2026, 12, 19, 14, 0, tzinfo=TW_TZ)) == extra_holder.NIGHT_RESERVE_BYTES   # 週末沒有校正
+    assert extra_holder.NIGHT_RESERVE_BYTES < 73_000_000 < extra_holder.RESERVE_BYTES   # 正是 12/18 晚上卡住的那個剩餘額度
+
+
+def test_default_quota_check_uses_the_time_aware_reserve():
+    from history_quota import history_quota
+
+    seen = []
+
+    def fake_check(api, *, reserve_bytes, now=None):
+        seen.append(reserve_bytes)
+        return None
+
+    def fake_compute(service, code, day):
+        return {"net": 1.0, "avg": 10.0, "total": 5.0, "pct": 3.0}
+
+    with patch.object(extra_holder, "target_date", return_value="2026-12-18"), patch.object(extra_holder, "compute_one", side_effect=fake_compute), \
+            patch.object(extra_holder, "reserve_bytes", return_value=30_000_000), patch.object(extra_holder, "PAUSE_SECONDS", 0), \
+            patch.object(history_quota, "check_background", side_effect=fake_check):
+        extra_holder.payload(["3558"], universe=set(), service_getter=fake_service)
+        deadline = time.time() + 5
+        while extra_holder._worker is not None and time.time() < deadline:
+            time.sleep(0.02)
+    assert seen == [30_000_000]                                  # 預設門檻不是寫死 100MB
+    assert extra_holder.load("2026-12-18", ["3558"])["3558"]["pct"] == 3.0
+
+
 def test_too_many_codes_rejected_and_endpoint():
     with pytest.raises(ValueError):
         extra_holder.payload([str(1000 + i) for i in range(extra_holder.MAX_CODES + 1)], universe=set())
