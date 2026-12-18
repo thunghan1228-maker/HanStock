@@ -9,7 +9,9 @@
   revenue_chart_cache（元）補。
 - 單季毛利率／營益率：季報彙總表 financials.all_singles()，最新一季跟去年同季。
 - 收盤（未還原）、近 5 日平均成交值：日K bars_1d（成交量是「張」：收盤 × 張數 × 1000 ÷ 1 億＝億元）。
-- 離月線／年線、均線分數：黑龍表 heilong_daily（還原價，每檔自己最近 20／240 根；不足 240 根年線 → null），跟全站均線分數同一份。
+- 離月線／年線、均線分數：黑龍表 heilong_daily（分割減資還原、除權息不還原的價，每檔自己最近 20／240 根；不足 240 根年線 → null），
+  跟全站均線分數同一份。黑龍表要等收盤後日報（15:05 起）才有當天，日K上市 13:30 就有 → 日K比黑龍表剛好新一天時離月線／年線用當天收盤補算
+  （_ma_on_price_day），maDate＝這兩個數字實際算到哪一天；均線分數 score2 不補算、仍是黑龍表那天（payload 的 techDate）。
 - 籌碼分數：個股健檢 checkup_daily 最新一天的 scores.chip（0～100）。
 - 族群：brew_launch_history.group_and_name；同族群（沒有族群就用同產業別）當月年增中位數。
 """
@@ -33,14 +35,15 @@ CACHE_SECONDS = 600
 PRICE_DAYS = 10               # 收盤、5 日均成交值：看最近 10 個交易日的日K
 VAL_DAYS = 5
 MA_SHORT, MA_LONG = 20, 240
+MA_GUARD_PCT = 11.0           # 補算均線時，當天收盤跟黑龍表最後一根差超過這個 %（漲跌停 10%）＝疑似還原事件還沒入表，不補算
 BATCH = 400
 MARKET_LABEL = {"TSE": "上市", "OTC": "上櫃"}
 FIELDS = ["code", "name", "market", "industry", "group", "ym", "revYi", "yoy", "mom", "cumYoy", "y1", "y2", "y3",
           "streak", "turnYm", "gm", "gmLY", "om", "omLY", "close", "ma20Pct", "ma240Pct", "score2", "chip",
-          "revScore", "nextLowYi", "val5", "groupMedYoy"]
+          "revScore", "nextLowYi", "val5", "groupMedYoy", "maDate"]
 CARD_FIELDS = ["ym", "revYi", "yoy", "y3", "mom", "cumYoy", "streak", "turnYm", "nextLow", "gm", "gmLY", "om", "omLY",
                "season", "seasonLY", "close", "closeDate", "ma20Pct", "ma240Pct", "score2", "chip", "val5", "revScore",
-               "revParts", "group", "industry", "note", "groupMedYoy", "groupN"]
+               "revParts", "group", "industry", "note", "groupMedYoy", "groupN", "maDate"]
 
 _lock = threading.Lock()
 _cache: dict[str, Any] = {"at": 0.0, "key": None, "data": None}
@@ -109,7 +112,8 @@ def load_revenue(codes: list[str] | None = None) -> tuple[dict[str, dict[str, di
 
 
 def load_tech(codes: list[str] | None = None) -> dict[str, dict[str, Any]]:
-    """{代號: {date, score2, ma20Pct, ma240Pct}}：黑龍表每檔自己最近 240 根（還原價）。"""
+    """{代號: {date, score2, ma20Pct, ma240Pct, last, sShort, cShort, sLong, cLong}}：黑龍表每檔自己最近 240 根（還原價）。
+    last＝黑龍表最後一根的收盤；sShort／cShort、sLong／cLong＝最近 19／239 根的收盤加總與根數（補算到當天收盤用，見 _ma_on_price_day）。"""
     from heilong_backtest import _schema as heilong_schema
 
     where = ""
@@ -126,6 +130,8 @@ def load_tech(codes: list[str] | None = None) -> dict[str, dict[str, Any]]:
             f"""SELECT stock_code, MAX(CASE WHEN rn = 1 THEN trade_date END) AS d, MAX(CASE WHEN rn = 1 THEN close END) AS close,
                        MAX(CASE WHEN rn = 1 THEN score2 END) AS score2,
                        AVG(CASE WHEN rn <= {MA_SHORT} THEN close END) AS ma_short, SUM(rn <= {MA_SHORT}) AS n_short,
+                       SUM(CASE WHEN rn <= {MA_SHORT - 1} THEN close END) AS s_short, SUM(rn <= {MA_SHORT - 1}) AS c_short,
+                       SUM(CASE WHEN rn <= {MA_LONG - 1} THEN close END) AS s_long, SUM(rn <= {MA_LONG - 1}) AS c_long,
                        AVG(close) AS ma_long, COUNT(*) AS n_long
                 FROM (SELECT stock_code, trade_date, close, score2,
                              ROW_NUMBER() OVER (PARTITION BY stock_code ORDER BY trade_date DESC) AS rn
@@ -140,6 +146,7 @@ def load_tech(codes: list[str] | None = None) -> dict[str, dict[str, Any]]:
             "date": r["d"], "score2": int(r["score2"]) if r["score2"] is not None else None,
             "ma20Pct": rm.ma_pct(close, r["ma_short"]) if r["n_short"] >= MA_SHORT else None,
             "ma240Pct": rm.ma_pct(close, r["ma_long"]) if r["n_long"] >= MA_LONG else None,
+            "last": close, "sShort": r["s_short"], "cShort": int(r["c_short"] or 0), "sLong": r["s_long"], "cLong": int(r["c_long"] or 0),
         }
     return out
 
@@ -234,14 +241,51 @@ def _revenue_records(codes: list[str] | None, keep: str | None = None) -> tuple[
     return records, latest
 
 
+def _ma_on_price_day(t: dict[str, Any], p: dict[str, Any], dates: list[str], events: dict[str, list[tuple[str, float]]] | None,
+                     code: str) -> tuple[float | None, float | None, str | None]:
+    """(ma20Pct, ma240Pct, maDate)：離月線、年線算到哪一天的收盤。
+    2026-12-18 例行檢查：卡片的收盤用日K表（上市 13:30 收盤後就有當天那根），均線卻來自黑龍表（要等 15:05 之後日報重算才有當天）——
+    每個交易日約 13:30～15:10 同一張卡有兩個基準日（台積電收盤 2125 卻拿 12-17 的 2090 算出 -2.5%，用 2125 是 -1.1%）。
+    日K最新一天剛好是黑龍表最後一天的下一個交易日時，用黑龍表最近 19／239 根收盤加當天收盤補算（黑龍表的價是分割減資還原、除權息不還原，
+    當天收盤是原始價，兩邊同一個基準）；底下任何一項不成立就維持黑龍表的值（maDate 照實寫黑龍表那天，兩個數字都算不出來就是 None）：
+    這檔在黑龍表最後一天之後有還原事件（含還沒到期的事件：黑龍表會把它以前的每一根都乘上因子，當天原始收盤沒乘，混著算會錯）、
+    事件表讀不到、當天收盤跟黑龍表最後一根差超過 MA_GUARD_PCT（疑似事件還沒入表）、黑龍表根數不夠、
+    兩天不相鄰（黑龍表落後超過一個交易日，中間缺的日子不能略過）。"""
+    base = (t.get("ma20Pct"), t.get("ma240Pct"), t.get("date") if t.get("ma20Pct") is not None or t.get("ma240Pct") is not None else None)
+    tech_date, price_date, close, last = t.get("date"), p.get("date"), p.get("close"), t.get("last")
+    if not tech_date or not price_date or not close or close <= 0 or not last or last <= 0 or price_date <= tech_date:
+        return base
+    if price_date not in dates or dates.index(price_date) == 0 or dates[dates.index(price_date) - 1] != tech_date:
+        return base
+    if events is None or any(d > tech_date for d, _f in events.get(code, [])):   # 上限不設：未來日期的事件黑龍表也已經乘進去了
+        return base
+    if abs(close / last - 1) * 100 > MA_GUARD_PCT:
+        return base
+    ma20 = rm.ma_pct(close, (t["sShort"] + close) / MA_SHORT) if t.get("cShort", 0) >= MA_SHORT - 1 and t.get("sShort") is not None else None
+    ma240 = rm.ma_pct(close, (t["sLong"] + close) / MA_LONG) if t.get("cLong", 0) >= MA_LONG - 1 and t.get("sLong") is not None else None
+    if ma20 is None and ma240 is None:
+        return base
+    return ma20, ma240, price_date
+
+
 def _attach_details(records: dict[str, dict[str, Any]], codes: list[str] | None) -> dict[str, str | None]:
     """單季利益率、收盤、成交值、均線、籌碼、營收分數；codes=None＝全市場一次查。回各資料的日期。"""
     from financials import all_singles
 
     singles = all_singles()
+    from daily_bars_store import recent_bar_dates
+
     tech = load_tech(codes)
     prices = load_prices(codes)
     chip, chip_day = load_chip(codes)
+    bar_dates = sorted(recent_bar_dates(PRICE_DAYS))   # 舊到新
+    try:
+        from price_adjust import load_events
+
+        events: dict[str, list[tuple[str, float]]] | None = load_events(codes)
+    except Exception:  # noqa: BLE001  事件表讀不到：不補算（寧可用黑龍表那天的數字）
+        logger.warning("還原事件讀不到，離月線年線不補算到當天", exc_info=True)
+        events = None
     for code in (codes if codes is not None else list(records)):
         rec = records.get(code)
         if rec is None:
@@ -250,8 +294,9 @@ def _attach_details(records: dict[str, dict[str, Any]], codes: list[str] | None)
         t, p = tech.get(code, {}), prices.get(code, {})
         score, parts = rm.rev_score({"y3": rec["y3list"], "prev3": rec["prev3"], "streak": rec["streak"], "cumYoy": rec["cumYoy"]}, margins)
         rec.update(margins)
+        ma20, ma240, ma_date = _ma_on_price_day(t, p, bar_dates, events, code)
         rec.update({"close": p.get("close"), "closeDate": p.get("date"), "val5": p.get("val5"),
-                    "ma20Pct": t.get("ma20Pct"), "ma240Pct": t.get("ma240Pct"), "score2": t.get("score2"),
+                    "ma20Pct": ma20, "ma240Pct": ma240, "maDate": ma_date, "score2": t.get("score2"),
                     "chip": chip.get(code), "revScore": score, "revParts": parts})
     return {"price": max((p["date"] for p in prices.values()), default=None), "tech": max((t["date"] for t in tech.values() if t["date"]), default=None),
             "chip": chip_day}
@@ -301,6 +346,12 @@ def _data_key() -> tuple:
             except sqlite3.OperationalError:   # 表還沒建
                 key.append(None)
     key.append(tuple(recent_bar_dates(1)))
+    try:
+        from price_adjust import events_version
+
+        key.append(events_version())   # 還原事件有變：補算均線的守門條件也變
+    except Exception:  # noqa: BLE001
+        key.append(None)
     return tuple(key)
 
 

@@ -134,6 +134,7 @@ class RevenueHuntTests(unittest.TestCase):
         self.assertEqual(a["val5"], round((101 * 2000 + 102 * 3000 + 104 * 4000 + 108 * 5000 + 109.5 * 6000) * 1000 / 5 / 1e8, 2))   # 最近 5 根、張 × 1000
         self.assertEqual(a["ma20Pct"], round((126 / ((120 * 19 + 126) / 20) - 1) * 100, 1))
         self.assertEqual(a["ma240Pct"], round((126 / ((100 * 220 + 120 * 19 + 126) / 240) - 1) * 100, 1))
+        self.assertEqual(a["maDate"], "2026-12-15")                          # 12-16 收盤 109.5 跟黑龍表最後一根 126 差 13%：不補算，均線還是 12-15 的
         self.assertEqual(a["groupMedYoy"], 69.5)                              # 同族群的華碩還停在 10 月，不算
         # 年增 84.27% → 1、連續 15 → 1、累計 80% → 1、加速 0.5 + (84.27 − 97.73) ÷ 40 → 0.16、營益率 13.1 vs 8.4 → 1
         self.assertEqual(a["revScore"], 4.2)
@@ -201,6 +202,131 @@ class RevenueHuntTests(unittest.TestCase):
         self.assertEqual(card["revParts"], {"yoy": 1.0, "streak": 1.0, "cum": 1.0, "accel": 0.16, "margin": 1.0})
         self.assertEqual(module.card("2881")["groupN"], 2)
         self.assertIsNone(module.card("1234"))                               # 沒有任何營收資料
+
+    # ---- 2026-12-18：離月線／年線補算到當天收盤（日K 先有當天、黑龍表還停在前一天）----
+    def set_close(self, code: str, day: str, close: float) -> None:
+        with database.get_connection() as c:
+            c.execute("INSERT OR REPLACE INTO bars_1d (stock_code, bar_time, open, high, low, close, volume) VALUES (?, ?, ?, ?, ?, ?, 1000)",
+                      (code, day, close, close, close, close))
+        module._cache.update({"at": 0.0, "key": None, "data": None})
+
+    def ma_pair(self, code: str) -> tuple:
+        row = self.rows(module.payload())[code]
+        card = module.card(code)
+        self.assertEqual((row["ma20Pct"], row["ma240Pct"], row["maDate"]), (card["ma20Pct"], card["ma240Pct"], card["maDate"]), code)   # 名單跟卡片一樣
+        return row["ma20Pct"], row["ma240Pct"], row["maDate"]
+
+    def test_ma_recomputed_on_price_day(self) -> None:
+        """4916：黑龍表到 12-15（收 126），日K 已有 12-16（收 125，差 -0.8%）→ 離月線／年線用 12-16 的收盤、拿黑龍表最近 19／239 根補算。"""
+        self.set_close("4916", "2026-12-16", 125.0)
+        s19, s239 = 18 * 120 + 126, 219 * 100 + 19 * 120 + 126
+        self.assertEqual(self.ma_pair("4916"), (round((125 / ((s19 + 125) / 20) - 1) * 100, 1), round((125 / ((s239 + 125) / 240) - 1) * 100, 1), "2026-12-16"))
+        self.assertEqual(module.card("4916")["close"], 125.0)
+
+    def test_ma_recompute_without_enough_rows(self) -> None:
+        """7717 黑龍表才 30 根：月線補得出來、年線仍是 null；maDate 是日K那天。"""
+        self.set_close("7717", "2026-12-16", 80.0)
+        ma20, ma240, day = self.ma_pair("7717")
+        self.assertEqual((ma20, ma240, day), (round((80 / ((sum(range(61, 80)) + 80) / 20) - 1) * 100, 1), None, "2026-12-16"))
+        with database.get_connection() as c:   # 只剩 18 根：連月線也湊不到 → 維持黑龍表（null）
+            c.execute("DELETE FROM heilong_daily WHERE stock_code = '7717' AND trade_date < ?", (HEILONG_DATES[-18],))
+        module._cache.update({"at": 0.0, "key": None, "data": None})
+        self.assertEqual(self.ma_pair("7717"), (None, None, None))           # 兩個都算不出來：maDate 也是 None，不是顯示一個日期配空值
+
+    def test_ma_recompute_price_jump_guard(self) -> None:
+        """跟黑龍表最後一根差超過 11%（疑似除權息／減資還沒登錄，還原價跟沒還原的收盤不能混著算）→ 不補算。"""
+        base = self.ma_pair("4916")                                          # 預設 12-16 收 109.5（-13%）
+        self.assertEqual(base[2], "2026-12-15")
+        for close, expect_day in ((139.8, "2026-12-16"), (140.0, "2026-12-15"), (112.2, "2026-12-16"), (112.0, "2026-12-15")):   # 126 × (1 ± 0.11) = 139.86／112.14
+            self.set_close("4916", "2026-12-16", close)
+            self.assertEqual(self.ma_pair("4916")[2], expect_day, close)
+
+    def test_ma_recompute_year_line_row_boundary(self) -> None:
+        """年線要最近 239 根黑龍表＋當天；239 根剛好補得出來、238 根不行（月線不受影響）。"""
+        self.set_close("4916", "2026-12-16", 125.0)
+        with database.get_connection() as c:
+            c.execute("DELETE FROM heilong_daily WHERE stock_code = '4916' AND trade_date < ?", (HEILONG_DATES[-239],))
+        module._cache.update({"at": 0.0, "key": None, "data": None})
+        ma20, ma240, day = self.ma_pair("4916")
+        self.assertEqual((ma240, day), (round((125 / ((219 * 100 + 19 * 120 + 126 + 125) / 240) - 1) * 100, 1), "2026-12-16"))
+        with database.get_connection() as c:
+            c.execute("DELETE FROM heilong_daily WHERE stock_code = '4916' AND trade_date < ?", (HEILONG_DATES[-238],))
+        module._cache.update({"at": 0.0, "key": None, "data": None})
+        ma20b, ma240b, dayb = self.ma_pair("4916")
+        self.assertEqual((ma20b, ma240b, dayb), (ma20, None, "2026-12-16"))
+
+    def test_ma_recompute_bad_heilong_close_does_not_crash(self) -> None:
+        with database.get_connection() as c:
+            c.execute("UPDATE heilong_daily SET close = 0 WHERE stock_code = '4916' AND trade_date = ?", (HEILONG_DATES[-1],))
+        self.set_close("4916", "2026-12-16", 125.0)
+        self.assertEqual(self.ma_pair("4916"), (None, None, None))           # 黑龍表最後一根收盤是 0＝壞資料：不補算也不當掉
+
+    def test_ma_recompute_matches_heilong_after_rebuild(self) -> None:
+        """連續性：補算的數字＝黑龍表把當天收盤也算進去之後自己算的數字（日報重算前後，卡片上的離月線／年線不會跳）。"""
+        self.set_close("4916", "2026-12-16", 125.0)
+        before = self.ma_pair("4916")
+        with database.get_connection() as c:
+            c.execute("INSERT INTO heilong_daily (trade_date, stock_code, open, high, low, close, volume, score2) VALUES ('2026-12-16', '4916', 1, 1, 1, 125.0, 1000, 9)")
+        module._cache.update({"at": 0.0, "key": None, "data": None})
+        self.assertEqual(self.ma_pair("4916"), before)
+
+    def test_ma_recompute_skipped_when_future_event(self) -> None:
+        """還沒到期的事件（事件日在日K那天之後）：黑龍表已經把它以前的每一根都乘了因子，當天原始收盤沒乘 → 不補算。"""
+        import price_adjust
+
+        self.set_close("4916", "2026-12-16", 125.0)
+        self.assertEqual(self.ma_pair("4916")[2], "2026-12-16")
+        price_adjust.save_events([{"code": "4916", "date": "2026-12-22", "prevClose": 126.0, "refPrice": 138.6, "source": "twse"}])
+        module._cache.update({"at": 0.0, "key": None, "data": None})
+        self.assertEqual(self.ma_pair("4916")[2], "2026-12-15")
+
+    def test_ma_recompute_skipped_when_adjust_event_in_gap(self) -> None:
+        """黑龍表最後一天（不含）到日K那天（含）之間這檔有還原事件：不補算；事件在黑龍表最後一天（含）以前＝已經還原進去了，照補。"""
+        import price_adjust
+
+        self.set_close("4916", "2026-12-16", 125.0)
+        self.assertEqual(self.ma_pair("4916")[2], "2026-12-16")
+        first = module.payload()
+        price_adjust.save_events([{"code": "4916", "date": "2026-12-16", "prevClose": 126.0, "refPrice": 125.0, "source": "twse"}])
+        second = module.payload()
+        self.assertIsNot(second, first)                                      # 事件表變了：快取重算
+        self.assertEqual(self.ma_pair("4916")[2], "2026-12-15")
+        self.assertEqual(self.ma_pair("4916")[:2], (round((126 / ((120 * 19 + 126) / 20) - 1) * 100, 1), round((126 / ((100 * 220 + 120 * 19 + 126) / 240) - 1) * 100, 1)))
+        with database.get_connection() as c:
+            c.execute("DELETE FROM price_adjust_events")
+        module._cache.update({"at": 0.0, "key": None, "data": None})
+        price_adjust.save_events([{"code": "4916", "date": "2026-12-15", "prevClose": 126.0, "refPrice": 125.0, "source": "twse"}])
+        self.assertEqual(self.ma_pair("4916")[2], "2026-12-16")
+        price_adjust.save_events([{"code": "2357", "date": "2026-12-16", "prevClose": 10.0, "refPrice": 9.0, "source": "twse"}])   # 別檔的事件不影響
+        module._cache.update({"at": 0.0, "key": None, "data": None})
+        self.assertEqual(self.ma_pair("4916")[2], "2026-12-16")
+
+    def test_ma_recompute_skipped_when_events_unreadable(self) -> None:
+        self.set_close("4916", "2026-12-16", 125.0)
+        with patch("price_adjust.load_events", side_effect=RuntimeError("壞了")):
+            self.assertEqual(self.ma_pair("4916")[2], "2026-12-15")
+
+    def test_ma_recompute_requires_adjacent_trading_days(self) -> None:
+        """黑龍表落後超過一個交易日（12-16 有別檔的日K、這檔黑龍表還在 12-15，日K到 12-17）→ 中間缺的那天不能略過，不補算。"""
+        self.set_close("4916", "2026-12-17", 125.0)
+        self.assertEqual(self.ma_pair("4916")[2], "2026-12-15")
+        with database.get_connection() as c:
+            c.execute("INSERT INTO heilong_daily (trade_date, stock_code, open, high, low, close, volume, score2) VALUES ('2026-12-16', '4916', 1, 1, 1, 126, 1000, 9)")
+        module._cache.update({"at": 0.0, "key": None, "data": None})
+        self.assertEqual(self.ma_pair("4916")[2], "2026-12-17")             # 黑龍表補到 12-16：兩天相鄰了
+
+    def test_ma_same_day_or_older_price_unchanged(self) -> None:
+        """日K跟黑龍表同一天（或日K更舊）：兩邊本來就是同一個基準日，原樣用黑龍表的數字。"""
+        with database.get_connection() as c:
+            c.execute("DELETE FROM bars_1d WHERE stock_code = '4916' AND bar_time = '2026-12-16'")
+        module._cache.update({"at": 0.0, "key": None, "data": None})
+        row, card = self.rows(module.payload())["4916"], module.card("4916")
+        self.assertEqual((card["closeDate"], row["maDate"], row["ma20Pct"]), ("2026-12-15", "2026-12-15", round((126 / ((120 * 19 + 126) / 20) - 1) * 100, 1)))
+        with database.get_connection() as c:
+            c.execute("DELETE FROM bars_1d WHERE stock_code = '4916' AND bar_time >= '2026-12-12'")
+        module._cache.update({"at": 0.0, "key": None, "data": None})
+        row, card = self.rows(module.payload())["4916"], module.card("4916")
+        self.assertEqual((card["closeDate"], row["maDate"], row["ma20Pct"]), ("2026-12-11", "2026-12-15", round((126 / ((120 * 19 + 126) / 20) - 1) * 100, 1)))
 
     def test_empty(self) -> None:
         with database.get_connection() as c:
