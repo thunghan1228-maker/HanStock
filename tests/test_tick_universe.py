@@ -15,7 +15,7 @@ def test_swap_lists_are_consistent():
     assert stock_groups.TICK_DROP_CODES <= industry, "要拿掉的必須原本就是族群股"
     assert not (stock_groups.TICK_ADD_CODES & industry), "要加的必須原本不在族群股裡"
     assert len(stock_groups.TICK_DROP_CODES) == 103
-    assert len(stock_groups.TICK_ADD_CODES) == 102
+    assert len(stock_groups.TICK_ADD_CODES) == 100   # 2026-12-19：仁大資訊 7767、資拓宏宇 6614 歸進資訊族（變成族群股），所以從 102 少兩檔；實際訂閱的總數不變
 
 
 def test_tick_scan_codes_fit_subscription_limit():
