@@ -245,15 +245,29 @@ def ts(day: str, hm: str) -> int:
     return int(datetime.fromisoformat(f"{day}T{hm}:00").replace(tzinfo=TW).timestamp() * 1000)
 
 
+class _FrozenDateTime(datetime):
+    """bb_intraday 的 prune() 會刪掉 10 天以前的訊號（用現在的日期算）。測試裡的資料日期是固定的（2026-12-08），
+    時鐘不凍結的話，日曆翻過 12/18 之後訊號一存進去就被刪掉，測試變成永遠失敗（還會讓 CI 紅燈、Railway 跳過部署）。
+    把 bb_intraday 看到的「現在」固定在測試資料那天收盤後。"""
+
+    @classmethod
+    def now(cls, tz=None):
+        base = datetime(2026, 12, 8, 13, 35, tzinfo=TW)
+        return base.astimezone(tz) if tz is not None else base.replace(tzinfo=None)
+
+
 class MonitorTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.db_patch = patch.object(database, "DATABASE_PATH", Path(self.tmp.name) / "test.db")
         self.db_patch.start()
+        self.clock_patch = patch.object(bi, "datetime", _FrozenDateTime)
+        self.clock_patch.start()
         initialize_database()
         bi._table_ready = False
 
     def tearDown(self):
+        self.clock_patch.stop()
         self.db_patch.stop()
         self.tmp.cleanup()
 
