@@ -195,6 +195,40 @@ class QuoteServiceStockTests(unittest.TestCase):
             self.service._reconnect_loop()
         wait.assert_called_once_with(timeout=60)
 
+    def _run_reconnect_without_ticks(self, ticks_expected, max_attempts=3):
+        # 每次都登入成功、重新訂閱完，但一直收不到成交（收盤後的樣子）
+        logins = []
+        def login():
+            logins.append(1)
+            self.service.state.logged_in = True
+        self.service.state.quote_connected = False
+        self.service.state.subscribed = False
+        self.service.state.error_message = None
+        with patch.object(self.service._shutdown_event, "wait", return_value=False), \
+             patch.object(self.service, "_initialize"), patch.object(self.service, "_login", side_effect=login), \
+             patch.object(self.service, "_activate_ca"), patch.object(self.service, "_setup_callbacks"), \
+             patch.object(self.service, "_resubscribe_stocks"), patch.object(module.time, "sleep"), \
+             patch.object(module, "MAX_RECONNECT_ATTEMPTS", max_attempts), \
+             patch.object(module, "_ticks_expected_now", return_value=ticks_expected):
+            self.service._reconnect_loop()
+        return len(logins)
+
+    def test_off_hours_reconnect_stops_after_one_good_login(self):
+        # 2026-12-20 例行檢查：收盤後等不到成交，原本一路重登到上限（10 次、約 29 分鐘）
+        self.assertEqual(self._run_reconnect_without_ticks(ticks_expected=False), 1)
+        self.assertNotIn("重連上限", str(self.service.state.error_message))
+        # 標成已連上：隔天開盤 reconnect_monitor 才會照「09:00 起 2 分鐘沒成交」判斷這條連線
+        self.assertTrue(self.service.state.quote_connected)
+
+    def test_intraday_reconnect_still_waits_for_ticks(self):
+        self.assertEqual(self._run_reconnect_without_ticks(ticks_expected=True), 3)
+        self.assertIn("重連上限", str(self.service.state.error_message))
+        self.assertFalse(self.service.state.quote_connected)
+
+    def test_ticks_expected_falls_back_to_intraday_when_unknown(self):
+        with patch.dict(sys.modules, {"reconnect_monitor": None}):
+            self.assertTrue(module._ticks_expected_now())
+
     def test_transient_p2p_recovery_forces_main_reconnect(self):
         calls = []
         self.service.state.quote_connected = True

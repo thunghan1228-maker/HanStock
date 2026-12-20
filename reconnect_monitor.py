@@ -17,8 +17,10 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time as dtime, timedelta, timezone
 from typing import Any, Optional
+
+from trading_days import is_trading_day
 
 logger = logging.getLogger("hanstock.reconnect_monitor")
 
@@ -30,6 +32,28 @@ STALE_THRESHOLD_SECONDS = 120
 HEALTH_CHECK_INTERVAL = 30
 # 事件日誌最大保留數
 MAX_EVENT_LOG = 200
+# 只在「應該一直有成交」的盤中判斷多久沒成交：交易日 09:00～13:25。
+# 13:30 以後、週末、休市日本來就沒有成交，不能當成斷線（2026-12-20 例行檢查：收盤後 13:32 起被誤判，
+# 登出、登入、重新訂閱連做 10 次，約 29 分鐘）。13:25～13:30 收盤集合競價只有試撮、也不判斷：
+# 萬一在這段誤判重連，13:30 的收盤價會收不到，比漏抓這 5 分鐘裡的斷線更糟。
+# intraday_large_order_collector 的看門狗也用這一套時段。
+TICK_SESSION_OPEN = dtime(9, 0)
+TICK_SESSION_STALE_END = dtime(13, 25)
+
+
+def tick_session_start(now: Optional[datetime] = None) -> Optional[float]:
+    """現在在盤中（交易日 09:00～13:25）就回今天 09:00 的 epoch 秒，盤外回 None。"""
+    now = (now or datetime.now(TW_TZ)).astimezone(TW_TZ)
+    if not is_trading_day(now.date()):
+        return None
+    if not (TICK_SESSION_OPEN <= now.time() < TICK_SESSION_STALE_END):
+        return None
+    return datetime.combine(now.date(), TICK_SESSION_OPEN, TW_TZ).timestamp()
+
+
+def ticks_expected_now(now: Optional[datetime] = None) -> bool:
+    """現在是不是應該一直收到成交（盤中）。盤外沒有成交是正常的。"""
+    return tick_session_start(now) is not None
 
 
 @dataclass
@@ -139,21 +163,35 @@ class ReconnectMonitor:
         """定期檢查 Shioaji 連線健康，必要時觸發重連。"""
         while not self._shutdown.wait(timeout=HEALTH_CHECK_INTERVAL):
             try:
-                from quote_service import get_quote_service
-                svc = get_quote_service()
-                health = svc.get_health()
-
-                age = health.get("quote_age_seconds")
-                if age is not None and age > STALE_THRESHOLD_SECONDS:
-                    if svc.state.quote_connected:
-                        self.log_event(
-                            "shioaji", "stale_detected",
-                            f"行情已 {age:.0f} 秒未更新，觸發重連"
-                        )
-                        svc.state.quote_connected = False
-                        svc._trigger_reconnect()
+                self.check_once()
             except Exception as exc:
                 logger.debug("[ReconnectMonitor] 健康檢查異常: %s", exc)
+
+    def check_once(self, now: Optional[datetime] = None) -> bool:
+        """檢查一次；盤中超過 STALE_THRESHOLD_SECONDS 沒有成交就觸發重連，回傳有沒有觸發。
+
+        盤外不判斷。盤中的「沒成交秒數」從今天 09:00 起算（昨天收盤到今天開盤那一段不算），
+        所以開盤後 2 分鐘還收不到任何成交才會重連。
+        """
+        from quote_service import get_quote_service
+
+        svc = get_quote_service()
+        now = (now or datetime.now(TW_TZ)).astimezone(TW_TZ)
+        session_start = tick_session_start(now)
+        if session_start is None:
+            return False
+        with svc.state._lock:
+            last = svc.state.last_quote_timestamp
+            connected = svc.state.quote_connected
+        if last is None or not connected:
+            return False
+        age = now.timestamp() - max(last, session_start)
+        if age <= STALE_THRESHOLD_SECONDS:
+            return False
+        self.log_event("shioaji", "stale_detected", f"盤中行情已 {age:.0f} 秒未更新，觸發重連")
+        svc.state.quote_connected = False
+        svc._trigger_reconnect()
+        return True
 
 
 # 全域單例

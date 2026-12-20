@@ -6,9 +6,10 @@ import logging
 import os
 import threading
 import time
-from datetime import datetime, time as dt_time, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 
 from intraday_large_order import get_intraday_large_order_monitor, refresh_intraday_large_order_candidates
+from reconnect_monitor import tick_session_start
 
 logger = logging.getLogger("hanstock.intraday_large_order_collector")
 POLL_SECONDS = max(5, int(os.getenv("HANSTOCK_INSTANT_LARGE_REFRESH_SECONDS", "15")))
@@ -25,20 +26,21 @@ _last_recovery_at = float("-inf")   # 還沒重連過（0.0 的話，剛開機 m
 
 
 def _market_session_open(now: datetime | None = None) -> bool:
-    current = (now or datetime.now(TW_TZ)).astimezone(TW_TZ)
-    if current.weekday() >= 5:
+    """可以判斷「斷流」的時段：交易日盤中（09:00～13:25，跟 reconnect_monitor 同一套），而且開盤已經超過 STALE_SECONDS。
+
+    2026-12-20 例行檢查：原本是平日 08:55～13:35、只看星期幾，收盤後 13:30 最後一筆成交過 90 秒（13:31～13:35）
+    一定被判成斷流，登出重登主連線、重建共享連線，正好撞上 13:35 起的回補；平日休市日也每 3 分鐘重登一次。
+    開盤那段：沒成交的秒數等於從今天 09:00 起算（昨天收盤到今天開盤那段不算）。"""
+    start = tick_session_start(now)
+    if start is None:
         return False
-    clock = current.time().replace(tzinfo=None)
-    return dt_time(8, 55) <= clock <= dt_time(13, 35)
+    current = (now or datetime.now(TW_TZ)).astimezone(TW_TZ)
+    return current.timestamp() - start > STALE_SECONDS
 
 
 def _ticks_expected(now: datetime | None = None) -> bool:
-    """候選還沒好時的看門狗時段：開盤後 09:02～13:30（避開 09:00 前沒有成交、收盤後不再有 Tick）。"""
-    current = (now or datetime.now(TW_TZ)).astimezone(TW_TZ)
-    if current.weekday() >= 5:
-        return False
-    clock = current.time().replace(tzinfo=None)
-    return dt_time(9, 2) <= clock <= dt_time(13, 30)
+    """候選還沒好時的看門狗時段：跟 _market_session_open 一樣（交易日開盤 STALE_SECONDS 後～13:25）。"""
+    return _market_session_open(now)
 
 
 def _recover_if_stock_ticks_stale(service, status: dict) -> dict:

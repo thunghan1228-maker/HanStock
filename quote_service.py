@@ -472,9 +472,24 @@ class QuoteService:
                 if not self.state.logged_in: continue
                 self._activate_ca(); self._setup_callbacks(); self._resubscribe_stocks(); time.sleep(10)
                 if self.state.quote_connected or self.state.subscribed: return
+                # 盤外（收盤後、週末、休市日）本來就不會有成交：登入、重新訂閱完就算連上，
+                # 不要因為等不到成交一直重登到 MAX_RECONNECT_ATTEMPTS 次（2026-12-20 例行檢查）
+                # 標成已連上：隔天開盤 reconnect_monitor 才會照「09:00 起 2 分鐘沒成交」判斷這條連線（它只看 quote_connected=True 的）
+                if not _ticks_expected_now():
+                    with self.state._lock: self.state.quote_connected=True
+                    return
             except Exception as exc:
                 self.state.error_message=f"重連失敗 ({attempt}/{MAX_RECONNECT_ATTEMPTS}): {exc}"; logger.error("[Shioaji] 重連嘗試 %d 失敗: %s",attempt,exc)
         if attempt>=MAX_RECONNECT_ATTEMPTS: self.state.error_message=f"已達重連上限 ({MAX_RECONNECT_ATTEMPTS} 次)，停止重連。"
+
+
+def _ticks_expected_now() -> bool:
+    """盤中（交易日 09:00～13:25）才應該一直有成交；判斷不了就當盤中（照原本要等到成交才算連上）。"""
+    try:
+        from reconnect_monitor import ticks_expected_now
+        return ticks_expected_now()
+    except Exception:  # noqa: BLE001
+        return True
 
 
 _service: Optional[QuoteService] = None
