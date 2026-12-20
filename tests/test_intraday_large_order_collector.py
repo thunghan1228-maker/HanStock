@@ -81,3 +81,55 @@ def test_prepared_path_unchanged():
 def test_grace_period_before_first_recovery():
     status, calls = run(FakeService(age=None), {"prepared": False}, elapsed=False)       # 剛開始等，還沒滿 90 秒
     assert calls == [] and status["watchdogState"] == "stale_waiting_candidates"
+
+
+# 2026-12-20 例行檢查：看門狗的時段跟 reconnect_monitor 一樣＝交易日 09:00～13:25；沒成交秒數從今天 09:00 起算。
+# 原本平日 08:55～13:35、只看星期幾：收盤後 13:31～13:35 一定判成斷流重登，平日休市日也一直重登。
+TW = module.TW_TZ
+
+
+def tw(*args):
+    return module.datetime(*args, tzinfo=TW)
+
+
+def test_after_close_and_closing_auction_are_not_watched():
+    for now in (tw(2026, 12, 21, 13, 25), tw(2026, 12, 21, 13, 31, 40), tw(2026, 12, 21, 13, 34, 40), tw(2026, 12, 21, 13, 35), tw(2026, 12, 21, 20, 0)):
+        assert not module._market_session_open(now), now
+        assert not module._ticks_expected(now), now
+    assert module._market_session_open(tw(2026, 12, 21, 13, 24, 59))
+
+
+def test_holiday_and_weekend_are_not_watched():
+    for now in (tw(2026, 12, 25, 10, 0), tw(2026, 12, 19, 10, 0), tw(2026, 12, 20, 10, 0), tw(2026, 9, 25, 10, 0)):
+        assert not module._market_session_open(now), now
+        assert not module._ticks_expected(now), now
+
+
+def test_open_grace_counts_from_nine():
+    assert not module._market_session_open(tw(2026, 12, 21, 8, 56))
+    assert not module._market_session_open(tw(2026, 12, 21, 9, 0, 30))
+    assert not module._market_session_open(tw(2026, 12, 21, 9, 0) + module.timedelta(seconds=module.STALE_SECONDS))
+    assert module._market_session_open(tw(2026, 12, 21, 9, 0) + module.timedelta(seconds=module.STALE_SECONDS + 1))
+    assert module._ticks_expected(tw(2026, 12, 21, 10, 0))
+
+
+def test_after_close_stale_ticks_do_not_trigger_recovery():
+    # 真的時段判斷（不 patch）：把「現在」固定在交易日 13:34:40、最後一筆成交是 13:30（4 分多鐘前）
+    fixed = tw(2026, 12, 21, 13, 34, 40)
+
+    class FixedDatetime(module.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed.astimezone(tz) if tz else fixed.replace(tzinfo=None)
+
+    import reconnect_monitor
+    monitor = FakeMonitor()
+    calls = []
+    quote = SimpleNamespace(trigger_stale_stock_recovery=lambda svc, reason: calls.append(reason) or True)
+    with patch.object(module, "datetime", FixedDatetime), patch.object(reconnect_monitor, "datetime", FixedDatetime), \
+            patch.object(module, "get_intraday_large_order_monitor", return_value=monitor), \
+            patch.object(stock_futures_service, "get_stock_futures_quote_service", return_value=quote):
+        module._recover_if_stock_ticks_stale(FakeService(age=280.0), {"prepared": True})
+        module._prepared_at -= module.STALE_SECONDS + 1
+        module._recover_if_stock_ticks_stale(FakeService(age=280.0), {"prepared": True})
+    assert calls == []
