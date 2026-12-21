@@ -17,6 +17,7 @@ from main_force_collector import start_main_force_collector
 from main_force_store import (
     latest_trade_date_with_data,
     load_daily_big_amounts,
+    load_daily_io_volumes,
     load_daily_main_force_net,
     load_main_force_bars,
     load_holder_timeline,
@@ -2498,11 +2499,18 @@ def get_daily_bars(
 
     每根日K會補上 mainNet（當天主力淨量），來源是主力副圖 5 分K依交易日
     彙總；主力副圖只保留最近約30個交易日，比這個範圍舊的日K會沒有 mainNet
-    （null），是保留政策造成的預期限制。"""
+    （null），是保留政策造成的預期限制。
+
+    ioBuy／ioSell／ioNet（張）：當天全部外盤、內盤、外盤減內盤（不分大小單），同樣來自主力副圖 5 分K，含 13:30 收盤撮合
+    （2026-12-21 使用者：後端存內外盤，要跟 XQ 萬紫千紅對數字）。寧可 null 也不給少算的：欄位上線前的舊日子、
+    存的 5 分K 不滿 54 根（重新部署停掉的那段、盤中才訂閱；冷門股某 5 分鐘沒成交也算）、有一根只收到一部分逐筆
+    （重新部署後、盤中才訂閱的第一根）三個都是 null，不是 0；詳見 main_force_store.load_daily_io_volumes。
+    還原日線（adjusted=1）不會調整這三個張數，跟 mainNet 一樣。"""
     code = _normalize_stock_code(stock_code)
     bars = load_daily_bars(code, limit=limit)
     daily_net = load_daily_main_force_net(code)
     big = load_daily_big_amounts(code)   # 老師版大戶（2026-10-23 使用者：日線副圖切「老師版」也要有統計）
+    io = load_daily_io_volumes(code)   # 全部外盤／內盤（2026-12-21 使用者：後端存內外盤）
     try:
         from stock_models import daily_extras
 
@@ -2520,6 +2528,10 @@ def get_daily_bars(
         bar["mainNet"] = daily_net.get(day)
         amounts, close = big.get(day), bar.get("close")
         bar["bigNet"] = round((amounts[0] - amounts[1]) / (float(close) * 1000), 1) if amounts and close else None   # 張：金額 ÷（收盤價 × 1000），跟前端分K 的換算一樣
+        io_day = io.get(day)
+        bar["ioBuy"] = io_day[0] if io_day else None
+        bar["ioSell"] = io_day[1] if io_day else None
+        bar["ioNet"] = io_day[0] - io_day[1] if io_day else None
     adjust_events: list[dict[str, Any]] = []
     if adjusted:
         from daily_bars_store import adjust_daily_bar_dicts

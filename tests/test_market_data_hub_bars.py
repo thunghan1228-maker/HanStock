@@ -274,5 +274,48 @@ class MarketDataHubBarFlushTests(unittest.TestCase):
         thread_cls.assert_called_once()
 
 
+class IoPartialFirstBarTests(unittest.TestCase):
+    """2026-12-21 使用者（後端存內外盤）：重新部署後、盤中才訂閱的第一根 K 棒只收到後半段逐筆，內外盤會少算；
+    Hub 要記下那根起點，落盤時標成不完整。開盤前就在收（有試撮）、或那筆就是當天第一筆成交的，第一根是完整的。"""
+
+    def test_first_bar_after_mid_session_start_is_partial(self):
+        hub = MarketDataHub()
+        hub.on_stock_tick(tick("9101", 50.0, 3, 10, 2, 35, tick_type=1))
+        hub.on_stock_tick(tick("9101", 50.5, 2, 10, 3, 5, tick_type=2))
+        self.assertEqual(hub.io_partial_bar_ts("9101", "1m"), _ms(10, 2))
+        self.assertEqual(hub.io_partial_bar_ts("9101", "5m"), _ms(10, 0))
+        self.assertIsNone(hub.io_partial_bar_ts("9101", "1d"))
+        self.assertIsNone(hub.io_partial_bar_ts("9202", "5m"))            # 沒收過的股票
+        # 給圖表的即時 K 棒照舊，沒有多出標記
+        self.assertNotIn("io_partial", hub.get_live_bars("9101")[0])
+
+    def test_ticks_seen_before_the_bar_make_the_first_bar_complete(self):
+        hub = MarketDataHub()
+        hub.on_stock_tick(tick("9101", 50.0, 10, 8, 59, 50, simtrade=True))   # 開盤前試撮：那時就已經在收了
+        hub.on_stock_tick(tick("9101", 50.0, 40, 9, 0, 0, tick_type=1))
+        self.assertIsNone(hub.io_partial_bar_ts("9101", "1m"))
+        self.assertIsNone(hub.io_partial_bar_ts("9101", "5m"))
+
+    def test_first_trade_of_the_day_is_complete_even_without_earlier_ticks(self):
+        hub = MarketDataHub()
+        first = tick("9101", 50.0, 40, 9, 0, 0, tick_type=1)
+        first["total_volume"] = 40                                        # 累計量＝這筆量：當天第一筆成交
+        hub.on_stock_tick(first)
+        self.assertIsNone(hub.io_partial_bar_ts("9101", "5m"))
+        later = tick("9202", 30.0, 5, 9, 3, 0, tick_type=2)
+        later["total_volume"] = 900                                       # 前面已經成交 895 張，沒收到
+        hub.on_stock_tick(later)
+        self.assertEqual(hub.io_partial_bar_ts("9202", "1m"), _ms(9, 3))
+        self.assertEqual(hub.io_partial_bar_ts("9202", "5m"), _ms(9, 0))
+
+    def test_only_the_first_bar_is_marked_and_minute_boundary_follows_first_seen(self):
+        hub = MarketDataHub()
+        hub.on_stock_tick(tick("9101", 50.0, 1, 10, 1, 30, simtrade=False, intraday_odd=True))   # 零股：不進 K 棒，但代表已經在收
+        hub.on_stock_tick(tick("9101", 50.0, 3, 10, 2, 10, tick_type=1))
+        hub.on_stock_tick(tick("9101", 50.2, 3, 10, 6, 0, tick_type=1))
+        self.assertIsNone(hub.io_partial_bar_ts("9101", "1m"))            # 10:02 那根開始前就收到 10:01:30 的 tick
+        self.assertEqual(hub.io_partial_bar_ts("9101", "5m"), _ms(10, 0))  # 10:00 那根開始後才收到第一筆
+
+
 if __name__ == "__main__":
     unittest.main()

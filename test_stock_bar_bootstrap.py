@@ -523,5 +523,108 @@ class SafeBarTotalAmountTests(unittest.TestCase):
         self.assertEqual(bar["total_amount"], 0)
 
 
+class CloseMatchApi(FakeApi):
+    """尾盤：13:20、13:25 兩根 1 分K（13:25 那根是假設的分盤撮合），13:30 收盤撮合 400 張。"""
+
+    def kbars(self, *, contract, start: str, end: str):
+        closes = [datetime(2026, 8, 7, 13, minute, tzinfo=TW_TZ) for minute in (21, 26, 31)]
+        return {"ts": closes, "Open": [50, 50, 50], "High": [51, 51, 51], "Low": [49, 49, 49],
+                "Close": [50, 50, 50], "Volume": [5, 6, 400]}
+
+    def ticks(self, *, contract, date: str, **_kwargs):
+        return {
+            "ts": [datetime(2026, 8, 7, 13, 20, 10, tzinfo=TW_TZ), datetime(2026, 8, 7, 13, 25, 0, tzinfo=TW_TZ),
+                   datetime(2026, 8, 7, 13, 30, 0, tzinfo=TW_TZ)],
+            "close": [50, 50, 50], "volume": [5, 6, 400], "tick_type": [1, 2, 1], "simtrade": [0, 0, 0],
+        }
+
+
+class MainForceSaveIoTests(unittest.TestCase):
+    """2026-12-21 使用者（後端存內外盤）：寫進 main_force_bars 的那份內外盤——歷史有的那根用歷史的（不讓剛訂閱、
+    只收到後半根的即時那根蓋掉）、即時第一根只收到一部分的標成不完整、5 分K 13:25 那根含 13:30 收盤撮合；
+    回給圖表的 K 棒不變。"""
+
+    def setUp(self) -> None:
+        clear_stock_bar_bootstrap_cache()
+        self.service = FakeService()
+        self.service._resolve_stock_contract = lambda code: object()
+        self.hub = FakeHub()
+        self.saved: dict[str, list[dict]] = {}
+
+    def _record(self, code, interval, bars):
+        self.saved[interval] = list(bars)
+        return len(self.saved[interval])
+
+    @staticmethod
+    def _live(minute: int, buy: int, sell: int) -> dict:
+        return {"ts": ts(2026, 8, 7, 9, minute), "open": 100, "high": 100, "low": 100, "close": 100, "volume": buy + sell,
+                "tick_count": 1, "buy_volume": buy, "sell_volume": sell, "neutral_volume": 0, "main_force_available": True}
+
+    def test_history_io_wins_in_saved_copy_and_live_partial_bar_is_marked(self):
+        self.hub.live_1m = {"9101": [self._live(0, 3, 0), self._live(6, 7, 5)]}   # 09:00 那根：剛訂閱只收到 3 張
+        self.hub.io_partial_bar_ts = lambda code, interval: ts(2026, 8, 7, 9, 6) if interval == "1m" else None
+        with patch("main_force_store.save_main_force_bars", side_effect=self._record):
+            result = get_resilient_stock_bars("9101", "1m", service=self.service, hub=self.hub,
+                                              now_ms=ts(2026, 8, 7, 9, 7))
+        client = {bar["ts"]: bar for bar in result["bars"]}
+        saved = {bar["ts"]: bar for bar in self.saved["1m"]}
+        first, last = ts(2026, 8, 7, 9, 0), ts(2026, 8, 7, 9, 6)
+        self.assertEqual((client[first]["buy_volume"], client[first]["sell_volume"]), (3, 0))   # 給圖表的照舊是即時蓋歷史
+        self.assertEqual((saved[first]["buy_volume"], saved[first]["sell_volume"], saved[first]["neutral_volume"]), (25, 30, 0))
+        self.assertNotIn("io_partial", saved[first])
+        self.assertTrue(saved[last]["io_partial"])                         # 歷史還沒有、即時又只收到一部分的那根
+        self.assertNotIn("io_partial", client[last])
+        self.assertEqual(saved[first]["main_buy_volume"], client[first]["main_buy_volume"])   # 主力欄位跟以前一樣
+
+    def test_partial_mark_is_ignored_when_history_has_that_bar(self):
+        self.hub.live_1m = {"9101": [self._live(0, 3, 0)]}
+        self.hub.io_partial_bar_ts = lambda code, interval: ts(2026, 8, 7, 9, 0)
+        with patch("main_force_store.save_main_force_bars", side_effect=self._record):
+            get_resilient_stock_bars("9101", "1m", service=self.service, hub=self.hub, now_ms=ts(2026, 8, 7, 9, 7))
+        saved = {bar["ts"]: bar for bar in self.saved["1m"]}
+        self.assertNotIn("io_partial", saved[ts(2026, 8, 7, 9, 0)])
+        self.assertEqual(saved[ts(2026, 8, 7, 9, 0)]["buy_volume"], 25)
+
+    def test_backfill_adds_close_match_io_to_last_five_minute_bar_only_when_saving(self):
+        from stock_bar_bootstrap import _history_cache, backfill_main_force_date
+
+        self.service.api = CloseMatchApi()
+        with patch("main_force_store.save_main_force_bars", side_effect=self._record):
+            result = backfill_main_force_date("9101", "2026-08-07", service=self.service, now_ms=ts(2026, 8, 7, 13, 40))
+        self.assertTrue(result["main_force_ok"])
+        saved = {bar["ts"]: bar for bar in self.saved["5m"]}
+        last = saved[ts(2026, 8, 7, 13, 25)]
+        self.assertEqual((last["buy_volume"], last["sell_volume"], last["neutral_volume"]), (400, 6, 0))
+        self.assertEqual((saved[ts(2026, 8, 7, 13, 20)]["buy_volume"], saved[ts(2026, 8, 7, 13, 20)]["sell_volume"]), (5, 0))
+        # 快取（也是給圖表的歷史）那根不動；1 分K 不存 13:30，也不加
+        cached = {bar["ts"]: bar for bar in _history_cache.get("9101").bars_5m}
+        self.assertEqual((cached[ts(2026, 8, 7, 13, 25)]["buy_volume"], cached[ts(2026, 8, 7, 13, 25)]["sell_volume"]), (0, 6))
+        self.assertEqual([(bar["buy_volume"], bar["sell_volume"]) for bar in self.saved["1m"]], [(5, 0), (0, 6)])
+
+
+class StoredTodayBarsIoTests(unittest.TestCase):
+    """2026-12-21 使用者（後端存內外盤）：main_force_bars 讀回來會多帶 buy_volume／sell_volume／neutral_volume，
+    資料庫備援的今天 5 分K 只併主力欄位，給圖表的 K 棒內容維持原樣。"""
+
+    def test_stored_bars_merge_main_force_fields_but_not_io(self) -> None:
+        from stock_bar_bootstrap import _stored_today_bars_5m
+
+        bar_ts = ts(2026, 8, 7, 9, 0)
+        stored = [{"ts": bar_ts, "open": 50.0, "high": 51.0, "low": 49.5, "close": 50.5, "volume": 900}]
+        force = [{
+            "trade_date": "2026-08-07", "ts": bar_ts, "main_buy_volume": 40, "main_sell_volume": 10,
+            "main_net_volume": 30, "main_force_available": True,
+            "buy_volume": 600, "sell_volume": 280, "neutral_volume": 20,
+        }]
+        with patch("stock_bars_5m_store.load_stock_bars_5m_on", return_value=stored), \
+                patch("main_force_store.load_main_force_bars", return_value=force):
+            rows = _stored_today_bars_5m("9101", "2026-08-07")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["main_net_volume"], 30)
+        self.assertTrue(rows[0]["main_force_available"])
+        for key in ("buy_volume", "sell_volume", "neutral_volume", "trade_date"):
+            self.assertNotIn(key, rows[0])
+
+
 if __name__ == "__main__":
     unittest.main()
