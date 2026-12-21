@@ -4,6 +4,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import database
+import main_force_store
 from main_force_collector import collect_once
 from main_force_store import (
     classify_holder_strength,
@@ -11,6 +12,7 @@ from main_force_store import (
     latest_trade_date_with_data,
     list_tracked_stock_codes,
     load_daily_big_amounts,
+    load_daily_io_volumes,
     load_daily_main_force_net,
     load_daily_main_force_net_amount,
     load_holder_timeline,
@@ -25,6 +27,15 @@ from main_force_store import (
 from otc_index import taipei_trade_date
 
 BASE_TS = 1_786_413_600_000  # 2026-08-11 10:00:00+08:00（盤中連續交易時段內）
+DAY_OPEN_TS = BASE_TS - 3_600_000  # 2026-08-11 09:00:00+08:00
+
+
+def full_day_5m(open_ts, buy=10, sell=5, neutral=1, **extra):
+    """一整天 54 根 5 分K（09:00～13:25 起始），每根都有內外盤；extra 直接併進每一根。"""
+    return [{
+        "ts": open_ts + index * 300_000, "main_force_available": True,
+        "buy_volume": buy, "sell_volume": sell, "neutral_volume": neutral, **extra,
+    } for index in range(54)]
 
 
 class HolderStrengthComputationTests(unittest.TestCase):
@@ -162,7 +173,7 @@ class MainForceStoreTests(unittest.TestCase):
         self.assertEqual(result, {"stockCount": 2, "saved1m": 2, "saved5m": 2})
         self.assertEqual(main_force_storage_status()["barCount"], 4)
 
-    def test_collector_only_rewrites_latest_two_bars(self):
+    def test_collector_only_rewrites_latest_bars(self):
         bars = [{
             "ts": BASE_TS + offset * 60_000,
             "main_buy_volume": offset + 1,
@@ -182,8 +193,37 @@ class MainForceStoreTests(unittest.TestCase):
                 return bars
 
         result = collect_once(service=Service(), hub=Hub())
-        self.assertEqual(result, {"stockCount": 1, "saved1m": 2, "saved5m": 2})
-        self.assertEqual(len(load_main_force_bars("2330", "1m")), 2)
+        # 5 分K 寫最後兩根；1 分K 多寫一根（2026-12-21：一輪超過 60 秒時，上上一分鐘最後幾秒才不會漏寫）
+        self.assertEqual(result, {"stockCount": 1, "saved1m": 3, "saved5m": 2})
+        self.assertEqual([row["ts"] for row in load_main_force_bars("2330", "1m")], [bar["ts"] for bar in bars[-3:]])
+
+    def test_collector_marks_partial_first_bar_from_hub(self):
+        # 2026-12-21 使用者（後端存內外盤）：重新部署後 Hub 的第一根只收到後半段 → 落盤時標成不完整，蓋掉重啟前存的半根
+        bars_1m = [{"ts": BASE_TS + offset * 60_000, "main_force_available": True, "main_buy_volume": 1,
+                    "buy_volume": 4, "sell_volume": 2, "neutral_volume": 0} for offset in range(2)]
+        bars_5m = [{"ts": BASE_TS, "main_force_available": True, "main_buy_volume": 1,
+                    "buy_volume": 8, "sell_volume": 3, "neutral_volume": 0}]
+        save_main_force_bars("9101", "5m", [{**bars_5m[0], "buy_volume": 50, "sell_volume": 40}])   # 重啟前存的那半根
+
+        class Service:
+            def get_active_stock_codes(self):
+                return ["9101"]
+
+        class Hub:
+            def get_live_bars_1m(self, code):
+                return bars_1m
+
+            def get_live_bars(self, code):
+                return bars_5m
+
+            def io_partial_bar_ts(self, code, interval):
+                return BASE_TS
+
+        collect_once(service=Service(), hub=Hub())
+        self.assertEqual(self._io_columns("9101", "1m"), [(BASE_TS, 0, 0, 0, -1), (BASE_TS + 60_000, 4, 2, 0, 1)])
+        self.assertEqual(self._io_columns("9101", "5m"), [(BASE_TS, 50, 40, 0, -1)])
+        self.assertNotIn("io_partial", bars_1m[0])                               # Hub 給的即時 K 棒不被改到
+        self.assertNotIn("buy_volume", load_main_force_bars("9101", "5m", days=400)[0])
 
     def test_ranking_orders_by_absolute_net_volume_desc(self):
         base_ts = BASE_TS
@@ -469,6 +509,219 @@ class MainForceStoreTests(unittest.TestCase):
         self.assertEqual(bars[d1]["mainNet"], 25)                                 # 單筆 20 張版（原本就有）
         self.assertEqual(bars[d1]["bigNet"], round((7_000_000 - 1_500_000) / (100.0 * 1000), 1))   # 老師版：金額 ÷（收盤價 × 1000）＝ 55.0 張
         self.assertIsNone(bars["2026-08-12"]["bigNet"])                           # 沒有老師版資料的日子是 None，不是 0
+
+    def _io_columns(self, code, interval="5m"):
+        with database.get_connection() as connection:
+            return [tuple(row) for row in connection.execute(
+                "SELECT bar_ts, buy_volume, sell_volume, neutral_volume, io_available FROM main_force_bars "
+                "WHERE stock_code = ? AND interval = ? ORDER BY bar_ts", (code, interval)).fetchall()]
+
+    def test_io_volumes_round_trip(self):
+        """2026-12-21 使用者：後端存內外盤——每根 K 的全部外盤／內盤／中性量存進去、讀得回來。"""
+        save_main_force_bars("9101", "5m", [{
+            "ts": BASE_TS, "main_force_available": True, "main_buy_volume": 30, "main_sell_volume": 10,
+            "buy_volume": 820, "sell_volume": 640, "neutral_volume": 15,
+        }])
+        rows = load_main_force_bars("9101", "5m", days=400)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["buy_volume"], rows[0]["sell_volume"], rows[0]["neutral_volume"]), (820, 640, 15))
+        self.assertEqual(rows[0]["main_net_volume"], 20)                     # 主力欄位照舊
+        self.assertEqual(self._io_columns("9101"), [(BASE_TS, 820, 640, 15, 1)])
+
+    def test_bar_without_io_keys_loads_without_io_and_is_not_available(self):
+        # 沒有內外盤欄位（或只有外盤沒有內盤）的 K 棒：存成 io_available=0，讀回來不給內外盤鍵，不能當成真的 0
+        # 內外盤數字壞掉：主力欄位照存，只當這根沒有內外盤
+        saved = save_main_force_bars("9101", "5m", [
+            {"ts": BASE_TS, "main_force_available": True, "main_buy_volume": 3, "main_sell_volume": 1},
+            {"ts": BASE_TS + 300_000, "main_force_available": True, "buy_volume": 50},
+            {"ts": BASE_TS + 600_000, "main_force_available": True, "main_buy_volume": 4, "buy_volume": "x", "sell_volume": 5},
+            {"ts": BASE_TS + 900_000, "main_force_available": True, "sell_volume": 40},   # 只有內盤沒有外盤：一樣當沒有
+        ])
+        self.assertEqual(saved, 4)
+        rows = load_main_force_bars("9101", "5m", days=400)
+        self.assertEqual(len(rows), 4)
+        self.assertEqual(rows[2]["main_buy_volume"], 4)
+        for row in rows:
+            for key in ("buy_volume", "sell_volume", "neutral_volume"):
+                self.assertNotIn(key, row)
+        self.assertEqual([r[1:] for r in self._io_columns("9101")], [(0, 0, 0, 0)] * 4)
+
+    def test_upsert_without_io_keys_keeps_earlier_io(self):
+        save_main_force_bars("9101", "5m", [{
+            "ts": BASE_TS, "main_force_available": True, "main_buy_volume": 5, "main_sell_volume": 0,
+            "buy_volume": 300, "sell_volume": 200, "neutral_volume": 4,
+        }])
+        # 同一根再寫一次但沒有內外盤欄位：主力欄位照常更新，內外盤保留先前存的
+        save_main_force_bars("9101", "5m", [{
+            "ts": BASE_TS, "main_force_available": True, "main_buy_volume": 9, "main_sell_volume": 2,
+        }])
+        rows = load_main_force_bars("9101", "5m", days=400)
+        self.assertEqual(rows[0]["main_net_volume"], 7)
+        self.assertEqual((rows[0]["buy_volume"], rows[0]["sell_volume"], rows[0]["neutral_volume"]), (300, 200, 4))
+        self.assertEqual(self._io_columns("9101"), [(BASE_TS, 300, 200, 4, 1)])
+
+    def test_upsert_with_io_overwrites_earlier_io(self):
+        save_main_force_bars("9101", "1m", [{
+            "ts": BASE_TS, "main_force_available": True, "buy_volume": 10, "sell_volume": 5, "neutral_volume": 1,
+        }])
+        save_main_force_bars("9101", "1m", [{
+            "ts": BASE_TS, "main_force_available": True, "buy_volume": 25, "sell_volume": 12,
+        }])
+        rows = load_main_force_bars("9101", "1m", days=400)
+        self.assertEqual((rows[0]["buy_volume"], rows[0]["sell_volume"], rows[0]["neutral_volume"]), (25, 12, 0))
+        # 先沒有、後來有：io_available 變 1
+        save_main_force_bars("9202", "1m", [{"ts": BASE_TS, "main_force_available": True}])
+        save_main_force_bars("9202", "1m", [{"ts": BASE_TS, "main_force_available": True, "buy_volume": 7, "sell_volume": 8}])
+        self.assertEqual(self._io_columns("9202", "1m"), [(BASE_TS, 7, 8, 0, 1)])
+
+    def test_load_daily_io_volumes_only_full_days_with_io_data(self):
+        days = [DAY_OPEN_TS + 86_400_000 * offset for offset in (0, 1, 2, 3, 6)]
+        d1, d2, d3, d4, d5 = (taipei_trade_date(ts) for ts in days)
+        # d1：一整天 54 根都有內外盤 → 加總（第一根量不一樣，確認是真的加總）
+        bars = full_day_5m(days[0], buy=10, sell=5)
+        bars[0] = {**bars[0], "buy_volume": 100, "sell_volume": 40}
+        save_main_force_bars("9101", "5m", bars)
+        # d2：54 根但有一根沒有內外盤欄位（欄位上線前寫的）→ 不給
+        bars = full_day_5m(days[1])
+        del bars[10]["buy_volume"]
+        save_main_force_bars("9101", "5m", bars)
+        # d3：只存了 11:00 以後（盤中才訂閱、或重新部署停掉前面那段）：每根都有內外盤，但根數不滿 → 不給
+        save_main_force_bars("9101", "5m", full_day_5m(days[2])[24:])
+        # d4：中間少一根（重新部署停掉一整根）→ 不給
+        save_main_force_bars("9101", "5m", full_day_5m(days[3])[:30] + full_day_5m(days[3])[31:])
+        # d5：54 根都在，但重新部署後的第一根只收到一部分 → 不給
+        bars = full_day_5m(days[4])
+        bars[20] = {**bars[20], "io_partial": True}
+        save_main_force_bars("9101", "5m", bars)
+
+        result = load_daily_io_volumes("9101")
+
+        self.assertEqual(result, {d1: (10 * 53 + 100, 5 * 53 + 40)})
+        for day in (d2, d3, d4, d5):
+            self.assertNotIn(day, result)
+        self.assertEqual(load_daily_io_volumes("9101", interval="1m"), {})
+        self.assertEqual(load_daily_io_volumes("9999"), {})
+        with self.assertRaises(ValueError):
+            load_daily_io_volumes("9101", interval="1d")
+
+    def test_load_daily_io_volumes_one_minute_needs_270_bars(self):
+        bars = [{"ts": DAY_OPEN_TS + index * 60_000, "main_force_available": True, "buy_volume": 2, "sell_volume": 1}
+                for index in range(270)]   # 09:00～13:29
+        save_main_force_bars("9101", "1m", bars[:-1])
+        self.assertEqual(load_daily_io_volumes("9101", interval="1m"), {})
+        save_main_force_bars("9101", "1m", bars[-1:])
+        self.assertEqual(load_daily_io_volumes("9101", interval="1m"), {taipei_trade_date(BASE_TS): (540, 270)})
+
+    def test_partial_bar_hides_io_until_complete_data_overwrites_it(self):
+        # 2026-12-21 使用者（後端存內外盤）：重新部署後第一根只收到後半段逐筆 → 蓋掉重啟前存的半根、標成不完整
+        save_main_force_bars("9101", "5m", [{
+            "ts": BASE_TS, "main_force_available": True, "main_buy_volume": 5, "buy_volume": 300, "sell_volume": 200,
+        }])
+        save_main_force_bars("9101", "5m", [{
+            "ts": BASE_TS, "main_force_available": True, "main_buy_volume": 7, "buy_volume": 40, "sell_volume": 10,
+            "io_partial": True,
+        }])
+        rows = load_main_force_bars("9101", "5m", days=400)
+        self.assertEqual(rows[0]["main_buy_volume"], 7)                     # 主力欄位照舊更新
+        for key in ("buy_volume", "sell_volume", "neutral_volume"):
+            self.assertNotIn(key, rows[0])
+        self.assertEqual(self._io_columns("9101")[0][4], -1)
+        # 之後沒有內外盤欄位的寫入：維持不完整
+        save_main_force_bars("9101", "5m", [{"ts": BASE_TS, "main_force_available": True, "main_buy_volume": 8}])
+        self.assertEqual(self._io_columns("9101")[0][4], -1)
+        # 歷史逐筆（整根完整）再寫一次：恢復
+        save_main_force_bars("9101", "5m", [{
+            "ts": BASE_TS, "main_force_available": True, "buy_volume": 320, "sell_volume": 210, "neutral_volume": 3,
+        }])
+        self.assertEqual(self._io_columns("9101"), [(BASE_TS, 320, 210, 3, 1)])
+        # 沒有先前資料就直接是不完整的：存成 -1、數字 0
+        save_main_force_bars("9202", "5m", [{"ts": BASE_TS, "main_force_available": True, "buy_volume": 9, "sell_volume": 9,
+                                             "io_partial": True}])
+        self.assertEqual(self._io_columns("9202"), [(BASE_TS, 0, 0, 0, -1)])
+        self.assertNotIn("buy_volume", load_main_force_bars("9202", "5m", days=400)[0])
+
+    def test_mark_io_partial_marks_only_that_bar_without_touching_input(self):
+        bars = [{"ts": BASE_TS, "buy_volume": 1}, {"ts": BASE_TS + 300_000, "buy_volume": 2}]
+        marked = main_force_store.mark_io_partial(bars, BASE_TS + 300_000)
+        self.assertEqual(marked, [bars[0], {"ts": BASE_TS + 300_000, "buy_volume": 2, "io_partial": True}])
+        self.assertNotIn("io_partial", bars[1])
+        for partial_ts in (None, True, "x"):
+            self.assertEqual(main_force_store.mark_io_partial(bars, partial_ts), bars)
+
+    def test_old_schema_table_gets_io_columns_and_old_rows_load_without_io(self):
+        # 線上資料庫是這欄位上線前建的表：_ensure_table 要用 ALTER TABLE 補欄位，舊列讀回來沒有內外盤鍵
+        with database.get_connection() as connection:
+            connection.executescript(
+                """
+                CREATE TABLE main_force_bars (
+                    stock_code TEXT NOT NULL, trade_date TEXT NOT NULL, interval TEXT NOT NULL, bar_ts INTEGER NOT NULL,
+                    main_buy_volume INTEGER NOT NULL DEFAULT 0, main_sell_volume INTEGER NOT NULL DEFAULT 0,
+                    main_net_volume INTEGER NOT NULL DEFAULT 0, main_buy_amount REAL NOT NULL DEFAULT 0,
+                    main_sell_amount REAL NOT NULL DEFAULT 0, main_net_amount REAL NOT NULL DEFAULT 0,
+                    main_tick_count INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL,
+                    total_amount REAL NOT NULL DEFAULT 0, big_buy_amount REAL NOT NULL DEFAULT 0,
+                    big_sell_amount REAL NOT NULL DEFAULT 0, big_available INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (stock_code, interval, bar_ts)
+                );
+                """
+            )
+            connection.execute(
+                """INSERT INTO main_force_bars (stock_code, trade_date, interval, bar_ts, main_buy_volume, main_sell_volume,
+                       main_net_volume, updated_at) VALUES ('9101', ?, '5m', ?, 12, 2, 10, '2026-08-11T10:05:00+08:00')""",
+                (taipei_trade_date(BASE_TS), BASE_TS),
+            )
+        with patch.object(main_force_store, "_table_ready_path", None):
+            rows = load_main_force_bars("9101", "5m", days=400)
+            with database.get_connection() as connection:
+                columns = {str(row["name"]) for row in connection.execute("PRAGMA table_info(main_force_bars)").fetchall()}
+            self.assertTrue({"buy_volume", "sell_volume", "neutral_volume", "io_available"} <= columns)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["main_net_volume"], 10)
+            self.assertNotIn("buy_volume", rows[0])
+            self.assertEqual(self._io_columns("9101"), [(BASE_TS, 0, 0, 0, 0)])
+            self.assertEqual(load_daily_io_volumes("9101"), {})
+            # 補完欄位後，新資料照常寫進去；舊那根沒內外盤，所以那天仍然不給日彙總
+            save_main_force_bars("9101", "5m", [{
+                "ts": BASE_TS + 300_000, "main_force_available": True, "buy_volume": 9, "sell_volume": 4,
+            }])
+            rows = load_main_force_bars("9101", "5m", days=400)
+            self.assertEqual([("buy_volume" in r) for r in rows], [False, True])
+            self.assertEqual(load_daily_io_volumes("9101"), {})
+
+    def test_daily_bars_endpoint_carries_io_net(self):
+        from fastapi.testclient import TestClient
+
+        import persistent_app
+
+        d1 = taipei_trade_date(BASE_TS)
+        d2 = taipei_trade_date(DAY_OPEN_TS + 86_400_000)
+        bars = full_day_5m(DAY_OPEN_TS, buy=10, sell=8, main_buy_volume=1, main_sell_volume=0)
+        bars[0] = {**bars[0], "main_buy_volume": 30, "main_sell_volume": 10, "buy_volume": 500, "sell_volume": 320}
+        save_main_force_bars("9101", "5m", bars)
+        # d2：只存了半天（每根都有內外盤），不能給少算的數字
+        save_main_force_bars("9101", "5m", full_day_5m(DAY_OPEN_TS + 86_400_000)[27:])
+        with database.get_connection() as connection:
+            for day, close in ((d1, 100.0), (d2, 101.0), ("2026-08-13", 102.0)):
+                connection.execute("INSERT INTO bars_1d (stock_code, bar_time, open, high, low, close, volume) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                   ("9101", day + "T00:00:00+00:00", close, close, close, close, 1000))
+        client = TestClient(persistent_app.app)
+        bars = {b["ts"][:10]: b for b in client.get("/api/hub/bars1d/9101").json()["bars"]}
+        self.assertEqual((bars[d1]["ioBuy"], bars[d1]["ioSell"], bars[d1]["ioNet"]), (1030, 744, 286))
+        self.assertEqual(bars[d1]["mainNet"], 20 + 53)                             # 原本的欄位不受影響
+        self.assertIsNone(bars[d1]["bigNet"])
+        for day in (d2, "2026-08-13"):
+            for key in ("ioBuy", "ioSell", "ioNet"):
+                self.assertIsNone(bars[day][key])                                  # 半天、沒有內外盤資料的日子是 None，不是 0
+
+        # 還原日線（adjusted=1）：開高低收量照還原，內外盤張數原樣帶過去（跟 mainNet 一樣不調整）
+        with patch("price_adjust.load_events", return_value={"9101": [("2026-08-12", 0.5)]}), \
+                patch("dividend_adjust.load_events", return_value={}):
+            data = client.get("/api/hub/bars1d/9101?adjusted=1").json()
+        adjusted = {b["ts"][:10]: b for b in data["bars"]}
+        self.assertTrue(data["adjusted"])
+        self.assertEqual(adjusted[d1]["close"], 50.0)
+        self.assertEqual((adjusted[d1]["ioBuy"], adjusted[d1]["ioSell"], adjusted[d1]["ioNet"]), (1030, 744, 286))
+        self.assertIsNone(adjusted[d2]["ioNet"])
 
     def test_load_daily_main_force_net_amount_empty_for_untracked_code(self):
         self.assertEqual(load_daily_main_force_net_amount("9999"), {})

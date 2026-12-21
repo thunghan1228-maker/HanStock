@@ -420,6 +420,11 @@ class MarketDataHub:
         # 台指期使用獨立 aggregator，避免與同名股票代號或股票盤別混在一起。
         self.futures_bars_1m = BarAggregator(BAR_INTERVAL_1M_MS, "futures-1m", track_big=False)
         self.futures_bars = BarAggregator(BAR_INTERVAL_5M_MS, "futures-5m", track_big=False)
+        # 2026-12-21 使用者（後端存內外盤）：這個程序今天第一根 K 棒的內外盤是不是只收到一部分，見 _note_io_coverage。
+        # code → (台北日序號, 這個程序今天第一次收到這檔任何 tick 的時間)
+        self._first_tick_seen: dict[str, tuple[int, int]] = {}
+        # code → (台北日序號, 1 分K 只收到一部分的那根起點或 None, 5 分K 同)
+        self._io_partial_starts: dict[str, tuple[int, Optional[int], Optional[int]]] = {}
         # WebSocket subscribers: set of asyncio.Queue (one per connected client)
         self._ws_subscribers: set[asyncio.Queue] = set()
         self._ws_lock = threading.Lock()
@@ -501,6 +506,7 @@ class MarketDataHub:
         close_ms = _close_match_ms(tick_ts_ms) if is_close_tick else 0
         ts_1m = close_ms if is_close_tick else tick_ts_ms
         ts_5m = close_ms - 1 if is_close_tick else tick_ts_ms
+        self._note_io_coverage(code, tick_ts_ms, is_regular_tick or is_close_tick, ts_1m, ts_5m, volume, total_volume)
 
         # 更新 1 分 K Aggregator
         completed_bar_1m = (
@@ -695,6 +701,40 @@ class MarketDataHub:
                 r["hub_age_seconds"] = round(now - ts, 1) if ts else None
                 result[code] = r
             return result
+
+    def _note_io_coverage(
+        self, code: str, tick_ts_ms: int, formal: bool, ts_1m: int, ts_5m: int, volume: Any, total_volume: Any,
+    ) -> None:
+        """記下這檔今天在這個程序收到的第一根 K 棒，內外盤是不是只收到一部分（2026-12-21 使用者：後端存內外盤）。
+        那根開始以前就收過這檔的 tick（開盤前的試撮也算），或這筆就是當天第一筆成交（累計量＝這筆量），那根就是完整的；
+        不然（重新部署後、盤中才訂閱）那根前半段的逐筆沒收到，內外盤會少算，落盤時標成不完整（main_force_store.IO_PARTIAL_KEY）。
+        只記第一根；被擠掉訂閱又訂回來的那根這裡看不出來。每筆 tick 都會跑，台北日期用整數算、不用 strftime。"""
+        day = (tick_ts_ms + _TW_OFFSET_MS) // _DAY_MS
+        with self._lock:
+            seen = self._first_tick_seen.get(code)
+            if seen is None or seen[0] != day:
+                seen = self._first_tick_seen[code] = (day, tick_ts_ms)
+            known = self._io_partial_starts.get(code)
+            if not formal or (known is not None and known[0] == day):
+                return
+            try:
+                first_trade = 0 < int(total_volume) == int(volume)
+            except (TypeError, ValueError, OverflowError):
+                first_trade = False
+            starts: list[Optional[int]] = []
+            for ts, interval_ms in ((ts_1m, BAR_INTERVAL_1M_MS), (ts_5m, BAR_INTERVAL_5M_MS)):
+                start = _bar_start_ms(ts, interval_ms)
+                starts.append(None if first_trade or seen[1] < start else start)
+            self._io_partial_starts[code] = (day, starts[0], starts[1])
+
+    def io_partial_bar_ts(self, code: str, interval: str) -> Optional[int]:
+        """這檔今天在這個程序的第一根 1m／5m K 棒如果只收到一部分逐筆，回那根的起點；完整、還沒收到就回 None。
+        主力副圖落盤（main_force_collector、stock_bar_bootstrap）用來把那根的內外盤標成不完整，不影響給圖表的 K 棒。"""
+        with self._lock:
+            known = self._io_partial_starts.get(code)
+        if known is None:
+            return None
+        return {"1m": known[1], "5m": known[2]}.get(interval)
 
     def get_live_bars_1m(self, code: str) -> list[dict[str, Any]]:
         """取得指定股票今日 1 分 K（含進行中的 K 棒）。"""

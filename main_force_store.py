@@ -12,6 +12,14 @@ from otc_index import is_regular_otc_session, taipei_trade_date
 _table_lock = threading.Lock()
 _table_ready_path: str | None = None
 
+# 2026-12-21 使用者（後端存內外盤）：K 棒帶這個鍵＝這根的逐筆只收到一部分（重新部署後、盤中才訂閱的第一根，
+# 開始時還沒在收這檔的逐筆），內外盤會少算。存成 io_available=-1：蓋掉先前存的（可能是重啟前那半根），
+# 讀的時候不給內外盤、那天日彙總也不給；之後歷史逐筆（整根完整）再寫一次才會變回 1。只用在落盤那份，不會給前端。
+IO_PARTIAL_KEY = "io_partial"
+# 一天完整的根數：1 分K 09:00～13:29、5 分K 09:00～13:25 起始（跟 stock_bars_5m_store.FULL_SESSION_BAR_COUNT 一樣）；
+# 13:30 收盤撮合在 5 分K 併進 13:25 那根，1 分K 的 13:30 那根不存（不在 is_regular_otc_session 裡）。
+FULL_SESSION_BARS = {"1m": 270, "5m": 54}
+
 
 def _ensure_table() -> None:
     global _table_ready_path
@@ -61,6 +69,13 @@ def _ensure_table() -> None:
                     connection.execute(f"ALTER TABLE main_force_bars ADD COLUMN {column} REAL NOT NULL DEFAULT 0")
             if "big_available" not in row_columns:
                 connection.execute("ALTER TABLE main_force_bars ADD COLUMN big_available INTEGER NOT NULL DEFAULT 0")
+            # 2026-12-21 使用者：後端存內外盤（要跟 XQ 萬紫千紅對數字）。每根 K 棒的全部外盤（成交在賣價＝buy_volume）、
+            # 內盤（成交在買價＝sell_volume）、中性量（neutral_volume），單位張；資料來源是即時 tick／歷史逐筆本來就算好的欄位，
+            # 不多花永豐額度。io_available：1＝這根的內外盤是完整的；0＝這欄位上線前的舊資料（或那根沒有內外盤欄位），
+            # 代表「沒有資料」，不是真的 0；-1＝已知只收到一部分（見 IO_PARTIAL_KEY）。
+            for column in ("buy_volume", "sell_volume", "neutral_volume", "io_available"):
+                if column not in row_columns:
+                    connection.execute(f"ALTER TABLE main_force_bars ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0")
         _table_ready_path = database_path
 
 
@@ -90,6 +105,20 @@ def _rows_for_bars(
             big_sell = max(0.0, float(bar.get("big_sell_amount", 0) or 0))
         except (KeyError, TypeError, ValueError, OverflowError):
             continue
+        # 全部外盤／內盤（不分大小單）：外盤、內盤兩個鍵都有才算有資料，少一個就當沒有，不拿 0 補；
+        # 數字壞掉也只當這根沒有內外盤，主力欄位照常存（不因為新欄位讓原本會存的 K 棒被丟掉）；
+        # 標了 IO_PARTIAL_KEY 的（只收到一部分）存成 -1
+        io_available = 1 if "buy_volume" in bar and "sell_volume" in bar else 0
+        io_buy = io_sell = io_neutral = 0
+        if bar.get(IO_PARTIAL_KEY):
+            io_available = -1
+        elif io_available:
+            try:
+                io_buy = max(0, int(bar.get("buy_volume", 0) or 0))
+                io_sell = max(0, int(bar.get("sell_volume", 0) or 0))
+                io_neutral = max(0, int(bar.get("neutral_volume", 0) or 0))
+            except (TypeError, ValueError, OverflowError):
+                io_buy = io_sell = io_neutral = io_available = 0
         if ts <= 0:
             continue
         if not is_regular_otc_session(ts):
@@ -101,7 +130,8 @@ def _rows_for_bars(
             code, taipei_trade_date(ts), interval, ts,
             buy_volume, sell_volume, buy_volume - sell_volume,
             buy_amount, sell_amount, buy_amount - sell_amount,
-            tick_count, total_amount, big_buy, big_sell, big_available, now,
+            tick_count, total_amount, big_buy, big_sell, big_available,
+            io_buy, io_sell, io_neutral, io_available, now,
         ))
     return rows
 
@@ -110,6 +140,8 @@ def _write_rows(rows: list[tuple[Any, ...]]) -> int:
     if not rows:
         return 0
     _ensure_table()
+    # 內外盤：這次有完整資料（1）就換新的；這次標「只收到一部分」（-1）就把這根改成不完整（數字留著但不給）；
+    # 這次沒有內外盤欄位（0）就保留先前存的。big_* 照舊只升不降。
     with database.get_connection() as connection:
         connection.executemany(
             """
@@ -117,8 +149,9 @@ def _write_rows(rows: list[tuple[Any, ...]]) -> int:
                 stock_code, trade_date, interval, bar_ts,
                 main_buy_volume, main_sell_volume, main_net_volume,
                 main_buy_amount, main_sell_amount, main_net_amount,
-                main_tick_count, total_amount, big_buy_amount, big_sell_amount, big_available, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                main_tick_count, total_amount, big_buy_amount, big_sell_amount, big_available,
+                buy_volume, sell_volume, neutral_volume, io_available, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(stock_code, interval, bar_ts) DO UPDATE SET
                 trade_date=excluded.trade_date,
                 main_buy_volume=excluded.main_buy_volume,
@@ -132,11 +165,26 @@ def _write_rows(rows: list[tuple[Any, ...]]) -> int:
                 big_buy_amount=CASE WHEN excluded.big_available = 1 THEN excluded.big_buy_amount ELSE main_force_bars.big_buy_amount END,
                 big_sell_amount=CASE WHEN excluded.big_available = 1 THEN excluded.big_sell_amount ELSE main_force_bars.big_sell_amount END,
                 big_available=MAX(excluded.big_available, main_force_bars.big_available),
+                buy_volume=CASE WHEN excluded.io_available = 1 THEN excluded.buy_volume ELSE main_force_bars.buy_volume END,
+                sell_volume=CASE WHEN excluded.io_available = 1 THEN excluded.sell_volume ELSE main_force_bars.sell_volume END,
+                neutral_volume=CASE WHEN excluded.io_available = 1 THEN excluded.neutral_volume ELSE main_force_bars.neutral_volume END,
+                io_available=CASE WHEN excluded.io_available = 0 THEN main_force_bars.io_available ELSE excluded.io_available END,
                 updated_at=excluded.updated_at
             """,
             rows,
         )
     return len(rows)
+
+
+def mark_io_partial(bars: Iterable[dict[str, Any]], partial_ts: Any) -> list[dict[str, Any]]:
+    """落盤用的那份：起點是 partial_ts 的那根標成「內外盤只收到一部分」（IO_PARTIAL_KEY），其餘原樣；
+    不改傳進來的 dict（即時 K 棒還要給圖表）。partial_ts 不是整數（None、測試替身）就整份原樣回去。"""
+    if not isinstance(partial_ts, int) or isinstance(partial_ts, bool):
+        return list(bars)
+    return [
+        {**bar, IO_PARTIAL_KEY: True} if isinstance(bar, dict) and bar.get("ts") == partial_ts else bar
+        for bar in bars
+    ]
 
 
 def save_main_force_bars(stock_code: str, interval: str, bars: Iterable[dict[str, Any]]) -> int:
@@ -198,7 +246,8 @@ def load_main_force_bars(
             SELECT trade_date, bar_ts, main_buy_volume, main_sell_volume,
                    main_net_volume, main_buy_amount, main_sell_amount,
                    main_net_amount, main_tick_count, total_amount,
-                   big_buy_amount, big_sell_amount, big_available
+                   big_buy_amount, big_sell_amount, big_available,
+                   buy_volume, sell_volume, neutral_volume, io_available
             FROM main_force_bars
             WHERE stock_code = ? AND interval = ? {date_filter}
             ORDER BY bar_ts DESC LIMIT ?
@@ -226,6 +275,11 @@ def _load_row(row: Any) -> dict[str, Any]:
     if int(row["big_available"] or 0):
         bar["big_buy_amount"] = round(float(row["big_buy_amount"] or 0))
         bar["big_sell_amount"] = round(float(row["big_sell_amount"] or 0))
+    # 全部外盤／內盤（張）：io_available=0 的舊資料、-1 只收到一部分的都不給這三個鍵（跟 big_* 一樣），不能讓人以為內外盤真的是 0
+    if int(row["io_available"] or 0) == 1:
+        bar["buy_volume"] = int(row["buy_volume"] or 0)
+        bar["sell_volume"] = int(row["sell_volume"] or 0)
+        bar["neutral_volume"] = int(row["neutral_volume"] or 0)
     return bar
 
 
@@ -578,6 +632,32 @@ def load_daily_big_amounts(stock_code: str, interval: str = "5m") -> dict[str, t
             (stock_code, interval),
         ).fetchall()
     return {row["trade_date"]: (float(row["buy"] or 0), float(row["sell"] or 0)) for row in rows}
+
+
+def load_daily_io_volumes(stock_code: str, interval: str = "5m") -> dict[str, tuple[int, int]]:
+    """全部外盤（buy_volume）、內盤（sell_volume）依交易日彙總的張數：{交易日: (外盤, 內盤)}，給日線 ioBuy／ioSell／ioNet 用
+    （2026-12-21 使用者：後端存內外盤，要跟 XQ 萬紫千紅對數字）。寧可不給，也不給少算的數字，下面這些日子都不給：
+    - 有一根 K 沒有內外盤資料（這欄位上線前的舊資料）或標了只收到一部分（重新部署後、盤中才訂閱的第一根，見 IO_PARTIAL_KEY）；
+    - 根數不滿一整天（FULL_SESSION_BARS，5 分K 54 根）：重新部署停掉的那幾根、盤中才訂閱以前的那幾根根本沒有列，
+      只看「有的那幾根」抓不到。冷門股某 5 分鐘整根沒成交、處置股分盤交易的日子也會因此不給。
+    抓不到的：被擠掉訂閱又訂回來（中間沒有整根空掉）、行情漏送的逐筆。不拿官方日K的量比：那個量含盤後定價、鉅額交易，本來就比較大。
+    5 分K 的 13:25 那根含 13:30 收盤撮合（即時、歷史逐筆兩條路徑都一樣），所以日彙總含收盤撮合；1 分K 的 13:30 那根不存、不含。
+    跟主力副圖一樣只涵蓋資料保留天數內（prune_old_bars 預設 30 個交易日）。"""
+    if interval not in {"1m", "5m"}:
+        raise ValueError(f"不支援 interval: {interval}")
+    _ensure_table()
+    with database.get_connection() as connection:
+        rows = connection.execute(
+            """
+            SELECT trade_date, SUM(buy_volume) AS buy, SUM(sell_volume) AS sell
+            FROM main_force_bars
+            WHERE stock_code = ? AND interval = ?
+            GROUP BY trade_date
+            HAVING MIN(io_available) = 1 AND COUNT(*) >= ?
+            """,
+            (stock_code, interval, FULL_SESSION_BARS[interval]),
+        ).fetchall()
+    return {row["trade_date"]: (int(row["buy"] or 0), int(row["sell"] or 0)) for row in rows}
 
 
 def load_daily_main_force_net_amount(stock_code: str, interval: str = "5m") -> dict[str, float]:

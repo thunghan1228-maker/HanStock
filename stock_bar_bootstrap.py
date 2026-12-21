@@ -53,6 +53,15 @@ REPAIR_TARGET_TTL_SECONDS = 30 * 60.0
 REPAIR_BATCH_SIZE = 6
 
 
+_IO_KEYS = ("buy_volume", "sell_volume", "neutral_volume")
+
+
+def _trade_date_ms(trade_date: str, hour: int, minute: int) -> int:
+    """trade_date（台北）當天 hour:minute 的 UTC 毫秒。"""
+    moment = datetime.strptime(trade_date, "%Y-%m-%d").replace(hour=hour, minute=minute, tzinfo=TW_TZ)
+    return int(moment.timestamp() * 1000)
+
+
 def _latest_weekday_trade_date(now_ms: int) -> str:
     """週末改抓前一個交易日，避免 Shioaji 查到當日空資料。"""
     trade_day = datetime.fromtimestamp(now_ms / 1000, TW_TZ)
@@ -72,6 +81,8 @@ class _HistoryEntry:
     main_force_ok: bool = False
     main_force_error: Optional[str] = None
     deferred: bool = False   # 這次根本沒去抓（額度保留、名額滿、連線冷卻），不是抓失敗（2026-12-11 例行檢查）
+    # 13:30 收盤撮合那一分鐘逐筆的外盤／內盤／中性量（張）；歷史 1 分K 沒有 13:30 那根，只給落盤用（見 _main_force_save_bars）
+    close_match_io: Optional[dict[str, int]] = None
 
 
 _cache_lock = threading.RLock()
@@ -531,7 +542,8 @@ def _store_entry(code: str, entry: _HistoryEntry) -> _HistoryEntry:
             return entry
         if (not entry.ok and previous is not None
                 and previous.trade_date == entry.trade_date and previous.bars_1m):
-            entry = replace(entry, bars_1m=previous.bars_1m, bars_5m=previous.bars_5m)
+            entry = replace(entry, bars_1m=previous.bars_1m, bars_5m=previous.bars_5m,
+                            close_match_io=previous.close_match_io)
         previous_codes = set(_history_cache)
         _history_cache[code] = entry
         # A capacity eviction must not cause background repairs to immediately
@@ -628,10 +640,14 @@ def _bootstrap_history_once(
         )
         main_force_ok = False
         main_force_error: Optional[str] = None
+        close_match_io: Optional[dict[str, int]] = None
         try:
             ticks = _fetch_historical_ticks(api, contract, trade_date)
             metrics = _historical_tick_metrics(ticks, trade_date=trade_date)
             bars_1m = _attach_tick_metrics(bars_1m, metrics)
+            close_metrics = metrics.get(_trade_date_ms(trade_date, 13, 30))
+            if close_metrics:
+                close_match_io = {key: int(close_metrics.get(key, 0) or 0) for key in _IO_KEYS}
             main_force_ok = bool(metrics)
             if not main_force_ok:
                 main_force_error = "Shioaji 今日 ticks 暫無資料"
@@ -654,6 +670,7 @@ def _bootstrap_history_once(
             error=None if ok else "Shioaji 今日 Kbars 暫無資料",
             main_force_ok=main_force_ok,
             main_force_error=main_force_error,
+            close_match_io=close_match_io,
         )
         _store_entry(code, entry)
         logger.info(
@@ -682,6 +699,60 @@ def _bootstrap_history_once(
                 ),
             ),
         )
+
+
+def _main_force_save_bars(
+    bars: list[dict[str, Any]],
+    entry: _HistoryEntry,
+    interval: str,
+    partial_ts: Any = None,
+) -> list[dict[str, Any]]:
+    """要寫進 main_force_bars 的那份（2026-12-21 使用者：後端存內外盤）；只改落盤的內外盤欄位，回給圖表的 K 棒不動。
+    1. 歷史（kbars＋整天逐筆，只有已經收完的 K 棒）有內外盤的那幾根，內外盤用歷史的：剛訂閱、只收到後半根的即時那根
+       不能蓋掉完整的（圖表照舊是即時蓋歷史）。
+    2. 5 分K 13:25 那根加上 13:30 收盤撮合：即時路徑本來就把收盤撮合併進這根（market_data_hub），歷史 1 分K 沒有 13:30 那根，
+       不補的話回補／巡檢寫進去的這根少了收盤撮合，跟即時收到的口徑不一樣。平常 13:25～13:30 只有試撮、沒有成交，歷史根本
+       沒有 13:25 那根，這根只會從即時路徑來；只靠回補的日子少這根，load_daily_io_volumes 根數不滿就不給，不會給少收盤撮合的數字。
+       1 分K 的 13:30 那根本來就不存，兩條路徑都不含。
+    3. 不在歷史裡、又是即時這個程序第一根只收到一部分逐筆的那根（partial_ts，見 MarketDataHub.io_partial_bar_ts）標成不完整。"""
+    from main_force_store import IO_PARTIAL_KEY
+
+    history_io: dict[int, dict[str, int]] = {}
+    for bar in (entry.bars_5m if interval == "5m" else entry.bars_1m):
+        if "buy_volume" not in bar or "sell_volume" not in bar:
+            continue
+        try:
+            history_io[int(bar["ts"])] = {key: max(0, int(bar.get(key, 0) or 0)) for key in _IO_KEYS}
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+    if interval == "5m" and entry.close_match_io:
+        last_ts = _trade_date_ms(entry.trade_date, 13, 25)
+        if last_ts in history_io:
+            history_io[last_ts] = {
+                key: history_io[last_ts][key] + max(0, int(entry.close_match_io.get(key, 0) or 0)) for key in _IO_KEYS
+            }
+    if not isinstance(partial_ts, int) or isinstance(partial_ts, bool):
+        partial_ts = None
+    out: list[dict[str, Any]] = []
+    for bar in bars:
+        ts = bar.get("ts") if isinstance(bar, dict) else None
+        if ts in history_io:
+            bar = {**bar, **history_io[ts]}
+        elif partial_ts is not None and ts == partial_ts:
+            bar = {**bar, IO_PARTIAL_KEY: True}
+        out.append(bar)
+    return out
+
+
+def _live_io_partial_ts(hub: Any, code: str, interval: str) -> Any:
+    """即時這個程序第一根只收到一部分逐筆的 K 棒起點（沒有、或是測試替身沒這個方法就 None）。"""
+    getter = getattr(hub, "io_partial_bar_ts", None)
+    if not callable(getter):
+        return None
+    try:
+        return getter(code, interval)
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def repair_recent_stock_bars_once(
@@ -755,8 +826,8 @@ def repair_recent_stock_bars_once(
                 repaired.append(code)
                 try:
                     from main_force_store import save_main_force_bars
-                    save_main_force_bars(code, "1m", entry.bars_1m)
-                    save_main_force_bars(code, "5m", entry.bars_5m)
+                    save_main_force_bars(code, "1m", _main_force_save_bars(entry.bars_1m, entry, "1m"))
+                    save_main_force_bars(code, "5m", _main_force_save_bars(entry.bars_5m, entry, "5m"))
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("[Stock Main Force] %s 巡檢回補落盤失敗: %s", code, exc)
             elif entry.deferred:
@@ -819,13 +890,16 @@ def backfill_main_force_date(
     saved_1m = saved_5m = 0
     if entry.main_force_ok:
         from main_force_store import save_main_force_bars
-        saved_1m = save_main_force_bars(code, "1m", entry.bars_1m)
-        saved_5m = save_main_force_bars(code, "5m", entry.bars_5m)
+        saved_1m = save_main_force_bars(code, "1m", _main_force_save_bars(entry.bars_1m, entry, "1m"))
+        saved_5m = save_main_force_bars(code, "5m", _main_force_save_bars(entry.bars_5m, entry, "5m"))
     return {
         "code": code, "trade_date": trade_date, "history_ok": entry.ok,
         "main_force_ok": entry.main_force_ok, "error": entry.main_force_error or entry.error,
         "saved_1m": saved_1m, "saved_5m": saved_5m,
     }
+
+
+_STORED_SKIP_KEYS = frozenset({"trade_date", "ts", "buy_volume", "sell_volume", "neutral_volume"})
 
 
 def _stored_today_bars_5m(code: str, trade_date: str) -> list[dict[str, Any]]:
@@ -852,7 +926,9 @@ def _stored_today_bars_5m(code: str, trade_date: str) -> list[dict[str, Any]]:
         row = {**bar, "tick_count": 0}
         extra = force.get(int(bar["ts"]))
         if extra:
-            row.update({key: value for key, value in extra.items() if key not in ("trade_date", "ts")})
+            # 2026-12-21 使用者（後端存內外盤）：load_main_force_bars 現在也會帶 buy_volume／sell_volume／neutral_volume；
+            # 這條備援只併主力欄位、維持原本給圖表的 K 棒內容，內外盤不併進來。
+            row.update({key: value for key, value in extra.items() if key not in _STORED_SKIP_KEYS})
         out.append(row)
     return out
 
@@ -928,7 +1004,10 @@ def get_resilient_stock_bars(
     if bars:
         try:
             from main_force_store import save_main_force_bars
-            save_main_force_bars(code, interval, bars)
+            # 落盤那份的內外盤：歷史有的那根用歷史的、即時只收到一部分的那根標不完整（見 _main_force_save_bars）；回給圖表的 bars 不變
+            save_main_force_bars(code, interval, _main_force_save_bars(
+                bars, entry, interval, _live_io_partial_ts(hub, code, interval),
+            ))
         except Exception as exc:
             logger.warning("[Stock Main Force] %s %s 永久保存失敗: %s", code, interval, exc)
     # 2026-12-11 例行檢查：額度低於保留門檻時 _bootstrap_history 回空的「延後」，重啟後 Hub 也是空的 → 整晚 0 根，
