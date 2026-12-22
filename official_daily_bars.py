@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import time
 from datetime import date, datetime, time as datetime_time, timedelta, timezone
 from typing import Any, Callable, Iterable
@@ -306,6 +307,40 @@ def fetch_tpex_openapi_snapshot(
     return trade_date, [selected[code] for code in sorted(selected)]
 
 
+def _tpex_printed_date(raw: Any) -> date | None:
+    """櫃買印在資料上的日期：115/12/22、1151222、2026/12/22、20261222 都收；看不懂回 None。"""
+    digits = re.sub(r"\D", "", str(raw or ""))
+    if len(digits) == 8:
+        try:
+            return date(int(digits[:4]), int(digits[4:6]), int(digits[6:]))
+        except ValueError:
+            return None
+    return _tpex_openapi_roc_date(digits) if len(digits) == 7 else None
+
+
+def _tpex_payload_for(payload: Any, trade_date: date) -> Any:
+    """只留下櫃買自己印的日期就是 trade_date 的資料。
+
+    問還沒公布（或休市）的日子，櫃買會回最近一個交易日的報價（8/21～8/27、9/07～9/09 的上櫃日K 就是這樣錯一天），
+    以前直接蓋上要的日期；_upsert_day 只在量變大時才換，當天量比前一天小的股票就一直錯到隔天。
+    看每張表自己的 date、舊網址的 reportDate（最外層的 date 只是把問的日期照抄回來，不能信）。
+    沒印日期：以前的日子照舊收；今天的當作還沒公布（下一輪再問）。"""
+    if not isinstance(payload, dict):
+        return payload
+    is_today = trade_date >= datetime.now(TW_TZ).date()
+
+    def matches(raw: Any) -> bool:
+        printed = _tpex_printed_date(raw)
+        return printed == trade_date if printed else not is_today
+
+    kept = dict(payload)
+    if isinstance(payload.get("tables"), list):
+        kept["tables"] = [t for t in payload["tables"] if isinstance(t, dict) and matches(t.get("date"))]
+    if "aaData" in payload and not matches(payload.get("reportDate")):
+        kept["aaData"] = []
+    return kept
+
+
 def fetch_tpex_day(
     trade_date: date, *, fetcher: Callable[..., dict[str, Any]] = fetch_json
 ) -> list[dict[str, Any]]:
@@ -317,7 +352,7 @@ def fetch_tpex_day(
             TPEX_DAILY_URL,
             {"date": trade_date.strftime("%Y/%m/%d"), "id": "", "response": "json"},
         )
-        rows = parse_market_payload(payload, trade_date, "OTC")
+        rows = parse_market_payload(_tpex_payload_for(payload, trade_date), trade_date, "OTC")
         if rows:
             return rows
     except Exception:  # noqa: BLE001
@@ -326,7 +361,7 @@ def fetch_tpex_day(
         TPEX_LEGACY_URL,
         {"l": "zh-tw", "o": "json", "d": _roc_date(trade_date), "s": "0,asc,0"},
     )
-    return parse_market_payload(payload, trade_date, "OTC")
+    return parse_market_payload(_tpex_payload_for(payload, trade_date), trade_date, "OTC")
 
 
 def fetch_official_day(

@@ -94,6 +94,17 @@ class OtcGapBackfillDbTests(unittest.TestCase):
         self.assertEqual(result["daysWithData"], 0)
         self.assertEqual(result["failures"], [])
 
+    def test_backfill_leaves_today_out_while_the_session_is_open(self):
+        asked = []
+
+        def fetcher(url, params):
+            asked.append(params)
+            return {"status": 200, "data": [FINMIND_ROW_OTC]}
+
+        with patch.object(module, "_session_open", lambda day: day == date(2026, 7, 22)):
+            result = backfill_otc_gap(date(2026, 7, 21), date(2026, 7, 22), delay=0, fetcher=fetcher)
+        self.assertEqual((result["requestedDays"], len(asked)), (1, 1))
+
     def test_backfill_records_failure_but_keeps_going(self):
         def broken_fetcher(url, params):
             raise RuntimeError("network down")

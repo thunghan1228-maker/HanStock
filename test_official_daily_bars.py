@@ -283,3 +283,57 @@ def test_tpex_failure_falls_back_to_finmind_for_otc_rows():
     failure = [f for f in result["source_failures"] if f["date"] == "2026-09-22" and f["source"] == "TPEx"][0]
     assert "Connection reset" in failure["error"]
     assert failure["finmind"] == "FinMind 補上櫃 1 檔"
+
+
+# ---- 櫃買回的是別天的資料（2026-12-22 複查）：今天還沒公布時，頁面會回前一個交易日的報價，不能蓋上今天的日期 ----
+
+def _tpex_table(printed, code="9201", close="50.00"):
+    table = {"fields": ["代號", "名稱", "收盤", "漲跌", "開盤", "最高", "最低", "均價", "成交股數"],
+             "data": [[code, "測試", close, "0", close, close, close, close, "1,000,000"]]}
+    if printed is not None:
+        table["date"] = printed
+    return {"date": "20260814", "tables": [table]}
+
+
+def _tpex_fetcher(daily, legacy=None):
+    def fetcher(url, params):
+        if url == TPEX_OPENAPI_URL:
+            return []
+        return daily if url == TPEX_DAILY_URL else (legacy or {"aaData": []})
+    return fetcher
+
+
+def _at_today(monkeypatch, day):
+    fixed = official_module.datetime(day.year, day.month, day.day, 14, 5, tzinfo=official_module.TW_TZ)
+
+    class _Now(official_module.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed.astimezone(tz) if tz else fixed.replace(tzinfo=None)
+
+    monkeypatch.setattr(official_module, "datetime", _Now)
+
+
+def test_tpex_day_drops_a_table_printed_for_another_day():
+    assert fetch_tpex_day(TRADE_DATE, fetcher=_tpex_fetcher(_tpex_table("115/08/13"))) == []
+
+
+def test_tpex_day_keeps_a_table_printed_for_the_requested_day():
+    rows = fetch_tpex_day(TRADE_DATE, fetcher=_tpex_fetcher(_tpex_table("115/08/14")))
+    assert [(r["stock_code"], r["close"]) for r in rows] == [("9201", 50.0)]
+
+
+def test_tpex_legacy_page_printed_for_another_day_is_dropped():
+    row = ["9201", "測試", "50", "0", "50", "50", "50", "50", "1,000,000", "0", "10"]
+    stale = _tpex_fetcher({"tables": []}, {"reportDate": "115/08/13", "aaData": [row]})
+    fresh = _tpex_fetcher({"tables": []}, {"reportDate": "115/08/14", "aaData": [row]})
+    assert fetch_tpex_day(TRADE_DATE, fetcher=stale) == []
+    assert len(fetch_tpex_day(TRADE_DATE, fetcher=fresh)) == 1
+
+
+def test_tpex_payload_without_a_date_is_not_trusted_for_today_only(monkeypatch):
+    undated = _tpex_fetcher(_tpex_table(None))
+    assert len(fetch_tpex_day(TRADE_DATE, fetcher=undated)) == 1   # 以前的日子：照舊
+    _at_today(monkeypatch, TRADE_DATE)
+    assert fetch_tpex_day(TRADE_DATE, fetcher=undated) == []       # 今天：沒印日期就當還沒公布
+    assert len(fetch_tpex_day(TRADE_DATE, fetcher=_tpex_fetcher(_tpex_table("115/08/14")))) == 1

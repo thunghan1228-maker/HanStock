@@ -28,7 +28,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from database import get_connection, initialize_database
-from official_daily_bars import _save_day
+from official_daily_bars import _save_day, _session_open
 
 logger = logging.getLogger("hanstock.otc_gap_backfill")
 UTC = timezone.utc
@@ -194,7 +194,7 @@ def backfill_otc_gap(
     with get_connection() as connection:
         known_codes = _known_otc_codes(connection)
         names = _known_stock_names(connection)
-    days = list(_weekdays(start, end))
+    days = [d for d in _weekdays(start, end) if not _session_open(d)]   # 今天 13:35 收盤前不寫當天日K
     inserted = 0
     days_with_data = 0
     failures: list[dict[str, str]] = []
