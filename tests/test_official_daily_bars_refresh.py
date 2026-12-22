@@ -138,9 +138,39 @@ class RefreshIncompleteDaysTests(unittest.TestCase):
         early = run(9, 20)
         self.assertNotIn(today, early)
         self.assertIn(date(2026, 12, 3), early)
+        self.assertNotIn(today, run(13, 34))   # 差一分鐘也不寫
         self.assertIsNone(_volume("9101", "2026-12-04"))
         self.assertIn(today, run(13, 35))
         self.assertIsNotNone(_volume("9101", "2026-12-04"))
+
+    def test_yesterdays_otc_page_is_not_saved_as_today(self):
+        """14:05 上市已公布、櫃買還是前一天的報價：今天的上櫃先不寫；15:05 公布後寫正確的（量比前一天小也要對）。"""
+        today = date(2026, 12, 4)
+        fields = ["代號", "名稱", "收盤", "漲跌", "開盤", "最高", "最低", "均價", "成交股數"]
+
+        def at(hour, minute):
+            return type("_Now", (datetime,), {"now": classmethod(lambda cls, tz=None: datetime(2026, 12, 4, hour, minute, tzinfo=tz or module.TW_TZ))})
+
+        def run(hour, minute, printed, close, shares):
+            def web(url, _params):
+                if url == module.TPEX_DAILY_URL:
+                    return {"date": "20261204", "tables": [{"date": printed, "fields": fields,
+                                                            "data": [["9201", "測試", close, "0", close, close, close, close, shares]]}]}
+                return [] if url == module.TPEX_OPENAPI_URL else {"aaData": []}
+
+            tpex = module.fetch_tpex_day
+            with patch.object(module, "datetime", at(hour, minute)), \
+                    patch.object(module, "fetch_twse_day", lambda d, **_k: [_bar("9101", d.isoformat(), 10)] if d == today else []), \
+                    patch.object(module, "fetch_tpex_day", lambda d: tpex(d, fetcher=web)), \
+                    patch.object(module, "_finmind_otc_day", lambda *_a, **_k: ([], "test")), \
+                    patch.object(module, "_yahoo_otc_fill", lambda *_a, **_k: {}):
+                module.download_official_daily_bars(days=3, delay=0, end_date=today, run_triangle_scan=False)
+
+        run(14, 5, "115/12/03", "50.00", "1,000,000")
+        self.assertIsNone(_volume("9201", "2026-12-04"))
+        run(15, 5, "115/12/04", "52.00", "400,000")
+        row = _volume("9201", "2026-12-04")
+        self.assertEqual((row[0], row[2]), (52.0, 400))
 
 
 if __name__ == "__main__":
