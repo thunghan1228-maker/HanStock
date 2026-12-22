@@ -1258,6 +1258,15 @@ def get_session_close_endpoint() -> dict[str, Any]:
     return release_hold_for_preopen(get_session_close())
 
 
+@app.get("/api/hub/official-close")
+def get_official_close_endpoint() -> dict[str, Any]:
+    """最新一個交易日的官方收盤價（全市場，{代號: 收盤}）：tw-groups 收盤後的報價拿來換掉「沒成交、用委買委賣中間價推估」的價格
+    （2026-12-22 使用者）。只讀日K資料表，快取 1 分鐘。"""
+    from session_close import get_official_close
+
+    return get_official_close()
+
+
 @app.get("/api/hub/brew-launch")
 def get_brew_launch_endpoint(codes: str | None = Query(None, description="只回這些代號（逗號分隔），查特定個股用")) -> dict[str, Any]:
     """醞釀／發動選股（67 個族群成員）：每檔的近 10 日箱頂／箱底、六條均線與均線分數、給前端用即時價
