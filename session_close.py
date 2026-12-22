@@ -148,3 +148,54 @@ def get_session_close() -> dict[str, Any]:
     with _cache_lock:
         _cache.update({"key": key, "at": mono, "value": value})
     return value
+
+
+# ------------------------------------------------------------------ 最新交易日的官方收盤（全市場）
+
+# 2026-12-22 使用者：收盤後有幾檔冷門股價格不準——最後一盤沒有成交，證交所即時報價的成交價是 "-"，網站拿委買委賣的中間價，
+# 官方收盤其實是最後一筆成交價。官方日K 14:00～15:00 進來後，tw-groups worker 把這種推估的價格換成這裡的收盤價（有真實成交價的不動）。
+OFFICIAL_CLOSE_FROM_MINUTE = 13 * 60 + 35  # 這之前不可能有今天的官方收盤
+OFFICIAL_CACHE_SECONDS = 60
+_official_cache: dict[str, Any] = {"key": None, "at": 0.0, "value": None}
+
+
+def _official_close_key(now: datetime) -> tuple[str, bool]:
+    return now.strftime("%Y-%m-%d"), now.hour * 60 + now.minute >= OFFICIAL_CLOSE_FROM_MINUTE
+
+
+def compute_official_close(now: datetime | None = None) -> dict[str, Any]:
+    """{status, date, count, closes: {代號: 收盤}}：日K表裡最新一個交易日的收盤，全市場。只讀資料庫。
+    上市、上櫃公布時間不同，還沒進來的代號就不列（不拿前一天的充數）。"""
+    from daily_bars_store import recent_bar_dates
+
+    now = now or _now()
+    today, closed = _official_close_key(now)
+    dates = recent_bar_dates(1, before=today, include_before=closed)
+    closes: dict[str, float] = {}
+    if dates:
+        with get_connection() as connection:
+            rows = connection.execute(
+                "SELECT stock_code, close FROM bars_1d WHERE bar_time >= ? AND bar_time < ? || 'z'", (dates[0], dates[0])
+            ).fetchall()
+        closes = {str(row["stock_code"]).strip().upper(): float(row["close"]) for row in rows if float(row["close"]) > 0}
+    return {
+        "status": "ok" if closes else "empty",
+        "date": dates[0] if dates else None,
+        "count": len(closes),
+        "closes": closes,
+        "generatedAt": now.isoformat(timespec="seconds"),
+    }
+
+
+def get_official_close() -> dict[str, Any]:
+    """快取 1 分鐘；換日、過了 13:35 馬上重讀。"""
+    now = _now()
+    key = _official_close_key(now)
+    mono = time.monotonic()
+    with _cache_lock:
+        if _official_cache["key"] == key and _official_cache["value"] is not None and mono - _official_cache["at"] < OFFICIAL_CACHE_SECONDS:
+            return _official_cache["value"]
+    value = compute_official_close(now)
+    with _cache_lock:
+        _official_cache.update({"key": key, "at": mono, "value": value})
+    return value

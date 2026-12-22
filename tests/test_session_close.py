@@ -118,6 +118,52 @@ class DatabaseBackedTests(unittest.TestCase):
         h = result["stocks"]["2317"]
         self.assertEqual((h["close"], h["pct"], h["volume"]), (251.0, None, 86))
 
+    def test_official_closes_give_the_latest_day_for_every_stock(self) -> None:
+        # 2026-12-22 使用者：收盤後沒有成交價的冷門股網站拿委買委賣中間價，要改用官方收盤價；族群表沒有的股票（自選股、細產業）也要有
+        self._seed("9101", 2026, 10, 1, 15.25, 90)
+        self._seed("9101", 2026, 10, 2, 15.2, 114)
+        self._seed("9102", 2026, 10, 2, 9.94, 39)
+        self._seed("9103", 2026, 10, 1, 20.0, 5)       # 10/02 還沒進來 → 不列，不拿前一天的充數
+        got = module.compute_official_close(datetime(2026, 10, 2, 14, 50, tzinfo=TW))
+        self.assertEqual((got["status"], got["date"], got["count"]), ("ok", "2026-10-02", 2))
+        self.assertEqual(got["closes"], {"9101": 15.2, "9102": 9.94})
+        # 週末、隔天開盤前：還是最後一個交易日那份
+        self.assertEqual(module.compute_official_close(SUNDAY)["date"], "2026-10-02")
+        self.assertEqual(module.compute_official_close(datetime(2026, 10, 5, 8, 0, tzinfo=TW))["date"], "2026-10-02")
+
+    def test_official_closes_ignore_todays_bar_before_the_close(self) -> None:
+        # 13:35 以前不可能有今天的官方收盤：有也當成錯的，給前一個交易日
+        self._seed("9101", 2026, 10, 1, 15.25, 90)
+        self._seed("9101", 2026, 10, 2, 99.0, 1)
+        self.assertEqual(module.compute_official_close(datetime(2026, 10, 2, 13, 34, tzinfo=TW))["closes"], {"9101": 15.25})
+        self.assertEqual(module.compute_official_close(datetime(2026, 10, 2, 13, 35, tzinfo=TW))["closes"], {"9101": 99.0})
+
+    def test_official_closes_without_any_bars(self) -> None:
+        got = module.compute_official_close(SUNDAY)
+        self.assertEqual((got["status"], got["date"], got["closes"]), ("empty", None, {}))
+
+    def test_official_close_endpoint_caches_for_a_minute(self) -> None:
+        module._official_cache.update({"key": None, "at": 0.0, "value": None})
+        self._seed("9101", 2026, 10, 2, 15.2, 114)
+        client = TestClient(persistent_app.app)
+        at = datetime(2026, 10, 2, 14, 50, tzinfo=TW)
+        with patch.object(module, "_now", lambda: at):
+            first = client.get("/api/hub/official-close")
+            self._seed("9102", 2026, 10, 2, 9.94, 39)
+            cached = client.get("/api/hub/official-close").json()
+            module._official_cache["at"] -= module.OFFICIAL_CACHE_SECONDS + 1
+            fresh = client.get("/api/hub/official-close").json()
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(first.json()["closes"], {"9101": 15.2})
+        self.assertEqual(cached["closes"], {"9101": 15.2})
+        self.assertEqual(fresh["closes"], {"9101": 15.2, "9102": 9.94})     # 上櫃比上市晚進來，一分鐘後就補上
+        # 過了 13:35、換日：馬上重讀，不等快取過期
+        module._official_cache.update({"key": None, "at": 0.0, "value": None})
+        with patch.object(module, "_now", lambda: datetime(2026, 10, 2, 13, 34, tzinfo=TW)):
+            self.assertEqual(client.get("/api/hub/official-close").json()["status"], "empty")
+        with patch.object(module, "_now", lambda: datetime(2026, 10, 2, 13, 35, tzinfo=TW)):
+            self.assertEqual(client.get("/api/hub/official-close").json()["date"], "2026-10-02")
+
 
 class EndpointTests(unittest.TestCase):
     def setUp(self) -> None:

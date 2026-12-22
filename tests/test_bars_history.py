@@ -75,6 +75,13 @@ class TseTests(BaseCase):
 
 
 class OtcMirrorTests(BaseCase):
+    def test_backfill_tse_leaves_today_out_until_the_close(self):
+        """盤中的當天日K是半套，補歷史時也不能寫進去。"""
+        calls = []
+        with patch.object(module, "_session_open", lambda day: day == date(2024, 3, 5)):
+            module.backfill_tse(date(2024, 3, 4), date(2024, 3, 6), fetcher=lambda day: calls.append(day) or [], delay=0, sleep=lambda s: None)
+        self.assertEqual(calls, [date(2024, 3, 4), date(2024, 3, 6)])
+
     def mirror(self, months: dict[str, dict]) -> callable:
         index = {"months": {ym: {"days": len(m["days"]), "first": min(m["days"]), "last": max(m["days"])} for ym, m in months.items()}}
         files = {"quotes/index.json": json.dumps(index).encode()}

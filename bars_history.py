@@ -25,7 +25,7 @@ from typing import Any, Callable
 
 from chips_daily import TPEX_MIRROR_BASE
 from database import get_connection, initialize_database
-from official_daily_bars import TSE_DAY_COMPLETE_MIN, UTC, _save_day, fetch_json, fetch_twse_day, shares_to_lots
+from official_daily_bars import TSE_DAY_COMPLETE_MIN, UTC, _save_day, _session_open, fetch_json, fetch_twse_day, shares_to_lots
 import dividend_adjust
 from price_adjust import detect_halt_jumps, load_events, market_days, parse_official_table, quote_ref_events, save_events
 
@@ -170,7 +170,8 @@ def backfill_tse(start: date, end: date, *, fetcher: Callable[[date], list[dict[
     closed = _closed_dates()
     today = datetime.now(TW_TZ).date()
     todo = [d for d in _weekdays(start, end)
-            if d.isoformat() not in closed and counts.get(d.isoformat(), {}).get("TSE", 0) < TSE_DAY_COMPLETE_MIN]
+            if d.isoformat() not in closed and counts.get(d.isoformat(), {}).get("TSE", 0) < TSE_DAY_COMPLETE_MIN
+            and not _session_open(d)]   # 今天收盤（13:35）前不抓：盤中的半套資料不能寫進日K
     result = {"todo": len(todo), "done": 0, "inserted": 0, "closed": 0, "failures": 0, "lastDate": None}
     _update(phase="tse", tse=dict(result))
     streak = 0
