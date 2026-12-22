@@ -114,6 +114,34 @@ class RefreshIncompleteDaysTests(unittest.TestCase):
             with patch.object(module, "datetime", at(16, 45)):
                 self.assertEqual(module._refresh_days([date(2026, 12, 3), date(2026, 12, 4)], date(2026, 12, 4)), suspects)
 
+    def test_today_is_not_written_before_the_session_closes(self):
+        """盤中抓到的當天日K是半套（2026-11-24）：13:35 前不抓也不寫，收盤後照常。"""
+        today = date(2026, 12, 4)
+
+        def at(hour, minute):
+            return type("_Now", (datetime,), {"now": classmethod(lambda cls, tz=None: datetime(2026, 12, 4, hour, minute, tzinfo=tz or module.TW_TZ))})
+
+        def run(hour, minute):
+            calls = []
+
+            def twse(trade_date, **_kw):
+                calls.append(trade_date)
+                return [_bar("9101", trade_date.isoformat(), 10)]
+
+            with patch.object(module, "datetime", at(hour, minute)), patch.object(module, "fetch_twse_day", twse), \
+                    patch.object(module, "fetch_tpex_day", lambda *_a, **_k: []), \
+                    patch.object(module, "_finmind_otc_day", lambda *_a, **_k: ([], "test")), \
+                    patch.object(module, "_yahoo_otc_fill", lambda *_a, **_k: {}):
+                module.download_official_daily_bars(days=60, delay=0, end_date=today, run_triangle_scan=False)
+            return calls
+
+        early = run(9, 20)
+        self.assertNotIn(today, early)
+        self.assertIn(date(2026, 12, 3), early)
+        self.assertIsNone(_volume("9101", "2026-12-04"))
+        self.assertIn(today, run(13, 35))
+        self.assertIsNotNone(_volume("9101", "2026-12-04"))
+
 
 if __name__ == "__main__":
     unittest.main()

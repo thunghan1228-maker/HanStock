@@ -405,6 +405,7 @@ SUSPECT_DAY_FRAC = 0.10         # 能比較的股票裡量異常低的占比 ≥
 SUSPECT_LOOKBACK = 10
 SUSPECT_MIN_MEDIAN = 300        # 前 10 日中位數不到 300 張的冷門股不拿來比（量本來就忽大忽小）
 SUSPECT_MIN_STOCKS = 100        # 當天至少 100 檔能比較才判斷
+SESSION_CLOSED_AT = datetime_time(13, 35)     # 今天 13:35 以後才寫今天的日K
 REFRESH_TODAY_FROM = datetime_time(16, 30)   # 今天要 16:30 以後才算最終資料（官方 14:00～15:00 才公布）
 _refreshed_days: set[str] = set()   # 這個程序已經重抓過的日子（每天最多重抓一次，不會一直打證交所）
 
@@ -693,6 +694,13 @@ def _early_today(trade_date: date, now: datetime | None = None) -> bool:
     return trade_date >= tw_now.date() and tw_now.time().replace(tzinfo=None) < REFRESH_TODAY_FROM
 
 
+def _session_open(trade_date: date, now: datetime | None = None) -> bool:
+    """今天、還沒收盤（13:35 前）：官方還沒有今天的日K，這時抓到的是盤中的半套資料（2026-11-24 那次就是這樣寫進去的）。
+    2026-12-22 起 /api/hub/official-close 13:35 後就把今天的日K當官方收盤用，所以盤中一律不寫今天的。"""
+    tw_now = (now or datetime.now(TW_TZ)).astimezone(TW_TZ)
+    return trade_date >= tw_now.date() and tw_now.time().replace(tzinfo=None) < SESSION_CLOSED_AT
+
+
 def _day_done(trade_date: date, now: datetime | None = None) -> tuple[bool, bool]:
     """(上市已收齊, 上櫃已收齊)。查不到（例如測試用的假連線）就當都還沒收，照原本流程全部重抓。
     2026-12-11 例行檢查：今天 16:30 前不算收齊（官方量還會變大）。"""
@@ -826,6 +834,8 @@ def download_official_daily_bars(
     final_done: dict[str, Any] = {}
     for index, trade_date in enumerate(dates, start=1):
         _progress.update({"date": trade_date.isoformat(), "index": index})
+        if _session_open(trade_date):   # 看當下的時間：這一輪可能是 13:35 前開始、跑到今天時已經收盤
+            continue
         # 每小時一輪、往回 60 天：已經收齊的日子不用再打證交所／櫃買（一直重打會被證交所限流，
         # 限流時連今天都抓不到，上櫃備援也跟著跳過）
         tse_done, otc_done = _day_done(trade_date, tw_now)
