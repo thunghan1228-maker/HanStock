@@ -317,5 +317,33 @@ class IoPartialFirstBarTests(unittest.TestCase):
         self.assertEqual(hub.io_partial_bar_ts("9101", "5m"), _ms(10, 0))  # 10:00 那根開始後才收到第一筆
 
 
+class DayRolloverRaceTests(unittest.TestCase):
+    """換日清空只能清一次：兩條報價線同時收到當天第一筆時，後拿到鎖的那條不能把先收到的開盤那筆洗掉（2026-12-23）。"""
+
+    def test_second_feed_does_not_wipe_first_opening_tick(self) -> None:
+        import market_data_hub as module
+
+        aggregator = module.BarAggregator()
+        aggregator._trade_date = "2000-01-01"          # 還停在前一天
+        real_lock, now_ms = aggregator._lock, int(module._now_tw().timestamp() * 1000)
+
+        class OtherFeedFirst:
+            """這條線已經判斷「要換日」、正在等鎖的時候，另一條線先換完日、也收進了開盤那筆。"""
+
+            def __enter__(self):
+                aggregator._lock = real_lock
+                aggregator.on_tick("9101", 50.0, 7, now_ms)
+                return real_lock.__enter__()
+
+            def __exit__(self, *args):
+                return real_lock.__exit__(*args)
+
+        aggregator._lock = OtherFeedFirst()
+        aggregator.on_tick("9102", 60.0, 3, now_ms)
+
+        self.assertEqual({c: aggregator._current[c].volume for c in aggregator._current}, {"9101": 7, "9102": 3})
+        self.assertEqual(aggregator._trade_date, module._now_tw().strftime("%Y-%m-%d"))
+
+
 if __name__ == "__main__":
     unittest.main()
