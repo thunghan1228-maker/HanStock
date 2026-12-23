@@ -144,6 +144,23 @@ def test_snapshot_lists_only_liquid_stocks_in_trend_states():
     assert "9999" in snap["live"] and snap["live"]["9999"][0] == 1
 
 
+def test_past_day_lists_equal_a_snapshot_taken_on_that_day():
+    """選股頁切「前一天」：每一天的四張名單，都要跟資料只到那一天時的總覽一樣（不能偷看後面的）。"""
+    base = _trend_then_breakout()
+    closes = base + [base[-1] + 6 + k for k in range(5)] + [base[-1] - 20 - 3 * k for k in range(12)]
+    s = _series_from(closes)
+    seen = set()
+    for n in range(len(closes) - 40, len(closes) + 1):
+        cut = _series_from(closes[:n])
+        snap = sm.mrl_snapshot({"9999": cut}, {"9999": "測試"}, cut.dates[-1])
+        past = sm.mrl_day_lists({"9999": s}, {"9999": "測試"}, cut.dates[-1])
+        for k in ("bull", "bear", "exitLong", "exitShort"):
+            assert past[k] == [{x: r[x] for x in ("code", "name", "close", "pct")} for r in snap[k]], (n, k)
+            seen |= {k} if past[k] else set()
+    assert len(seen) >= 2, seen
+    assert not any(sm.mrl_day_lists({"9999": s}, {}, "2000-01-01").values())
+
+
 def test_week_review_lists_the_four_signal_kinds_with_their_outcomes():
     """上週回顧：進場／出場各自帶「這一筆交易的報酬」和「訊號後往對的方向走了幾 %」。"""
     base = _trend_then_breakout()

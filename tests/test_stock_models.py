@@ -195,6 +195,42 @@ class ComputeTests(unittest.TestCase):
         self.assertTrue(out["index"]["taiex"])
         self.assertNotIn("taiex", big["stats"])
         self.assertEqual(out["coverage"]["stocks"], 2)
+        # 前一、兩個交易日選到的（選股頁切「前一天」）：要跟「資料真的只到那一天」算出來的一樣
+        self.assertEqual([p["date"] for p in out["past"]], [days[-2], days[-3]])
+
+        def only_until(day: str) -> None:
+            with database.get_connection() as connection:
+                for table, col in (("bars_1d", "bar_time"), ("model_inst_daily", "trade_date"), ("model_index_daily", "trade_date")):
+                    connection.execute(f"DELETE FROM {table} WHERE substr({col}, 1, 10) > ?", (day,))
+
+        picked = max(t["signal"] for t in big["lastTrades"] + big["holding"])
+        only_until(days[days.index(picked) + 1])                        # 退到「前一天剛好有選到股票」的那天
+        out = module.compute()
+        self.assertIn("1111", [p["code"] for p in out["past"][0]["models"]["bigInst"]])
+        for p in out["past"]:
+            only_until(p["date"])
+            real = module.compute()
+            self.assertEqual(real["asOf"], p["date"])
+            self.assertEqual(p["models"], {m["key"]: m["picks"] for m in real["models"] if m["picks"]})
+            for k in ("bull", "bear", "exitLong", "exitShort"):
+                self.assertEqual({x["code"]: (x["close"], x["pct"]) for x in p["mrl"][k]}, {x["code"]: (x["close"], x["pct"]) for x in real["mrl"][k]})
+
+    def test_day_picks_endpoint(self) -> None:
+        from fastapi.testclient import TestClient
+
+        import persistent_app
+
+        client = TestClient(persistent_app.app)
+        self.assertEqual(client.get("/api/hub/stock-models", params={"date": "2026-12-10"}).json()["status"], "pending")   # 還沒算過
+        past = [{"date": "2026-12-10", "models": {"bigInst": [{"code": "9101"}]}, "mrl": {"bull": [], "bear": [], "exitLong": [], "exitShort": []}}]
+        module._save_cache("latest", "k", {"status": "ok", "asOf": "2026-12-11", "models": [], "past": past})
+        main = client.get("/api/hub/stock-models").json()
+        self.assertEqual((main["asOf"], "past" in main), ("2026-12-11", False))                                            # 平常的回應不帶 past
+        self.assertEqual(client.get("/api/hub/stock-models", params={"date": "2026-12-10"}).json(), {"status": "ok", **past[0]})
+        self.assertEqual(client.get("/api/hub/stock-models", params={"date": "2026-12-09"}).json(), {"status": "none", "date": "2026-12-09", "asOf": "2026-12-11"})
+        self.assertEqual(client.get("/api/hub/stock-models", params={"date": "abc"}).status_code, 422)
+        module._save_cache("latest", "k", {"status": "ok", "asOf": "2026-12-11", "models": []})                            # 舊版算的、沒有 past
+        self.assertEqual(client.get("/api/hub/stock-models", params={"date": "2026-12-10"}).json()["status"], "none")
 
     def test_backfill_logs_and_skips(self) -> None:
         calls = []
