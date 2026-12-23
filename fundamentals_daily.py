@@ -184,6 +184,25 @@ def tdcc_dates(limit: int = TDCC_KEEP_WEEKS) -> list[str]:
         return _recent_tdcc_dates(connection, limit)
 
 
+THOUSAND_LOT_LEVEL = 15   # 集保股權分散表第 15 級＝持有 1,000 張以上（千張大戶）
+
+
+def thousand_lot_weekly(code: str) -> list[tuple[str, float, int]]:
+    """單檔千張大戶每週：[(結算日, 持股比例 %, 人數)]，日期由舊到新（K 線圖副圖「千張大戶」，2026-12-23 使用者）。
+    只讀存著的那幾週（TDCC_KEEP_WEEKS）；那一週集保沒有這檔（減資、停止過戶）就沒有那一筆。"""
+    code = str(code or "").strip().upper()
+    if not code:
+        return []
+    initialize_database()
+    with get_connection() as connection:
+        _schema(connection)
+        rows = connection.execute(
+            "SELECT data_date, holders, pct FROM tdcc_weekly WHERE level = ? AND stock_code = ? ORDER BY data_date",
+            (THOUSAND_LOT_LEVEL, code),
+        ).fetchall()
+    return [(str(row["data_date"]), float(row["pct"]), int(row["holders"])) for row in rows]
+
+
 # ------------------------------------------------------------------ 解析
 
 def _float(value: Any) -> float | None:

@@ -723,6 +723,38 @@ class MainForceStoreTests(unittest.TestCase):
         self.assertEqual((adjusted[d1]["ioBuy"], adjusted[d1]["ioSell"], adjusted[d1]["ioNet"]), (1030, 744, 286))
         self.assertIsNone(adjusted[d2]["ioNet"])
 
+    def test_daily_bars_endpoint_carries_short_balance_and_thousand_lot(self):
+        """融券餘額照日期帶；千張大戶每根帶「那天以前最近一次結算」的數字，第一次結算以前是 None。"""
+        from fastapi.testclient import TestClient
+
+        import fundamentals_daily
+        import margin_balance
+        import persistent_app
+
+        days = ["2026-08-06", "2026-08-07", "2026-08-10", "2026-08-13", "2026-08-14", "2026-08-17"]
+        with database.get_connection() as connection:
+            margin_balance._schema(connection)
+            for day in days:
+                connection.execute("INSERT INTO bars_1d (stock_code, bar_time, open, high, low, close, volume) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                   ("9102", day + "T00:00:00+00:00", 50.0, 50.0, 50.0, 50.0, 1000))
+            connection.execute("INSERT INTO bars_1d (stock_code, bar_time, open, high, low, close, volume) VALUES ('9104', '2026-08-14T00:00:00+00:00', 9, 9, 9, 9, 1)")
+            for day, short in (("2026-08-10", 300), ("2026-08-13", 0)):
+                connection.execute("INSERT INTO margin_daily (trade_date, stock_code, market, margin_buy, margin_sell, margin_repay, margin_prev, margin_balance, "
+                                   "margin_limit, short_balance, source, updated_at) VALUES (?, '9102', 'TSE', 0, 0, 0, 0, 5000, 0, ?, 'test', 'x')", (day, short))
+        fundamentals_daily.save_tdcc("2026-08-07", [("9102", 15, 12, 40_000_000, 40.5), ("9102", 17, 9000, 100_000_000, 100.0), ("9103", 15, 3, 1, 9.9)])
+        fundamentals_daily.save_tdcc("2026-08-14", [("9102", 15, 13, 41_000_000, 41.25), ("9102", 14, 5, 1, 1.0)])
+        self.assertEqual(fundamentals_daily.thousand_lot_weekly("9102"), [("2026-08-07", 40.5, 12), ("2026-08-14", 41.25, 13)])
+        self.assertEqual(fundamentals_daily.thousand_lot_weekly("9199"), [])
+        client = TestClient(persistent_app.app)
+        bars = {b["ts"][:10]: b for b in client.get("/api/hub/bars1d/9102").json()["bars"]}
+        self.assertEqual([bars[d]["shortBal"] for d in days], [None, None, 300, 0, None, None])      # 0 張是 0，不是 None
+        self.assertEqual([bars[d]["marginBal"] for d in days], [None, None, 5000, 5000, None, None])
+        self.assertEqual([bars[d]["bigLotPct"] for d in days], [None, 40.5, 40.5, 40.5, 41.25, 41.25])
+        self.assertEqual([bars[d]["bigLotN"] for d in days], [None, 12, 12, 12, 13, 13])
+        self.assertEqual([bars[d]["bigLotDate"] for d in days], [None, "2026-08-07", "2026-08-07", "2026-08-07", "2026-08-14", "2026-08-14"])
+        other = client.get("/api/hub/bars1d/9104").json()["bars"]                                     # 別檔沒有集保、融券資料：欄位在、都是 None
+        self.assertEqual([(b["bigLotPct"], b["bigLotN"], b["bigLotDate"], b["shortBal"]) for b in other], [(None, None, None, None)])
+
     def test_load_daily_main_force_net_amount_empty_for_untracked_code(self):
         self.assertEqual(load_daily_main_force_net_amount("9999"), {})
 
