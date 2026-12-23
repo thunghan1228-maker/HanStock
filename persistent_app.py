@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import time
+from bisect import bisect_right
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from typing import Any, Callable
@@ -2523,7 +2524,11 @@ def get_daily_bars(
     （2026-12-21 使用者：後端存內外盤，要跟 XQ 萬紫千紅對數字）。寧可 null 也不給少算的：欄位上線前的舊日子、
     存的 5 分K 不滿 54 根（重新部署停掉的那段、盤中才訂閱；冷門股某 5 分鐘沒成交也算）、有一根只收到一部分逐筆
     （重新部署後、盤中才訂閱的第一根）三個都是 null，不是 0；詳見 main_force_store.load_daily_io_volumes。
-    還原日線（adjusted=1）不會調整這三個張數，跟 mainNet 一樣。"""
+    還原日線（adjusted=1）不會調整這三個張數，跟 mainNet 一樣。
+
+    shortBal（張）：融券餘額，來源跟 marginBal 一樣（官方表晚上才公布，沒有的日子用回補的）；兩邊都沒有是 null。
+    bigLotPct／bigLotN／bigLotDate：千張大戶（集保 1,000 張以上）持股比例 %、人數、那次結算日——每根帶「那天以前最近一次
+    結算」的數字（集保每週五結算），第一次結算以前、集保沒有這檔的是 null（2026-12-23 使用者：K 線圖副圖加千張大戶、融券）。"""
     code = _normalize_stock_code(stock_code)
     bars = load_daily_bars(code, limit=limit)
     daily_net = load_daily_main_force_net(code)
@@ -2535,9 +2540,21 @@ def get_daily_bars(
         extras = daily_extras(code)   # 外資＋投信淨買、融資餘額（個股頁主力成本線、散戶副圖，2026-11-26 使用者）
     except Exception:  # noqa: BLE001
         extras = {}
+    try:
+        from fundamentals_daily import thousand_lot_weekly
+
+        lot_weeks = thousand_lot_weekly(code)   # 千張大戶：集保每週五結算（K 線圖副圖，2026-12-23 使用者）
+    except Exception:  # noqa: BLE001
+        lot_weeks = []
+    lot_days = [w[0] for w in lot_weeks]
     for bar in bars:
         day = str(bar["ts"])[:10]
         ex = extras.get(day) or {}
+        lot = lot_weeks[bisect_right(lot_days, day) - 1] if lot_days and lot_days[0] <= day else None   # 那天以前最近一次結算
+        bar["shortBal"] = ex.get("shortBal")
+        bar["bigLotPct"] = lot[1] if lot else None
+        bar["bigLotN"] = lot[2] if lot else None
+        bar["bigLotDate"] = lot[0] if lot else None
         bar["instNet"] = ex.get("instNet")
         bar["foreignNet"] = ex.get("foreignNet")
         bar["trustNet"] = ex.get("trustNet")
