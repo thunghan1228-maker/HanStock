@@ -273,6 +273,55 @@ class LampPayloadTests(unittest.TestCase):
         out = lamp4.payload()
         self.assertEqual((out["date"], self._rows(out)["2330"]["close"]), (PREV, 103.0))
 
+    def test_past_days_equal_the_list_of_a_book_that_really_ended_on_that_day(self):
+        import random
+        rnd = random.Random(7)
+        def walk(n, vol=10000):
+            p, out = 100.0, []
+            for _ in range(n):
+                p *= 1 + rnd.gauss(0.002, 0.03)
+                out.append((p, round(p * 1.01, 2), round(p * 0.99, 2), round(p, 2), vol + rnd.randrange(5000)))
+            return out
+        for c in range(9501, 9541):
+            _insert(_bars(str(c), walk(120)))
+        _insert(_bars("9541", walk(20)) + _bars("9542", walk(2)) + _bars("9543", walk(1)))     # 剛上市的：均量、昨收不夠算
+        fv.rebuild("test")
+        now = lamp4.payload()
+        days = lamp4._market_days(fv._book)
+        self.assertEqual((len(days), days[0]), (3, PREV))
+        got = [lamp4.payload(date=d) for d in days[1:]]
+        self.assertIs(lamp4.payload(date=days[1]), got[0])                       # 同一份 book 只排一次
+        self.assertIs(lamp4.payload(), now)                                      # 最新那份不受影響
+        self.assertIs(lamp4.payload(date=PREV), now)
+        seen = set()
+        for d, out in zip(days[1:], got):
+            with get_connection() as connection:
+                connection.execute("DELETE FROM bars_1d WHERE substr(bar_time, 1, 10) > ?", (d,))
+            fv.rebuild("test")
+            real = lamp4.payload()
+            self.assertEqual((real["date"], out["date"], out["status"]), (d, d, "ok"))
+            a, b = self._rows(out), self._rows(real)
+            self.assertEqual(sorted(a), sorted(b))
+            for code, r in b.items():
+                self.assertEqual({k: v for k, v in a[code].items() if k != "st"}, {k: v for k, v in r.items() if k != "st"}, (d, code))
+                seen.add(r["n"])
+            self.assertEqual((out["count"], out["fields"]), (real["count"], real["fields"]))
+        self.assertTrue({4, -4} & seen and len(seen) >= 5, seen)
+
+    def test_other_days_are_not_answered_with_a_different_day(self):
+        self.assertEqual(lamp4.payload(date="2026-12-10")["status"], "warming")
+        fv.rebuild("test")
+        out = lamp4.payload(date="2026-01-05")
+        self.assertEqual((out["status"], out["date"], out["rows"]), ("none", "2026-01-05", []))
+
+    def test_past_day_keeps_the_ex_dividend_reference_of_that_day(self):
+        day = lamp4._market_days(fv.rebuild("test"))[1]
+        _insert(_bars("9501", _flat(118) + [(95.0, 96.0, 94.5, 95.0, 30000), (97.0, 98.0, 96.0, 97.0, 30000)]))   # 前一天除息、收 95＝平盤
+        _dividend("9501", day, 0.95)
+        fv.rebuild("test")
+        a = self._rows(lamp4.payload(date=day))["9501"]
+        self.assertEqual((a["close"], a["chg"], a["n"]), (95.0, 0.0, 0))
+
     def test_a_broken_lamp_calculation_never_drops_the_flip_entry(self):
         with patch.object(lamp4, "summarize", side_effect=RuntimeError("boom")):
             book = fv.rebuild("test")

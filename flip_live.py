@@ -130,7 +130,7 @@ class Entry:
     prev_line: float | None            # 倒數第二根的副圖線（還原價）
     raw_prev: float | None = None      # 倒數第二根沒還原的收盤（收盤確認時再對一次參考價）
     last_bar: tuple = ()               # 最後一根沒還原的 (開, 高, 低, 收, 量)：日K表那天那根變了（晚到、量補正）才重建
-    lamp: dict | None = None           # 四組天燈（lamp4.summarize：最後一根幾盞、上一次幾盞、連續幾根、四組各在哪一邊）；算不出來＝None
+    lamp: dict | None = None           # 四組天燈（lamp4.summarize：最後一根幾盞、上一次幾盞、連續幾根、四組各在哪一邊；back＝前一、兩個交易日的）；算不出來＝None
     v20: float | None = None           # 最近 20 根的平均成交量（張）；不到 20 根＝None
 
     def factor_after(self, day: str) -> float:
@@ -180,7 +180,7 @@ def make_entry(code: str, raw: list[dict[str, Any]], events: Iterable[tuple[str,
     closes = [b["close"] for b in adjusted]
     m20, m60 = _ma(closes, 20), _ma(closes, 60)
     try:
-        lamp = lamp4.summarize(adjusted)
+        lamp = lamp4.summarize(adjusted, raw)
     except Exception:  # noqa: BLE001  # 天燈算不出來不能讓翻轉直線那檔跟著不見
         logger.warning("四組天燈：%s 算不出來", code, exc_info=True)
         lamp = None

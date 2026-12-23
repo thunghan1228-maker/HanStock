@@ -670,12 +670,19 @@ def get_flip_signals(trade_date: str | None = Query(None), codes: str | None = Q
 
 
 @app.get("/api/hub/lamp4")
-def get_lamp4() -> dict[str, Any]:
+def get_lamp4(date: str | None = Query(None)) -> dict[str, Any]:
     """四組天燈（2026-12-23 使用者：選股頁先加 4 天燈）：全市場每檔最新一根日K亮幾盞（收盤站上／跌破前 13／21／34／55 根高低點）、
-    上一次幾盞、連續幾根、四組各在多方還是空方。用翻轉直線那份記憶體裡的還原日K算好的（lamp4.py），只讀、不問永豐。"""
+    上一次幾盞、連續幾根、四組各在多方還是空方。用翻轉直線那份記憶體裡的還原日K算好的（lamp4.py），只讀、不問永豐。
+    date（YYYY-MM-DD）＝要前一、兩個交易日的名單；不是那幾天回 status none。"""
     from lamp4 import payload
 
-    return payload()
+    if date is not None:
+        try:
+            date = datetime.strptime(date, "%Y-%m-%d").strftime("%Y-%m-%d")
+        except ValueError as exc:
+            from fastapi import HTTPException
+            raise HTTPException(status_code=422, detail="date 必須是 YYYY-MM-DD") from exc
+    return payload(date=date)
 
 
 @app.get("/api/hub/intraday-signals/dates")
@@ -1493,11 +1500,18 @@ def post_daytrade_collect() -> dict[str, Any]:
 
 
 @app.get("/api/hub/stock-models")
-def get_stock_models() -> dict[str, Any]:
-    """選股模型（十個）：今天入選的股票＋近一年回測（2026-11-26 使用者）。收盤後背景算好存起來，這裡只讀快取。"""
-    from stock_models import cached as stock_models_cached
+def get_stock_models(date: str | None = Query(None)) -> dict[str, Any]:
+    """選股模型（十個）：今天入選的股票＋近一年回測（2026-11-26 使用者）。收盤後背景算好存起來，這裡只讀快取。
+    date（YYYY-MM-DD）＝只要前一、兩個交易日選到的股票；不是那幾天回 status none。"""
+    from stock_models import day_picks
 
-    payload = stock_models_cached()
+    if date is not None:
+        try:
+            date = datetime.strptime(date, "%Y-%m-%d").strftime("%Y-%m-%d")
+        except ValueError as exc:
+            from fastapi import HTTPException
+            raise HTTPException(status_code=422, detail="date 必須是 YYYY-MM-DD") from exc
+    payload = day_picks(date)
     return payload or {"status": "pending", "reason": "第一次計算中（要先回補一年的法人、融資、當沖、營收），約半小時後再看"}
 
 

@@ -9,6 +9,8 @@
 
 全市場名單直接用翻轉直線那份 book（flip_live：每檔最近 365 根還原日K，收盤後官方日K進來重建、開盤前再建一次、盤中停在前一個交易日），
 建 book 的時候順手算好放在每檔的 Entry.lamp —— 不另外讀日K、不寫資料庫、不問永豐。給網頁：/api/hub/lamp4（persistent_app.py）。
+也可以問前一、兩個交易日的（date＝那一天；2026-12-23 使用者：選股頁切「前一天」時，首次、密集 4 天燈也要有）：建 book 時順手把倒數第二、三根
+當成最後一根各整理一份（summarize 的 back），列出來的就是那天收盤後看到的名單。再往前的沒有留。
 那天日K只到一部分（上市先到、上櫃晚到）：先到的照列、complete＝False；除權息事件還沒補的幾檔不列（_unchecked）。
 這只是「價格創了幾種天數的新高／新低」的名單，不是買賣訊號。
 """
@@ -17,12 +19,15 @@ from __future__ import annotations
 
 import logging
 import threading
+from collections import Counter
+from dataclasses import replace
 from typing import Any, Sequence
 
 logger = logging.getLogger(__name__)
 
 WINDOWS = (13, 21, 34, 55)
 MAX_WINDOW = WINDOWS[-1]
+BACK_DAYS = 2                      # 往回留幾個交易日的（收盤後天燈先到今天、法人籌碼還是昨天的，那時候網頁的「前一天」是兩個交易日前）
 EPS = 1e-9                         # 還原價是乘出來的小數：差不到十億分之一當成一樣（不算突破）
 FIELDS = ["code", "name", "close", "chg", "v20", "n", "prev", "run", "c5", "st"]
 NOTE = ("天燈＝收盤站上前 13／21／34／55 根的最高價（各一盞），地燈＝收盤跌破前 13／21／34／55 根的最低價；n＝今天幾盞（正＝天燈、負＝地燈）、"
@@ -30,6 +35,7 @@ NOTE = ("天燈＝收盤站上前 13／21／34／55 根的最高價（各一盞�
         "st＝四組各自在多方（正）還是空方（負）、翻過去第幾根（當根＝1；0＝還沒亮過）。只是名單，不是買賣訊號。")
 
 _cache: dict[str, Any] = {"key": None, "payload": None}
+_past: dict[str, Any] = {"key": None, "days": {}}          # 前一、兩個交易日的名單：{日期: 回應}，book 換了就整個重來
 _lock = threading.Lock()
 
 
@@ -65,12 +71,8 @@ def counts(bars: Sequence[dict[str, Any]]) -> list[int]:
     return [_count(x) for x in reach(bars)]
 
 
-def summarize(bars: Sequence[dict[str, Any]]) -> dict[str, Any] | None:
-    """bars＝一檔的還原日K（舊到新）。回最後一根的 {n, prev, run, c5, st}；沒有K棒回 None。"""
-    if not bars:
-        return None
-    lengths = reach(bars)
-    cnt = [_count(x) for x in lengths]
+def _tail(cnt: Sequence[int]) -> dict[str, Any]:
+    """每一根的盞數（舊到新）→ 最後一根的 {n, prev, run, c5}。"""
     today = cnt[-1]
     prev = next((x for x in reversed(cnt[:-1]) if x), 0)
     run = 0
@@ -79,8 +81,26 @@ def summarize(bars: Sequence[dict[str, Any]]) -> dict[str, Any] | None:
             if x != today:
                 break
             run += 1
-    c5 = cnt[-5:]
-    c5 = [0] * (5 - len(c5)) + c5
+    c5 = list(cnt[-5:])
+    return {"n": today, "prev": prev, "run": run, "c5": [0] * (5 - len(c5)) + c5}
+
+
+def _past_day(cnt: Sequence[int], raw: Sequence[dict[str, Any]], back: int) -> dict[str, Any]:
+    """倒數第 back＋1 根當成最後一根時的整理：盞數那幾個＋那天沒還原的收盤、再前一根的日期和收盤（算漲跌、核對參考價用）、那天的 20 日均量。"""
+    end = len(cnt) - back
+    before = raw[end - 2] if end > 1 else None
+    return {"date": str(raw[end - 1]["ts"])[:10], "close": float(raw[end - 1]["close"]),
+            "prev_date": str(before["ts"])[:10] if before else None, "raw_prev": float(before["close"]) if before else None,
+            "v20": sum(b["volume"] for b in raw[end - 20:end]) / 20 if end >= 20 else None, "lamp": {**_tail(cnt[:end]), "st": []}}
+
+
+def summarize(bars: Sequence[dict[str, Any]], raw: Sequence[dict[str, Any]] | None = None) -> dict[str, Any] | None:
+    """bars＝一檔的還原日K（舊到新）。回最後一根的 {n, prev, run, c5, st}；沒有K棒回 None。
+    另外給 raw（沒還原的，跟 bars 一根對一根）時多一個 back＝倒數第二、第三根各自當成最後一根的整理（_past_day）。"""
+    if not bars:
+        return None
+    lengths = reach(bars)
+    cnt = [_count(x) for x in lengths]
     size = len(bars)
     st: list[int] = []
     for w in WINDOWS:
@@ -90,7 +110,8 @@ def summarize(bars: Sequence[dict[str, Any]]) -> dict[str, Any] | None:
             if s and s != side:
                 side, since = s, i
         st.append(side * (size - since) if side else 0)
-    return {"n": today, "prev": prev, "run": run, "c5": c5, "st": st}
+    back = [_past_day(cnt, raw, k) for k in range(1, BACK_DAYS + 1) if size > k] if raw is not None and len(raw) == size else []
+    return {**_tail(cnt), "st": st, "back": back}
 
 
 def is_first(s: dict[str, Any] | None) -> bool:
@@ -113,23 +134,46 @@ def _row(code: str, e: Any) -> list[Any]:
     return [code, e.name or "", e.raw_last, chg, e.v20, s["n"], s["prev"], s["run"], s["c5"], s["st"]]
 
 
-def _unchecked(flip_live: Any, book: dict[str, Any], codes: list[str]) -> set[str]:
+def _on(e: Any, day: str) -> Any | None:
+    """這檔在 day 那天收盤後的樣子（Entry）：最後一根就是那天＝原樣；那天在往回留的那幾天裡＝換成那天的；那天沒成交、太舊＝None。"""
+    if e.last_date == day:
+        return e
+    b = next((x for x in (e.lamp or {}).get("back") or [] if x["date"] == day), None)
+    if b is None:
+        return None
+    return replace(e, last_date=day, prev_date=b["prev_date"], raw_last=b["close"], raw_prev=b["raw_prev"], v20=b["v20"], lamp=b["lamp"])
+
+
+def _market_days(book: dict[str, Any]) -> list[str]:
+    """最近幾個交易日（新到舊，第一個＝asOf）：看最後一根是 asOf 的股票，倒數第二、三根多半是哪一天（少數那幾天剛好沒成交的不影響）。"""
+    days = [book["asOf"]]
+    backs = [e.lamp["back"] for e in book["entries"].values() if e.lamp and e.last_date == days[0]]
+    for k in range(BACK_DAYS):
+        seen = Counter(b[k]["date"] for b in backs if len(b) > k)
+        if not seen:
+            break
+        days.append(seen.most_common(1)[0][0])
+    return days
+
+
+def _unchecked(flip_live: Any, day: str, entries: dict[str, Any]) -> set[str]:
     """那天除權息（或減資）事件還沒補進來的幾檔：盤中報價的參考價跟「前一根收盤 × 事件因子」對不上，到現在的 book 還是對不上。
     這種的還原價是錯的，除息缺口會被當成跌破、亮出假的地燈 → 不列。跟翻轉直線收盤確認不算的是同一批（flip_live.confirm 的 unchecked）；
-    事件補進來以後 book 會換，自己就回來。只在 book 換了、重排名單的時候讀一次那天存的那一筆，平常回應不碰資料庫。"""
+    事件補進來以後 book 會換，自己就回來。只在 book 換了、重排名單的時候讀一次那天存的那一筆，平常回應不碰資料庫。
+    entries＝那天要列的每一檔（問前一天的時候已經換成那天的樣子）。"""
     try:
-        mismatch = flip_live._load_payload(book["asOf"]).get("refMismatch") or {}
+        mismatch = flip_live._load_payload(day).get("refMismatch") or {}
         if not mismatch:
             return set()
-        entries = book["entries"]
-        return {code for code in codes if code in mismatch and flip_live._mismatch_still(mismatch[code], entries[code], book["asOf"])}
+        return {code for code, e in entries.items() if code in mismatch and flip_live._mismatch_still(mismatch[code], e, day)}
     except Exception:  # noqa: BLE001 - 讀不到就當沒有：名單照出
-        logger.warning("四組天燈：%s 的參考價核對讀不到，名單照出", book.get("asOf"), exc_info=True)
+        logger.warning("四組天燈：%s 的參考價核對讀不到，名單照出", day, exc_info=True)
         return set()
 
 
-def payload(book: dict[str, Any] | None = None) -> dict[str, Any]:
-    """GET /api/hub/lamp4 的回應：book 那天（asOf）有成交的每一檔股票一列。book 沒變就用上一次排好的。"""
+def payload(book: dict[str, Any] | None = None, date: str | None = None) -> dict[str, Any]:
+    """GET /api/hub/lamp4 的回應：book 那天（asOf）有成交的每一檔股票一列。book 沒變就用上一次排好的。
+    date＝要哪一天的（前一、兩個交易日）：回那天收盤後的名單，每列的 st 是空的；不是那幾天＝status none（不拿別天的充數）。"""
     import flip_live
 
     base = {"windows": list(WINDOWS), "fields": FIELDS, "note": NOTE}
@@ -141,13 +185,20 @@ def payload(book: dict[str, Any] | None = None) -> dict[str, Any]:
     if book is None:                                        # 剛開機、還在建（幾十秒）：網頁等一下再問
         return {"status": "warming", "date": None, "count": 0, "rows": [], **base}
     key = (book.get("key"), book.get("builtAt"))
+    as_of = date or book["asOf"]
+    past = as_of != book["asOf"]
     with _lock:
-        if _cache["key"] == key and _cache["payload"] is not None:
+        if _past["key"] != key:
+            _past.update({"key": key, "days": {}})
+        if past and as_of in _past["days"]:
+            return _past["days"][as_of]
+        if not past and _cache["key"] == key and _cache["payload"] is not None:
             return _cache["payload"]
-    as_of = book["asOf"]
+    if past and as_of not in _market_days(book):
+        return {"status": "none", "date": as_of, "count": 0, "rows": [], **base}
     stocks = [(code, e) for code, e in sorted(book["entries"].items()) if _is_stock(code) and e.lamp]
-    today = [(code, e) for code, e in stocks if e.last_date == as_of]
-    skip = _unchecked(flip_live, book, [code for code, _e in today])
+    today = [(code, d) for code, d in ((code, _on(e, as_of)) for code, e in stocks) if d is not None]
+    skip = _unchecked(flip_live, as_of, dict(today))
     rows = [_row(code, e) for code, e in today if code not in skip]
     # 那天的日K還沒到齊（上市先到、上櫃晚一點）：先到的照列，complete＝False 讓網頁標「還沒到齊」；全到了（翻轉直線那邊補進來）book 會換、這裡跟著重排。
     # 分母＝book 裡的股票（最近 10 個交易日有成交的才在 book 裡：下市、長期停牌的本來就不在），到九成就算齊（跟翻轉直線收盤確認同一個門檻）
@@ -155,5 +206,8 @@ def payload(book: dict[str, Any] | None = None) -> dict[str, Any]:
     out = {"status": "ok", "date": as_of, "count": len(rows), "total": len(stocks), "complete": complete, "unchecked": len(skip),
            "rows": rows, "builtAt": book.get("builtAt"), "final": bool(book.get("final")), **base}
     with _lock:
-        _cache["key"], _cache["payload"] = key, out
+        if not past:
+            _cache["key"], _cache["payload"] = key, out
+        elif _past["key"] == key:
+            _past["days"][as_of] = out
     return out

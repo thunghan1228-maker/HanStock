@@ -195,6 +195,48 @@ class ComputeTests(unittest.TestCase):
         self.assertTrue(out["index"]["taiex"])
         self.assertNotIn("taiex", big["stats"])
         self.assertEqual(out["coverage"]["stocks"], 2)
+        # 前一、兩個交易日選到的（選股頁切「前一天」）：要跟「資料真的只到那一天」算出來的一樣
+        self.assertEqual([p["date"] for p in out["past"]], [days[-2], days[-3]])
+
+        def only_until(day: str) -> None:
+            with database.get_connection() as connection:
+                for table, col in (("bars_1d", "bar_time"), ("model_inst_daily", "trade_date"), ("model_index_daily", "trade_date")):
+                    connection.execute(f"DELETE FROM {table} WHERE substr({col}, 1, 10) > ?", (day,))
+
+        picked = max(t["signal"] for t in big["lastTrades"] + big["holding"])
+        only_until(days[days.index(picked) + 1])                        # 退到「前一天剛好有選到股票」的那天
+        out = module.compute()
+        self.assertIn("1111", [p["code"] for p in out["past"][0]["models"]["bigInst"]])
+        for p in out["past"]:
+            only_until(p["date"])
+            real = module.compute()
+            self.assertEqual(real["asOf"], p["date"])
+            self.assertEqual(p["models"], {m["key"]: m["picks"] for m in real["models"] if m["picks"]})
+            for k in ("bull", "bear", "exitLong", "exitShort"):
+                self.assertEqual({x["code"]: (x["close"], x["pct"]) for x in p["mrl"][k]}, {x["code"]: (x["close"], x["pct"]) for x in real["mrl"][k]})
+
+    def test_day_picks_endpoint(self) -> None:
+        from fastapi.testclient import TestClient
+
+        import persistent_app
+
+        client = TestClient(persistent_app.app)
+        self.assertEqual(client.get("/api/hub/stock-models", params={"date": "2026-12-10"}).json()["status"], "pending")   # 還沒算過
+        past = [{"date": "2026-12-10", "models": {"bigInst": [{"code": "9101"}]}, "mrl": {"bull": [], "bear": [], "exitLong": [], "exitShort": []}}]
+        module._save_cache("latest", "k", {"status": "ok", "asOf": "2026-12-11", "models": [], "past": past})
+        main = client.get("/api/hub/stock-models").json()
+        self.assertEqual((main["asOf"], "past" in main), ("2026-12-11", False))                                            # 平常的回應不帶 past
+        self.assertEqual(client.get("/api/hub/stock-models", params={"date": "2026-12-10"}).json(), {"status": "ok", **past[0]})
+        self.assertEqual(client.get("/api/hub/stock-models", params={"date": "2026-12-09"}).json(), {"status": "none", "date": "2026-12-09", "asOf": "2026-12-11"})
+        self.assertEqual(client.get("/api/hub/stock-models", params={"date": "abc"}).status_code, 422)
+        full = {"status": "ok", "asOf": "2026-12-11", "models": [{"key": "bigInst", "picks": [{"code": "9102"}]}, {"key": "revBoom", "picks": []}],
+                "mrl": {"bull": [{"code": "9103", "name": "丙", "close": 10.0, "pct": 1.0, "key": 9.5, "size": 3}], "live": {}}, "past": past}
+        module._save_cache("latest", "k", full)                                                                              # 問的剛好是最新那天：照給
+        own = client.get("/api/hub/stock-models", params={"date": "2026-12-11"}).json()
+        self.assertEqual((own["status"], own["date"], own["models"]), ("ok", "2026-12-11", {"bigInst": [{"code": "9102"}]}))
+        self.assertEqual(own["mrl"], {"bull": [{"code": "9103", "name": "丙", "close": 10.0, "pct": 1.0}], "bear": [], "exitLong": [], "exitShort": []})
+        module._save_cache("latest", "k", {"status": "ok", "asOf": "2026-12-11", "models": []})                            # 舊版算的、沒有 past
+        self.assertEqual(client.get("/api/hub/stock-models", params={"date": "2026-12-10"}).json()["status"], "none")
 
     def test_backfill_logs_and_skips(self) -> None:
         calls = []
@@ -269,6 +311,48 @@ class RunOnceTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.db_patch.stop()
         self.temp_dir.cleanup()
+
+    def test_yesterdays_picks_survive_while_part_of_todays_bars_is_missing(self) -> None:
+        """收盤後上市日K先到、上櫃還沒到（或那檔今天停牌）：前一天選到的不能少；到齊以後跟直接算的一樣。"""
+        days = weekdays(date(2025, 8, 1), 331)
+        def bars(code, ds):
+            return [(code, d + "T00:00:00", c, c + 1, c - 1, c, 5000) for d in ds for c in [50 + days.index(d) * 0.1 + (3 if days.index(d) % 15 < 7 else 0)]]
+        def insert(rows):
+            with database.get_connection() as connection:
+                connection.executemany("INSERT INTO bars_1d (stock_code, bar_time, open, high, low, close, volume) VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
+        def run():
+            with patch.object(module, "_finmind", side_effect=RuntimeError("off")):
+                self.assertEqual(module.run_once(force=True)["status"], "ok")
+            return module.cached()
+        def codes(p):
+            return {k: sorted(r["code"] for r in v) for kind in ("models", "mrl") for k, v in p[kind].items() if v}
+        insert(bars("1111", days[:-1]) + bars("2222", days[:-1]))
+        first = run()
+        want = [codes(module._own_day(first)), codes(first["past"][0])]                       # 倒數第二天、第三天：兩檔都在的時候選到的
+        self.assertTrue(any("2222" in v for v in want[0].values()), want)
+        insert(bars("1111", days[-1:]))                                                      # 最新那天只到一檔
+        part = run()
+        self.assertEqual([p["date"] for p in part["past"]], [days[-2], days[-3]])
+        self.assertEqual(part["coverage"]["stocks"], 1)
+        self.assertEqual([codes(p) for p in part["past"]], want)
+        self.assertEqual([codes(p) for p in run()["past"]], want)                             # 還沒到齊又重算一次：照樣在
+        insert(bars("2222", days[-1:]))
+        done = run()
+        self.assertEqual([codes(p) for p in done["past"]], want)
+        self.assertEqual([codes(p) for p in module.compute()["past"]], want)                   # 到齊了：不靠之前存的也一樣
+
+    def test_group_rank_models_use_the_stored_list_as_a_whole(self) -> None:
+        row = lambda code, close=1.0: {"code": code, "close": close}   # noqa: E731
+        mrl = {"bull": [], "bear": [], "exitLong": [], "exitShort": []}
+        now = {"past": [{"date": "2026-12-10", "models": {"groupPullback": [row("9101"), row("9109")], "bigInst": [row("9102", 2.0)]}, "mrl": dict(mrl)}, {"date": "2026-12-09", "models": {}, "mrl": dict(mrl)}]}
+        before = {"asOf": "2026-12-10", "models": [{"key": "groupPullback", "picks": [row("9101"), row("9103")]}, {"key": "bigInst", "picks": [row("9102"), row("9104")]}], "mrl": {"bull": [row("9105")]}}
+        module.keep_past(now, before, ["9101", "9102", "9109"])
+        self.assertEqual([r["code"] for r in now["past"][0]["models"]["groupPullback"]], ["9101", "9103"])      # 少了股票名次會變：整份用存的
+        self.assertEqual([(r["code"], r["close"]) for r in now["past"][0]["models"]["bigInst"]], [("9102", 2.0), ("9104", 1.0)])   # 有日K的用新算的，沒有的補回來
+        self.assertEqual([r["code"] for r in now["past"][0]["mrl"]["bull"]], ["9105"])
+        self.assertEqual(now["past"][1]["models"], {})                                          # 沒存過那天：不動
+        module.keep_past(now, None, [])                                                         # 第一次算、什麼都沒存過
+        self.assertEqual([r["code"] for r in now["past"][0]["models"]["groupPullback"]], ["9101", "9103"])
 
     def test_run_once_computes_and_caches_even_when_finmind_fails(self) -> None:
         days = weekdays(date(2025, 8, 1), 330)
