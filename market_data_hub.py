@@ -393,6 +393,8 @@ class BarAggregator:
         today = _now_tw().strftime("%Y-%m-%d")
         if today != self._trade_date:
             with self._lock:
+                if today == self._trade_date:
+                    return   # 等鎖的時候別條報價線已經換好日了：再清一次會把它剛收到的開盤那筆洗掉
                 self._completed.clear()
                 self._current.clear()
                 self._closed_ts.clear()

@@ -37,6 +37,9 @@ MIN_FACTOR = 0.4           # 一次除權息價格掉超過六成不合理（配
 MAX_FACTOR = 1.6
 SCORE_SKIP_SOURCES = ("tpex",)   # 均線分數不用的事件來源（上櫃除息老師沒還原，見檔頭說明）
 TWSE_DIVIDEND_URL = "https://www.twse.com.tw/rwd/zh/exRight/TWT49U"
+# 要的檔數在這以下就只讀那幾檔（主鍵以代號開頭）。每讀一筆都要跟背景執行緒搶一次執行權（GIL），
+# 開一檔日K 卻整張讀，背景忙的時候光這張表就要好幾秒（2026-12-23）。
+CODES_IN_QUERY = 500
 
 
 def _schema(connection) -> None:
@@ -171,11 +174,13 @@ def load_events(codes: Iterable[str] | None = None, *, skip_sources: Iterable[st
     include_rights＝連除權、除權息一起（K 線圖蔡老師版的還原日線，照 XQ）；預設只有純除息（均線分數、細產業指數等原本的用法，老師的分數只還原現金股利）。"""
     initialize_database()
     skip = {str(x) for x in skip_sources}
+    wanted = {str(c).strip().upper() for c in codes} if codes is not None else None
+    few = sorted(wanted) if wanted is not None and len(wanted) <= CODES_IN_QUERY else None
+    where = f" WHERE stock_code IN ({','.join('?' * len(few))})" if few is not None else ""
     with get_connection() as connection:
         _schema(connection)
-        rows = connection.execute("SELECT stock_code, ex_date, factor, source, note FROM dividend_events ORDER BY ex_date").fetchall()
+        rows = connection.execute(f"SELECT stock_code, ex_date, factor, source, note FROM dividend_events{where} ORDER BY ex_date", few or ()).fetchall()
     rows = [r for r in rows if str(r["source"]) not in skip and (include_rights or not is_rights(r["note"]))]
-    wanted = {str(c).strip().upper() for c in codes} if codes is not None else None
     out: dict[str, list[tuple[str, float]]] = {}
     for r in rows:
         code, factor = str(r["stock_code"]), float(r["factor"])

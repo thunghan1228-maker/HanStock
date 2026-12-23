@@ -37,6 +37,9 @@ MIN_HALT_DAYS = 2          # 中間至少停止買賣 2 個交易日（減資／
 SNAP_RATIOS = (2, 3, 4, 5, 8, 10, 20, 25, 50)
 SNAP_TOLERANCE = 0.02
 DEDUPE_DAYS = 20           # 同一檔 20 天內兩筆不同來源的事件＝同一件事，留來源等級高的
+# 要的檔數在這以下就只讀那幾檔（主鍵以代號開頭）。每讀一筆都要跟背景執行緒搶一次執行權（GIL），
+# 開一檔日K 卻整張讀，背景忙的時候光這張表就要好幾秒（2026-12-23）。
+CODES_IN_QUERY = 500
 
 
 def _schema(connection) -> None:
@@ -104,10 +107,12 @@ def save_events(events: Iterable[dict[str, Any]]) -> int:
 def load_events(codes: Iterable[str] | None = None) -> dict[str, list[tuple[str, float]]]:
     """{代號: [(事件日, 因子), ...舊到新]}。"""
     initialize_database()
+    wanted = {str(c).strip().upper() for c in codes} if codes is not None else None
+    few = sorted(wanted) if wanted is not None and len(wanted) <= CODES_IN_QUERY else None
+    where = f" WHERE stock_code IN ({','.join('?' * len(few))})" if few is not None else ""
     with get_connection() as connection:
         _schema(connection)
-        rows = connection.execute("SELECT stock_code, ex_date, factor, source FROM price_adjust_events ORDER BY ex_date").fetchall()
-    wanted = {str(c).strip().upper() for c in codes} if codes is not None else None
+        rows = connection.execute(f"SELECT stock_code, ex_date, factor, source FROM price_adjust_events{where} ORDER BY ex_date", few or ()).fetchall()
     per_code: dict[str, list[tuple[str, float, int]]] = {}
     for r in rows:
         code = str(r["stock_code"])
