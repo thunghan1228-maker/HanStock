@@ -43,7 +43,7 @@ from brew_launch_history import (
     set_group_quote_tick_provider,
     start_brew_launch_scan,
 )
-from trading_days import is_trading_day
+from trading_days import is_trading_day, previous_trading_day
 from watchlist_store import WatchlistError, load as watchlist_load, save as watchlist_save
 from chips_daily import inst_rank as inst_rank_payload, trust_big_rank as trust_big_payload, chips_daily as chips_daily_payload, collector_status as chips_collector_status, run_collect as run_chips_collect, start_chips_collector
 from swing_report import run_once as run_swing_report, start_swing_report_collector, swing_report as swing_report_payload
@@ -2546,7 +2546,8 @@ def get_daily_bars(
         lot_weeks = thousand_lot_weekly(code)   # 千張大戶：集保每週五結算（K 線圖副圖，2026-12-23 使用者）
     except Exception:  # noqa: BLE001
         lot_weeks = []
-    lot_days = [w[0] for w in lot_weeks]
+    # 春節前「只結算不交易」的那幾天也會是結算日（那天沒有 K 棒）：算在前一個交易日那根，才不會跟下一週的併成一次
+    lot_days = [w[0] if is_trading_day(w[0]) else previous_trading_day(w[0]).isoformat() for w in lot_weeks]
     for bar in bars:
         day = str(bar["ts"])[:10]
         ex = extras.get(day) or {}
