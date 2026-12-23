@@ -752,6 +752,14 @@ class MainForceStoreTests(unittest.TestCase):
         self.assertEqual([bars[d]["bigLotPct"] for d in days], [None, 40.5, 40.5, 40.5, 41.25, 41.25])
         self.assertEqual([bars[d]["bigLotN"] for d in days], [None, 12, 12, 12, 13, 13])
         self.assertEqual([bars[d]["bigLotDate"] for d in days], [None, "2026-08-07", "2026-08-07", "2026-08-07", "2026-08-14", "2026-08-14"])
+        # 春節前只結算不交易的日子（2026-02-12、02-13 休市）：那週的結算算在前一個交易日 02-11 那根，不跟下一週併在一起
+        with database.get_connection() as connection:
+            for day in ("2026-02-10", "2026-02-11", "2026-02-23", "2026-02-26"):
+                connection.execute("INSERT INTO bars_1d (stock_code, bar_time, open, high, low, close, volume) VALUES ('9105', ?, 9, 9, 9, 9, 1)", (day + "T00:00:00+00:00",))
+        for day, pct in (("2026-02-06", 30.0), ("2026-02-13", 31.0), ("2026-02-26", 32.0)):
+            fundamentals_daily.save_tdcc(day, [("9105", 15, 5, 1, pct)])
+        got = [(b["ts"][:10], b["bigLotPct"], b["bigLotDate"]) for b in client.get("/api/hub/bars1d/9105").json()["bars"]]
+        self.assertEqual(got, [("2026-02-10", 30.0, "2026-02-06"), ("2026-02-11", 31.0, "2026-02-13"), ("2026-02-23", 31.0, "2026-02-13"), ("2026-02-26", 32.0, "2026-02-26")])
         other = client.get("/api/hub/bars1d/9104").json()["bars"]                                     # 別檔沒有集保、融券資料：欄位在、都是 None
         self.assertEqual([(b["bigLotPct"], b["bigLotN"], b["bigLotDate"], b["shortBal"]) for b in other], [(None, None, None, None)])
 

@@ -72,6 +72,8 @@ def _schema(connection) -> None:
         )"""
     )
     connection.execute("CREATE INDEX IF NOT EXISTS idx_institutional_daily_date ON institutional_daily (trade_date)")
+    # 開 K 線圖按代號查（stock_models.daily_extras）：主鍵以日期開頭用不上，沒有這個會整張掃
+    connection.execute("CREATE INDEX IF NOT EXISTS idx_institutional_daily_code ON institutional_daily (stock_code, trade_date, foreign_net, trust_net, dealer_net)")
     connection.execute("CREATE TABLE IF NOT EXISTS chips_daily_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
 
 

@@ -439,6 +439,10 @@ def _schema(connection: Any) -> None:
             trade_date TEXT NOT NULL, stock_code TEXT NOT NULL, balance INTEGER NOT NULL,
             PRIMARY KEY (trade_date, stock_code)
         );
+        -- 主鍵以日期開頭，開 K 線圖是按代號查（daily_extras）：沒有這三個索引，每開一檔就把三張幾十萬筆的表整張掃過
+        CREATE INDEX IF NOT EXISTS idx_model_inst_code ON model_inst_daily (stock_code, trade_date, foreign_net, trust_net, dealer_net);
+        CREATE INDEX IF NOT EXISTS idx_model_margin_code ON model_margin_daily (stock_code, trade_date, balance);
+        CREATE INDEX IF NOT EXISTS idx_model_short_code ON model_short_daily (stock_code, trade_date, balance);
         CREATE TABLE IF NOT EXISTS model_daytrade_daily (
             trade_date TEXT NOT NULL, stock_code TEXT NOT NULL, lots INTEGER NOT NULL,
             PRIMARY KEY (trade_date, stock_code)
