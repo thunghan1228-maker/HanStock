@@ -33,6 +33,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Iterable
 
 import flip_line as fl
+import lamp4
 from database import get_connection, initialize_database
 from trading_days import is_trading_day
 
@@ -129,6 +130,8 @@ class Entry:
     prev_line: float | None            # 倒數第二根的副圖線（還原價）
     raw_prev: float | None = None      # 倒數第二根沒還原的收盤（收盤確認時再對一次參考價）
     last_bar: tuple = ()               # 最後一根沒還原的 (開, 高, 低, 收, 量)：日K表那天那根變了（晚到、量補正）才重建
+    lamp: dict | None = None           # 四組天燈（lamp4.summarize：最後一根幾盞、上一次幾盞、連續幾根、四組各在哪一邊）；算不出來＝None
+    v20: float | None = None           # 最近 20 根的平均成交量（張）；不到 20 根＝None
 
     def factor_after(self, day: str) -> float:
         """day 那天的價格要乘的還原因子：day 之後（不含）的事件連乘（通常是 1；一個月內要除權息的股票才不是）。"""
@@ -176,12 +179,17 @@ def make_entry(code: str, raw: list[dict[str, Any]], events: Iterable[tuple[str,
         prev, last = last, fl.advance(st, b, hv)
     closes = [b["close"] for b in adjusted]
     m20, m60 = _ma(closes, 20), _ma(closes, 60)
+    try:
+        lamp = lamp4.summarize(adjusted)
+    except Exception:  # noqa: BLE001  # 天燈算不出來不能讓翻轉直線那檔跟著不見
+        logger.warning("四組天燈：%s 算不出來", code, exc_info=True)
+        lamp = None
     b = raw[-1]
     return Entry(code=code, state=st, has_vol=hv, last_date=str(b["ts"])[:10],
                  prev_date=str(raw[-2]["ts"])[:10] if len(raw) > 1 else None, raw_last=float(b["close"]), events=ev,
                  liquid=_liquid(code, raw), uptrend=bool(m20 is not None and m60 is not None and m20 > m60), name=name,
                  last=last or {}, prev_line=(prev or {}).get("line"), raw_prev=float(raw[-2]["close"]) if len(raw) > 1 else None,
-                 last_bar=_bar_tuple(b))
+                 last_bar=_bar_tuple(b), lamp=lamp, v20=sum(x["volume"] for x in raw[-20:]) / 20 if len(raw) >= 20 else None)
 
 
 def _bar_tuple(b: dict[str, Any]) -> tuple:

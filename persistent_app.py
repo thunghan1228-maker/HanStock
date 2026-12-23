@@ -668,6 +668,15 @@ def get_flip_signals(trade_date: str | None = Query(None), codes: str | None = Q
     return api_payload(trade_date, codes=wanted, limit=limit)
 
 
+@app.get("/api/hub/lamp4")
+def get_lamp4() -> dict[str, Any]:
+    """四組天燈（2026-12-23 使用者：選股頁先加 4 天燈）：全市場每檔最新一根日K亮幾盞（收盤站上／跌破前 13／21／34／55 根高低點）、
+    上一次幾盞、連續幾根、四組各在多方還是空方。用翻轉直線那份記憶體裡的還原日K算好的（lamp4.py），只讀、不問永豐。"""
+    from lamp4 import payload
+
+    return payload()
+
+
 @app.get("/api/hub/intraday-signals/dates")
 def get_intraday_signal_dates(limit: int = Query(10, ge=1, le=60)) -> dict[str, Any]:
     """有保存訊號紀錄的交易日清單，供歷史查詢分頁使用。"""
