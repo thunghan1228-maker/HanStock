@@ -41,6 +41,7 @@ RSI_TRAIL_N = 10               # RSI 模型停損：最近 10 天最低（最高
 RSI_MAX_HOLD = 60              # RSI 模型最多抱 60 個交易日
 HOLD_DAYS = 10
 GROUP_RANK_KEYS = frozenset({"groupPullback", "dtShort"})   # 看族群名次的模型（attach_hot_groups）
+WHOLE_DAY_MISSING = 0.05           # 最新那天還沒有日K的股票不到 5%＝到齊了（停牌、沒成交的平常就有一些；上櫃整批沒到是四成多）
 PAST_DAYS = 2                      # 往回留幾個交易日選到的股票（收盤後價格類先到今天、籌碼還是昨天的，那時候選股頁的「前一天」是兩個交易日前）
 POSITION_NTD = 100_000
 FEE_DISCOUNT = 0.28            # 2026-11-28 使用者：手續費 0.1425% 打 2.8 折
@@ -2568,9 +2569,13 @@ def prepare_inputs() -> dict[str, Any]:
     daytrade, daytrade_days = _load_daily_map("model_daytrade_daily", "lots", since, until, ("daytrade_daily", "dt_shares", 0.001))
     short, short_days = _load_daily_map("model_short_daily", "balance", since, until, ("margin_daily", "short_balance", 1.0))
     series: dict[str, StockSeries] = {}
+    late = 0                       # 前一個交易日有、最新那天還沒有日K的檔數（上櫃晚到、停牌）
     for code in codes:
         b = bars.get(code)
-        if not b or len(b) < 30 or b[-1][0] != until:
+        if not b or len(b) < 30:
+            continue
+        if b[-1][0] != until:
+            late += b[-1][0] == days_all[-2]
             continue
         series[code] = StockSeries(code, b, inst.get(code, {}), inst_days, tdcc.get(code, []), revenue.get(code, {}),
                                    margin.get(code, {}), margin_days, daytrade.get(code, {}), daytrade_days)
@@ -2586,7 +2591,7 @@ def prepare_inputs() -> dict[str, Any]:
         s.shares = shares.get(code)
     attach_hot_groups(series, {name: [str(c).strip().upper() for c, _ in members]
                                for name, members in STOCK_GROUPS.items() if name not in UNRANKED_GROUP_NAMES})
-    return {"status": "ok", "since": since, "until": until, "bt_days": bt_days, "series": series, "index": index,
+    return {"status": "ok", "since": since, "until": until, "bt_days": bt_days, "series": series, "late": late, "index": index,
             "inst_days": inst_days, "tdcc": tdcc, "revenue": revenue, "margin_days": margin_days, "daytrade_days": daytrade_days, "short_days": short_days,
             "names": _names()}
 
@@ -2760,9 +2765,10 @@ def _own_day(payload: dict[str, Any]) -> dict[str, Any]:
             "mrl": {k: [{x: r.get(x) for x in ("code", "name", "close", "pct")} for r in mrl.get(k) or []] for k in ("bull", "bear", "exitLong", "exitShort")}}
 
 
-def keep_past(payload: dict[str, Any], before: dict[str, Any] | None, codes: Iterable[str]) -> None:
+def keep_past(payload: dict[str, Any], before: dict[str, Any] | None, codes: Iterable[str], *, whole: bool) -> None:
     """新算的 past 只有「最新那天有日K」的股票（codes）：收盤後上市先到、上櫃還沒到的那段時間，或那檔最新那天停牌，前一天選到的就會不見。
-    之前存的那份（before：前一天晚上算好的，或今天稍早算的）裡有就補回來。看族群名次的模型少了股票、名次會跟著變：整份用之前存的。"""
+    之前存的那份（before：前一天晚上算好的，或今天稍早算的）裡有就補回來。看族群名次的模型少了股票、名次會跟著變：整份用之前存的。
+    whole＝最新那天的日K到齊了：名次重算就是對的，跟其他模型一樣用新算的——之前存的可能是資料還沒齊時算的，一直沿用會錯到那天退出去為止。"""
     have = set(codes)
     stored = {p["date"]: p for p in [*((before or {}).get("past") or []), _own_day(before or {})] if p["date"]}
     for p in payload.get("past") or []:
@@ -2772,7 +2778,7 @@ def keep_past(payload: dict[str, Any], before: dict[str, Any] | None, codes: Ite
         for kind in ("models", "mrl"):
             for key in {*p[kind], *old[kind]}:
                 rows = old[kind].get(key) or []
-                p[kind][key] = rows if key in GROUP_RANK_KEYS else sorted(
+                p[kind][key] = rows if key in GROUP_RANK_KEYS and not whole else sorted(
                     (p[kind].get(key) or []) + [r for r in rows if r["code"] not in have], key=lambda r: r["code"])
 
 
@@ -2859,7 +2865,7 @@ def run_once(*, force: bool = False) -> dict[str, Any]:
             payload = compute(ctx=ctx)
             status = payload.get("status")
             if status == "ok":
-                keep_past(payload, cached(), ctx["series"])
+                keep_past(payload, cached(), ctx["series"], whole=ctx["late"] < WHOLE_DAY_MISSING * (len(ctx["series"]) + ctx["late"]))
                 _save_cache("latest", key, payload)
                 _state["computedKey"] = key
                 _state["computeSeconds"] = payload.get("computeSeconds")
