@@ -23,7 +23,7 @@ import time
 from bisect import bisect_left
 from collections import deque
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 import min_resistance
 import rsi_strategy
@@ -40,6 +40,7 @@ RSI_EXTRA_DAYS = 65            # 再多讀 65 天（暖身共 200）：RSI 第�
 RSI_TRAIL_N = 10               # RSI 模型停損：最近 10 天最低（最高），每天跟著移
 RSI_MAX_HOLD = 60              # RSI 模型最多抱 60 個交易日
 HOLD_DAYS = 10
+GROUP_RANK_KEYS = frozenset({"groupPullback", "dtShort"})   # 看族群名次的模型（attach_hot_groups）
 PAST_DAYS = 2                      # 往回留幾個交易日選到的股票（收盤後價格類先到今天、籌碼還是昨天的，那時候選股頁的「前一天」是兩個交易日前）
 POSITION_NTD = 100_000
 FEE_DISCOUNT = 0.28            # 2026-11-28 使用者：手續費 0.1425% 打 2.8 折
@@ -2752,6 +2753,29 @@ def cached(key: str = "latest") -> dict[str, Any] | None:
     return json.loads(row["payload"]) if row else None
 
 
+def _own_day(payload: dict[str, Any]) -> dict[str, Any]:
+    """一份算好的結果裡「最新那天」選到的，整理成 past 那種格式。"""
+    mrl = payload.get("mrl") or {}
+    return {"date": payload.get("asOf"), "models": {m["key"]: m["picks"] for m in payload.get("models") or [] if m.get("picks")},
+            "mrl": {k: [{x: r.get(x) for x in ("code", "name", "close", "pct")} for r in mrl.get(k) or []] for k in ("bull", "bear", "exitLong", "exitShort")}}
+
+
+def keep_past(payload: dict[str, Any], before: dict[str, Any] | None, codes: Iterable[str]) -> None:
+    """新算的 past 只有「最新那天有日K」的股票（codes）：收盤後上市先到、上櫃還沒到的那段時間，或那檔最新那天停牌，前一天選到的就會不見。
+    之前存的那份（before：前一天晚上算好的，或今天稍早算的）裡有就補回來。看族群名次的模型少了股票、名次會跟著變：整份用之前存的。"""
+    have = set(codes)
+    stored = {p["date"]: p for p in [*((before or {}).get("past") or []), _own_day(before or {})] if p["date"]}
+    for p in payload.get("past") or []:
+        old = stored.get(p["date"])
+        if not old:
+            continue
+        for kind in ("models", "mrl"):
+            for key in {*p[kind], *old[kind]}:
+                rows = old[kind].get(key) or []
+                p[kind][key] = rows if key in GROUP_RANK_KEYS else sorted(
+                    (p[kind].get(key) or []) + [r for r in rows if r["code"] not in have], key=lambda r: r["code"])
+
+
 def day_picks(day: str | None = None) -> dict[str, Any] | None:
     """網站問的那份。day 沒給＝最新那天（past 拿掉，不讓平常的回應變大）；有給＝前一、兩個交易日每個模型選到的股票
     （2026-12-23 使用者：選股頁切「前一天」時，選股模型也要是那一天的）。不是那幾天、還沒算過＝status none，不拿別天的充數。"""
@@ -2761,7 +2785,7 @@ def day_picks(day: str | None = None) -> dict[str, Any] | None:
     past = payload.pop("past", None) or []
     if day is None:
         return payload
-    return next(({"status": "ok", **p} for p in past if p["date"] == day), {"status": "none", "date": day, "asOf": payload.get("asOf")})
+    return next(({"status": "ok", **p} for p in [_own_day(payload), *past] if p["date"] == day), {"status": "none", "date": day, "asOf": payload.get("asOf")})
 
 
 def _save_cache(key: str, input_key: str, payload: dict[str, Any], connection: Any = None) -> None:
@@ -2835,6 +2859,7 @@ def run_once(*, force: bool = False) -> dict[str, Any]:
             payload = compute(ctx=ctx)
             status = payload.get("status")
             if status == "ok":
+                keep_past(payload, cached(), ctx["series"])
                 _save_cache("latest", key, payload)
                 _state["computedKey"] = key
                 _state["computeSeconds"] = payload.get("computeSeconds")
