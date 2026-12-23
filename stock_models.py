@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
@@ -23,7 +24,7 @@ import time
 from bisect import bisect_left
 from collections import deque
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, Callable, Iterable
+from typing import Any, Callable
 
 import min_resistance
 import rsi_strategy
@@ -40,8 +41,6 @@ RSI_EXTRA_DAYS = 65            # 再多讀 65 天（暖身共 200）：RSI 第�
 RSI_TRAIL_N = 10               # RSI 模型停損：最近 10 天最低（最高），每天跟著移
 RSI_MAX_HOLD = 60              # RSI 模型最多抱 60 個交易日
 HOLD_DAYS = 10
-GROUP_RANK_KEYS = frozenset({"groupPullback", "dtShort"})   # 看族群名次的模型（attach_hot_groups）
-WHOLE_DAY_MISSING = 0.05           # 最新那天還沒有日K的股票不到 5%＝到齊了（停牌、沒成交的平常就有一些；上櫃整批沒到是四成多）
 PAST_DAYS = 2                      # 往回留幾個交易日選到的股票（收盤後價格類先到今天、籌碼還是昨天的，那時候選股頁的「前一天」是兩個交易日前）
 POSITION_NTD = 100_000
 FEE_DISCOUNT = 0.28            # 2026-11-28 使用者：手續費 0.1425% 打 2.8 折
@@ -2569,31 +2568,61 @@ def prepare_inputs() -> dict[str, Any]:
     daytrade, daytrade_days = _load_daily_map("model_daytrade_daily", "lots", since, until, ("daytrade_daily", "dt_shares", 0.001))
     short, short_days = _load_daily_map("model_short_daily", "balance", since, until, ("margin_daily", "short_balance", 1.0))
     series: dict[str, StockSeries] = {}
-    late = 0                       # 前一個交易日有、最新那天還沒有日K的檔數（上櫃晚到、停牌）
+    late: dict[str, StockSeries] = {}      # 前一、兩個交易日有、最新那天還沒有日K的（上櫃晚到、停牌）：只給 past_lists 用
     for code in codes:
         b = bars.get(code)
         if not b or len(b) < 30:
             continue
-        if b[-1][0] != until:
-            late += b[-1][0] == days_all[-2]
+        if b[-1][0] < days_all[-1 - PAST_DAYS]:
             continue
-        series[code] = StockSeries(code, b, inst.get(code, {}), inst_days, tdcc.get(code, []), revenue.get(code, {}),
+        (series if b[-1][0] == until else late)[code] = StockSeries(code, b, inst.get(code, {}), inst_days, tdcc.get(code, []), revenue.get(code, {}),
                                    margin.get(code, {}), margin_days, daytrade.get(code, {}), daytrade_days)
     market = market_up_map(index)
-    for code, s in series.items():
+    everyone = {**series, **late}
+    for code, s in everyone.items():
         s.market_up = market
         s.short, s.short_days = short.get(code, {}), short_days
     from fundamentals_daily import shares_map
     from stock_groups import STOCK_GROUPS, UNRANKED_GROUP_NAMES
 
-    shares = shares_map(list(series))
-    for code, s in series.items():
+    shares = shares_map(list(everyone))
+    for code, s in everyone.items():
         s.shares = shares.get(code)
-    attach_hot_groups(series, {name: [str(c).strip().upper() for c, _ in members]
-                               for name, members in STOCK_GROUPS.items() if name not in UNRANKED_GROUP_NAMES})
-    return {"status": "ok", "since": since, "until": until, "bt_days": bt_days, "series": series, "late": late, "index": index,
+    groups = {name: [str(c).strip().upper() for c, _ in members] for name, members in STOCK_GROUPS.items() if name not in UNRANKED_GROUP_NAMES}
+    attach_hot_groups(series, groups)
+    return {"status": "ok", "since": since, "until": until, "bt_days": bt_days, "series": series, "late": late, "groups": groups, "index": index,
             "inst_days": inst_days, "tdcc": tdcc, "revenue": revenue, "margin_days": margin_days, "daytrade_days": daytrade_days, "short_days": short_days,
             "names": _names()}
+
+
+HITS_SKIP = frozenset({"multiCombo", "groupPullback", "dtShort", "mrlLong", "mrlShort", "rsiLong", "rsiShort", "bbWalk", "bbWalkShort",
+                       "bbSqueeze", "bbSqueezeShort", "bbOpen", "mrlKeyUp"})   # 共振只看原本九個
+
+
+def _pick_row(s: StockSeries, i: int, names: dict[str, str], why: dict[str, Any]) -> dict[str, Any]:
+    return {"code": s.code, "name": names.get(s.code, ""), "close": round(s.close[i], 2),
+            "pct": round((s.close[i] / s.close[i - 1] - 1) * 100, 2) if i > 0 and s.close[i - 1] else None, "why": why}
+
+
+def past_lists(ctx: dict[str, Any], days: list[str]) -> list[dict[str, Any]]:
+    """前一、兩個交易日（days）每個模型選到的股票和最小阻力線名單，跟那天收盤後算的一樣。要在 compute 主迴圈之後叫（共振要用 s.hits）。
+    那天有日K的都算進來，最新那天還沒有日K的也算（上櫃晚到、停牌）：少了那些股票，不只它們自己不見，族群名次也會重排、選到別檔。
+    用複本算：族群名次要照「那天有的股票」重排，不能改到最新那天用的那份。"""
+    bt_from, series, names = ctx["bt_days"][0], ctx["series"], ctx["names"]
+    stocks = {code: copy.copy(s) for code, s in sorted({**series, **ctx["late"]}.items())}
+    attach_hot_groups(stocks, ctx["groups"])
+    out: dict[str, dict[str, list[dict[str, Any]]]] = {d: {} for d in days}
+    for spec in sorted(MODELS, key=lambda m: m["key"] == "multiCombo"):   # 共振最後算
+        key = spec["key"]
+        for code, s in stocks.items():
+            known = code in series                         # 主迴圈算過的：s.hits 已經有了，只要看這幾天
+            sig = SIGNALERS.get(key, signals_for)(s, CONDITIONS[key], max(1, bisect_left(s.dates, min(days) if known else bt_from)))
+            if not known and key not in HITS_SKIP:
+                s.hits[key] = {i for i, _ in sig}
+            for i, why in sig:
+                if s.dates[i] in out:
+                    out[s.dates[i]].setdefault(key, []).append(_pick_row(s, i, names, why))
+    return [{"date": d, "models": out[d], "mrl": mrl_day_lists(stocks, names, d)} for d in days]
 
 
 def compute(now: datetime | None = None, ctx: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -2605,7 +2634,6 @@ def compute(now: datetime | None = None, ctx: dict[str, Any] | None = None) -> d
     inst_days, tdcc, revenue, margin_days, daytrade_days = ctx["inst_days"], ctx["tdcc"], ctx["revenue"], ctx["margin_days"], ctx["daytrade_days"]
     # 先算前九個（多模型共振要看它們發訊號的日子），最後算共振；輸出照 MODELS 的順序
     past_days = bt_days[:-1][-PAST_DAYS:][::-1]          # 前一、兩個交易日（新到舊）：選股頁切「前一天」用，存在 past，平常的回應不帶
-    past: dict[str, dict[str, list[dict[str, Any]]]] = {d: {} for d in past_days}
     order = [m for m in MODELS if m["key"] != "multiCombo"] + [m for m in MODELS if m["key"] == "multiCombo"]
     by_key: dict[str, dict[str, Any]] = {}
     for spec in order:
@@ -2618,15 +2646,12 @@ def compute(now: datetime | None = None, ctx: dict[str, Any] | None = None) -> d
         for code, s in series.items():
             start = bisect_left(s.dates, bt_days[0])
             sig = signaler(s, cond, max(1, start))
-            if spec["key"] not in ("multiCombo", "groupPullback", "dtShort", "mrlLong", "mrlShort", "rsiLong", "rsiShort", "bbWalk", "bbWalkShort", "bbSqueeze", "bbSqueezeShort", "bbOpen", "mrlKeyUp"):   # 共振只看原本九個
+            if spec["key"] not in HITS_SKIP:
                 s.hits[spec["key"]] = {i for i, _ in sig}
             trades.extend(sim(s, sig))
             for i, why in sig:
-                if s.dates[i] == until or s.dates[i] in past:
-                    row = {"code": code, "name": names.get(code, ""), "close": round(s.close[i], 2),
-                           "pct": round((s.close[i] / s.close[i - 1] - 1) * 100, 2) if i > 0 and s.close[i - 1] else None, "why": why}
-                    (picks if s.dates[i] == until else past[s.dates[i]].setdefault(spec["key"], [])).append(row)
                 if s.dates[i] == until:
+                    picks.append(_pick_row(s, i, names, why))
                     continue
                 if len(s.dates) - i <= 5:
                     recent.append({"code": code, "name": names.get(code, ""), "date": s.dates[i], "why": why})
@@ -2688,7 +2713,7 @@ def compute(now: datetime | None = None, ctx: dict[str, Any] | None = None) -> d
         "commonRules": COMMON_RULES, "backtestRules": BACKTEST_RULES, "categories": CATEGORIES, "models": models_out,
         "index": index_out,
         "mrl": {**mrl_snapshot(series, names, until), "week": mrl_week_review(series, names, until, bt_days)},
-        "past": [{"date": d, "models": past[d], "mrl": mrl_day_lists(series, names, d)} for d in past_days],
+        "past": past_lists(ctx, past_days),
         "coverage": {"stocks": len(series), "instDays": len(inst_cov), "instFrom": inst_cov[0] if inst_cov else None,
                      "instLast": inst_cov[-1] if inst_cov else None,   # 法人資料最新到哪一天：前端拿來判斷籌碼類「今天算好了沒」（大跌那天可能真的 0 檔，不是沒更新）
                      "tdccWeeks": len({w[0] for v in tdcc.values() for w in v}), "revenueStocks": len(revenue),
@@ -2763,23 +2788,6 @@ def _own_day(payload: dict[str, Any]) -> dict[str, Any]:
     mrl = payload.get("mrl") or {}
     return {"date": payload.get("asOf"), "models": {m["key"]: m["picks"] for m in payload.get("models") or [] if m.get("picks")},
             "mrl": {k: [{x: r.get(x) for x in ("code", "name", "close", "pct")} for r in mrl.get(k) or []] for k in ("bull", "bear", "exitLong", "exitShort")}}
-
-
-def keep_past(payload: dict[str, Any], before: dict[str, Any] | None, codes: Iterable[str], *, whole: bool) -> None:
-    """新算的 past 只有「最新那天有日K」的股票（codes）：收盤後上市先到、上櫃還沒到的那段時間，或那檔最新那天停牌，前一天選到的就會不見。
-    之前存的那份（before：前一天晚上算好的，或今天稍早算的）裡有就補回來。看族群名次的模型少了股票、名次會跟著變：整份用之前存的。
-    whole＝最新那天的日K到齊了：名次重算就是對的，跟其他模型一樣用新算的——之前存的可能是資料還沒齊時算的，一直沿用會錯到那天退出去為止。"""
-    have = set(codes)
-    stored = {p["date"]: p for p in [*((before or {}).get("past") or []), _own_day(before or {})] if p["date"]}
-    for p in payload.get("past") or []:
-        old = stored.get(p["date"])
-        if not old:
-            continue
-        for kind in ("models", "mrl"):
-            for key in {*p[kind], *old[kind]}:
-                rows = old[kind].get(key) or []
-                p[kind][key] = rows if key in GROUP_RANK_KEYS and not whole else sorted(
-                    (p[kind].get(key) or []) + [r for r in rows if r["code"] not in have], key=lambda r: r["code"])
 
 
 def day_picks(day: str | None = None) -> dict[str, Any] | None:
@@ -2865,7 +2873,6 @@ def run_once(*, force: bool = False) -> dict[str, Any]:
             payload = compute(ctx=ctx)
             status = payload.get("status")
             if status == "ok":
-                keep_past(payload, cached(), ctx["series"], whole=ctx["late"] < WHOLE_DAY_MISSING * (len(ctx["series"]) + ctx["late"]))
                 _save_cache("latest", key, payload)
                 _state["computedKey"] = key
                 _state["computeSeconds"] = payload.get("computeSeconds")

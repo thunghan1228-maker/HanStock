@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import tempfile
 import unittest
 from datetime import date, timedelta
@@ -340,55 +339,55 @@ class RunOnceTests(unittest.TestCase):
         insert(bars("2222", days[-1:]))
         done = run()
         self.assertEqual([codes(p) for p in done["past"]], want)
-        self.assertEqual([codes(p) for p in module.compute()["past"]], want)                   # 到齊了：不靠之前存的也一樣
+        self.assertEqual([codes(p) for p in module.compute()["past"]], want)                   # 直接算也一樣
 
-    def test_group_rank_models_use_the_stored_list_as_a_whole(self) -> None:
-        row = lambda code, close=1.0: {"code": code, "close": close}   # noqa: E731
-        mrl = {"bull": [], "bear": [], "exitLong": [], "exitShort": []}
-        now = {"past": [{"date": "2026-12-10", "models": {"groupPullback": [row("9101"), row("9109")], "bigInst": [row("9102", 2.0)]}, "mrl": dict(mrl)}, {"date": "2026-12-09", "models": {}, "mrl": dict(mrl)}]}
-        before = {"asOf": "2026-12-10", "models": [{"key": "groupPullback", "picks": [row("9101"), row("9103")]}, {"key": "bigInst", "picks": [row("9102"), row("9104")]}], "mrl": {"bull": [row("9105")]}}
-        whole = json.loads(json.dumps(now))
-        module.keep_past(now, before, ["9101", "9102", "9109"], whole=False)
-        self.assertEqual([r["code"] for r in now["past"][0]["models"]["groupPullback"]], ["9101", "9103"])      # 少了股票名次會變：整份用存的
-        self.assertEqual([(r["code"], r["close"]) for r in now["past"][0]["models"]["bigInst"]], [("9102", 2.0), ("9104", 1.0)])   # 有日K的用新算的，沒有的補回來
-        self.assertEqual([r["code"] for r in now["past"][0]["mrl"]["bull"]], ["9105"])
-        self.assertEqual(now["past"][1]["models"], {})                                          # 沒存過那天：不動
-        module.keep_past(now, None, [], whole=False)                                            # 第一次算、什麼都沒存過
-        self.assertEqual([r["code"] for r in now["past"][0]["models"]["groupPullback"]], ["9101", "9103"])
-        module.keep_past(whole, before, ["9101", "9102", "9109"], whole=True)                    # 到齊了：用新算的；9103 最新那天停牌才從存的補
-        self.assertEqual([r["code"] for r in whole["past"][0]["models"]["groupPullback"]], ["9101", "9103", "9109"])
-
-    def test_group_rank_list_repairs_itself_once_the_day_is_complete(self) -> None:
-        """存過的名單是資料沒齊時算的（上市先到、上櫃晚到）：沒到齊的時候先沿用，一到齊就換成重新算的，不會一直錯。"""
-        days = weekdays(date(2025, 8, 1), 331)
+    def test_group_rank_past_lists_use_the_stocks_of_that_day(self) -> None:
+        """看族群名次的模型：上櫃日K晚到、族群股停牌、那天的資料晚到，前一、兩天的名單都要跟「那天資料齊全時算的」一樣。"""
+        days = weekdays(date(2025, 8, 1), 332)
         groups = {f"測試{g:02d}": [(f"{9000 + g * 10 + k}", "") for k in range(3)] for g in range(24)}
-        early = [c for g, m in enumerate(groups.values()) for c, _ in m if g % 2]                # 先到的那一半
-        rest = [c for g, m in enumerate(groups.values()) for c, _ in m if not g % 2]
+        every = [c for m in groups.values() for c, _ in m]
+        early = [c for c in every if int(c) // 10 % 2]                                           # 先到的那一半
+        rest = [c for c in every if c not in early]
+        at = {d: i for i, d in enumerate(days)}
         def insert(codes, ds):
-            at = {d: i for i, d in enumerate(days)}
             rows = [(c, d + "T00:00:00", p, p * 1.01, p * 0.99, p, 5000) for c in codes for d in ds for p in [50 * (1 + (int(c) // 10 - 900) * 1e-4) ** at[d]]]
             with database.get_connection() as connection:
                 connection.executemany("INSERT INTO bars_1d (stock_code, bar_time, open, high, low, close, volume) VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
         def run():
             self.assertEqual(module.run_once(force=True)["status"], "ok")
-            p = module.cached()
-            return [sorted(r["code"] for r in (x["models"].get("groupPullback") or [])) for x in p["past"]]
+            return module.cached()
+        def picked(p):
+            return [r["code"] for r in p["models"].get("groupPullback") or []]
         ranked = lambda s, i: {"rank": s.hot_rank[s.dates[i]]} if s.dates[i] in s.hot_rank else None   # noqa: E731
         with patch.object(module, "_finmind", side_effect=RuntimeError("off")), patch("stock_groups.STOCK_GROUPS", groups), \
                 patch.dict(module.CONDITIONS, {"groupPullback": ranked}), patch.dict(module.SIGNALERS, {"groupPullback": module.level_signals}):
-            insert(early + rest, days[:-2])
+            insert(every, days[:-3])
+            insert(early, days[-3:-2])
+            partial = picked(module._own_day(run()))                                             # 只有一半的時候算的，之後沒再算
+            insert(rest, days[-3:-2])
+            want = [c for c in every if int(c) // 10 >= 914]                                      # 24 組取最強 10 組、每組 3 檔
+            self.assertNotEqual(partial, want)
             insert(early, days[-2:-1])
-            run()                                                                                # 倒數第二天：只有一半的時候算完就沒再算
-            partial = sorted(r["code"] for m in module.cached()["models"] if m["key"] == "groupPullback" for r in m["picks"])
+            self.assertEqual(picked(run()["past"][0]), want)                                      # 下一天也只到一半：前一天照樣是對的
             insert(rest, days[-2:-1])
-            insert(early, days[-1:])
-            self.assertEqual(run()[0], partial)                                                  # 最新那天也只到一半：沿用存的
-            insert(rest, days[-1:])
-            full = run()
-            fresh = [sorted(r["code"] for r in x["models"]["groupPullback"]) for x in module.compute()["past"]]
-        self.assertNotEqual(full[0], partial)
-        self.assertEqual(full, fresh)
-        self.assertEqual(len(full[0]), 30)                                                       # 24 組取最強 10 組、每組 3 檔
+            insert([c for c in every if c != "9201"], days[-1:])                                 # 再下一天：強勢族群有一檔停牌
+            last = run()
+        self.assertEqual([p["date"] for p in last["past"]], [days[-2], days[-3]])
+        self.assertEqual([picked(p) for p in last["past"]], [want, want])                         # 停牌那檔、同族群另外兩檔都在，也沒有多出別的族群
+        self.assertNotIn("9201", picked(module._own_day(last)))                                   # 最新那天照舊只看有日K的
+
+    def test_past_multi_combo_counts_a_stock_without_todays_bar(self) -> None:
+        """多模型共振要看那檔其他模型的紀錄：最新那天停牌的，紀錄也要算到。"""
+        days = weekdays(date(2025, 8, 1), 331)
+        with database.get_connection() as connection:
+            connection.executemany("INSERT INTO bars_1d (stock_code, bar_time, open, high, low, close, volume) VALUES (?, ?, 50, 51, 49, 50, 5000)",
+                                   [(c, d + "T00:00:00") for c, ds in (("1111", days), ("2222", days[:-1])) for d in ds])
+        fire = lambda s, i: {"n": 1} if s.dates[i] == days[-2] else None   # noqa: E731
+        combo = lambda s, i: {"models": sorted(k for k, v in s.hits.items() if i in v)} if any(i in v for v in s.hits.values()) else None   # noqa: E731
+        with patch.object(module, "_finmind", side_effect=RuntimeError("off")), patch.dict(module.CONDITIONS, {"bigInst": fire, "multiCombo": combo}):
+            self.assertEqual(module.run_once(force=True)["status"], "ok")
+        got = module.cached()["past"][0]["models"]["multiCombo"]
+        self.assertEqual([(r["code"], "bigInst" in r["why"]["models"]) for r in got], [("1111", True), ("2222", True)])
 
     def test_run_once_computes_and_caches_even_when_finmind_fails(self) -> None:
         days = weekdays(date(2025, 8, 1), 330)
