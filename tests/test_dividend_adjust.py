@@ -82,6 +82,23 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(module.last_event_date(), "2025-10-24")                # 最後一筆是除權（永光、倍力 10/24）
         self.assertEqual(module.event_counts()["twse"]["n"], 3)
 
+    def test_few_codes_read_only_their_rows(self) -> None:
+        """只要幾檔時只讀那幾檔（開一檔日K 不能把全市場的除權息整張讀進來），結果跟整張讀再挑一樣。"""
+        module.save_events([{"code": str(1000 + i), "date": f"2025-{1 + i % 12:02d}-10", "prevClose": 100.0, "refPrice": 99.0 - i % 5, "source": "twse"} for i in range(700)])
+        whole, real, seen = module.load_events(), module.get_connection, []
+
+        def traced():
+            connection = real()
+            connection.set_trace_callback(seen.append)
+            return connection
+
+        with patch.object(module, "get_connection", traced):
+            self.assertEqual(module.load_events([" 1005", "1690", "9999"]), {c: whole[c] for c in ("1005", "1690")})
+            self.assertTrue([q for q in seen if "FROM dividend_events" in q and "stock_code IN" in q], seen)
+            self.assertEqual(module.load_events([]), {})
+            self.assertEqual(module.load_events(whole), whole)      # 檔數多：照舊整張讀
+            self.assertEqual(module.load_events(["1005"], skip_sources=["twse"]), {})
+
     def test_rights_events_only_when_asked(self) -> None:
         """除權、除權息存起來，但預設（均線分數、細產業指數）不用；K 線圖還原日線用 include_rights=True。"""
         self.assertFalse(module.has_rights_events())

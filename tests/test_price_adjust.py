@@ -102,6 +102,22 @@ class SaveTests(unittest.TestCase):
         self.db_patch.stop()
         self.temp_dir.cleanup()
 
+    def test_few_codes_read_only_their_rows(self) -> None:
+        """只要幾檔時只讀那幾檔，結果跟整張讀再挑一樣。"""
+        module.save_events([{"code": str(1000 + i), "date": "2025-06-18", "prevClose": 100.0, "refPrice": 50.0, "source": "twse", "kind": "par"} for i in range(700)])
+        whole, real, seen = module.load_events(), module.get_connection, []
+
+        def traced():
+            connection = real()
+            connection.set_trace_callback(seen.append)
+            return connection
+
+        with patch.object(module, "get_connection", traced):
+            self.assertEqual(module.load_events([" 1005", "1690", "9999"]), {c: whole[c] for c in ("1005", "1690")})
+            self.assertTrue([q for q in seen if "FROM price_adjust_events" in q and "stock_code IN" in q], seen)
+            self.assertEqual(module.load_events([]), {})
+            self.assertEqual(module.load_events(whole), whole)
+
     def test_source_priority_and_version(self) -> None:
         v0 = module.events_version()
         module.save_events([{"code": "0050", "date": "2025-06-18", "prevClose": 188.65, "refPrice": 47.5, "factor": 0.2518, "source": "inferred", "kind": "inferred"}])
