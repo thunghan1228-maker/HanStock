@@ -82,6 +82,40 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(module.last_event_date(), "2025-10-24")                # 最後一筆是除權（永光、倍力 10/24）
         self.assertEqual(module.event_counts()["twse"]["n"], 3)
 
+    def test_exchange_base_price(self) -> None:
+        """交易所的開盤基準價：兩邊欄位名稱不同；晚一點才有也會補上，但還原價沒有變所以不算「變」。"""
+        twse = {"fields": ["資料日期", "股票代號", "股票名稱", "除權息前收盤價", "除權息參考價", "權值+息值", "權/息", "漲停價格", "跌停價格", "開盤競價基準", "減除股利參考價"],
+                "data": [["115年07月09日", "9101", "測試", "1,000.00", "940.00", "60.00", "權", "1,100.00", "900.00", "1,000.00", "1,000.00"]]}
+        tpex = {"fields": ["除權息日期", "代號", "名稱", "除權息前收盤價", "除權息參考價", "權值", "息值", "權值+息值", "權/息", "漲停價", "跌停價", "開始交易基準價", "減除股利參考價"],
+                "data": [["115/07/10", "9102", "測試", "50.00", "47.10", "2.90", "0.00", "2.90", "除權", "55.00", "45.00", "50.00", "50.00"]]}
+        events = module.parse_table(twse, source="twse") + module.parse_table(tpex, source="tpex")
+        self.assertEqual([(e["code"], e["refPrice"], e["basePrice"]) for e in events], [("9101", 940.0, 1000.0), ("9102", 47.1, 50.0)])
+        self.assertEqual({e["basePrice"] for e in module.parse_table(TWSE_PAYLOAD, source="twse")}, {None})                 # 沒有這一欄
+        for odd in ("--", "", "0.00", "5.00", "9,999,999.00", "nan"):                                                       # 沒有、打錯、欄位跑掉：當作沒有
+            row = [*twse["data"][0][:9], odd, ""]
+            self.assertEqual([e["basePrice"] for e in module.parse_table({**twse, "data": [row]}, source="twse")], [None], odd)
+        self.assertEqual(module.save_events([{**e, "basePrice": None} for e in events]), 2)
+        self.assertEqual(module.recent_events("2026-07-10")["9102"], [("2026-07-10", 50.0, 0.942, None)])
+        self.assertEqual(module.save_events(events), 0)
+        self.assertEqual(module.recent_events("2026-07-10")["9102"], [("2026-07-10", 50.0, 0.942, 50.0)])
+        self.assertEqual(module.save_events([{**e, "basePrice": None} for e in events]), 0)                                  # 這次沒抓到：留著原來的
+        self.assertEqual(module.recent_events("2026-07-09"), {"9101": [("2026-07-09", 1000.0, 0.94, 1000.0)]})               # 還沒到的不給
+        self.assertEqual(module.recent_events("2026-07-30"), {})                                                             # 太久以前的不給
+        self.assertEqual(module.event_counts()["tpex"]["base"], 1)
+
+    def test_a_database_from_before_the_base_price_gets_the_column(self) -> None:
+        with database.get_connection() as connection:
+            connection.execute("""CREATE TABLE dividend_events (stock_code TEXT NOT NULL, ex_date TEXT NOT NULL, prev_close REAL NOT NULL, ref_price REAL NOT NULL, factor REAL NOT NULL,
+                                  source TEXT NOT NULL, note TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (stock_code, ex_date))""")
+            connection.execute("INSERT INTO dividend_events VALUES ('9101', '2026-07-09', 100, 94, 0.94, 'twse', '權', 'x')")
+        module.prepare()                                                                                                     # 開機先加好；叫兩次也沒事
+        module.prepare()
+        with database.get_connection() as connection:
+            self.assertIn("base_price", [r[1] for r in connection.execute("PRAGMA table_info(dividend_events)")])
+        self.assertEqual(module.recent_events("2026-07-09"), {"9101": [("2026-07-09", 100.0, 0.94, None)]})
+        self.assertEqual(module.save_events([{"code": "9101", "date": "2026-07-09", "prevClose": 100.0, "refPrice": 94.0, "basePrice": 100.0, "source": "twse", "note": "權"}]), 0)
+        self.assertEqual(module.recent_events("2026-07-09"), {"9101": [("2026-07-09", 100.0, 0.94, 100.0)]})
+
     def test_few_codes_read_only_their_rows(self) -> None:
         """只要幾檔時只讀那幾檔（開一檔日K 不能把全市場的除權息整張讀進來），結果跟整張讀再挑一樣。"""
         module.save_events([{"code": str(1000 + i), "date": f"2025-{1 + i % 12:02d}-10", "prevClose": 100.0, "refPrice": 99.0 - i % 5, "source": "twse"} for i in range(700)])

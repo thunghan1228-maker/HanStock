@@ -214,7 +214,8 @@ def _rows(book: dict[str, Any], day: str, quotes: dict[str, dict[str, Any]], mar
     stocks = [(code, e) for code, e in sorted(book["entries"].items()) if lamp4._is_stock(code) and getattr(e, "band", None)]
     done = {code: lamp4._on(e, day) for code, e in stocks if _day_of(e, day)}
     done = {code: x for code, x in done.items() if x is not None}
-    skip = lamp4._unchecked(flip_live, day, done)
+    events = lamp4.exchange_bases(book, day)
+    skip, bases = lamp4._check_refs(flip_live, day, done, events)
     prev_day = previous_trading_day(day).isoformat()
     rows, bars, behind = [], 0, 0
     for code, e in stocks:
@@ -222,7 +223,7 @@ def _rows(book: dict[str, Any], day: str, quotes: dict[str, dict[str, Any]], mar
         if x is not None:
             if code in skip:
                 continue
-            ref = x.raw_prev * e.factor_between(x.prev_date, day) if x.raw_prev else None
+            ref = bases.get(code) or (x.raw_prev * e.factor_between(x.prev_date, day) if x.raw_prev else None)
             rows.append(_row(code, e.name or "", x.raw_last, ref, _day_of(e, day), margin.get(code), "k"))
             bars += 1
             continue
@@ -230,10 +231,14 @@ def _rows(book: dict[str, Any], day: str, quotes: dict[str, dict[str, Any]], mar
         if q is None or e.last_date >= day:
             continue
         ref = float(q["ref"]) if q.get("ref") else e.raw_last
-        if e.last_date < prev_day and not (q.get("ref") and flip_live.ref_ok(ref, e.raw_last, e.factor_between(e.last_date, day))):
+        factor = e.factor_between(e.last_date, day)
+        base, same = lamp4.base_of(events.get(code, ()), e.raw_last, e.last_date, day, factor)
+        known = same and flip_live.ref_ok(ref, base, 1.0)      # 今天除權息、事件已經有：位階照事件因子算（跟收盤後的日K、K 線圖一樣），漲跌照交易所的參考價
+        if e.last_date < prev_day and not known and not (q.get("ref") and flip_live.ref_ok(ref, e.raw_last, factor)):
             behind += 1                                    # 昨天有成交、日K沒到（只是昨天沒成交的，參考價會等於最後一根收盤）
             continue
-        rows.append(_row(code, e.name or "", q["price"], ref, live_day(e.band["seed"], e.raw_last, q["price"], ref, q["volume"]), margin.get(code), q["src"]))
+        rows.append(_row(code, e.name or "", q["price"], ref, live_day(e.band["seed"], e.raw_last, q["price"], e.raw_last * factor if known else ref, q["volume"]),
+                         margin.get(code), q["src"]))
     return rows, bars, len(skip), behind
 
 

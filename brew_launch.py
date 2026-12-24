@@ -106,6 +106,11 @@ def skipped_codes() -> set[str]:
     return {code for code, names in memberships.items() if names and names <= SKIP_GROUPS}
 
 
+def bars_since(as_of: str) -> str:
+    """收到 as_of 那天為止的名單（_load_bars 的 session＝隔天）用到哪一天以後的日K。"""
+    return (datetime.strptime(as_of, "%Y-%m-%d") + timedelta(days=1 - LOOKBACK_CALENDAR_DAYS)).strftime("%Y-%m-%d")
+
+
 def _load_bars(codes: list[str], *, session: str) -> dict[str, list[tuple[str, float, float, float, int]]]:
     """{代號: [(日期, 高, 低, 收, 量張), ...舊到新]}，只取 session 之前的日K。"""
     initialize_database()

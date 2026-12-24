@@ -20,6 +20,8 @@ import logging
 from datetime import datetime, timedelta
 from typing import Any
 
+import day_versions
+import list_cache
 from margin_balance import metrics as margin_metrics
 
 logger = logging.getLogger(__name__)
@@ -202,16 +204,48 @@ def _group_members(groups: list[str]) -> dict[str, list[str]]:
 
 
 def payload(as_of: str | None = None, groups: list[str] | None = None, codes: list[str] | None = None, limit: int = 60) -> dict[str, Any]:
-    """名單：指定族群（沒給用預設三個、給 all 就是全部族群）加上額外代號，照 B 的距離排（已破的在最前面）。"""
-    from brew_launch import _latest_bar_date, _load_bars
-    from brew_launch_history import _markets, group_and_name
-    from stock_groups import SPECIAL_GROUP_NAMES, STOCK_GROUPS
+    """名單：指定族群（沒給用預設三個、給 all 就是全部族群）加上額外代號，照 B 的距離排（已破的在最前面）。
+    全部族群的那一份算一次就記著（list_cache，2026-12-24），日K、融資餘額、上市上櫃別有變才重算；融資餘額剛好讀不到的那次不記。"""
+    from brew_launch import _latest_bar_date
 
     as_of = as_of or _latest_bar_date()
+    if not as_of or codes or not groups or "all" not in groups:
+        return _payload(as_of, groups, codes, limit)
+    return list_cache.cached(*cache_key(as_of, limit), lambda: _payload(as_of, ["all"], None, limit), keep=lambda out: "marginError" not in out)
+
+
+def cache_key(as_of: str, limit: int) -> tuple[Any, Any]:
+    """全部族群那一份的 (哪一份, 用到的日K、融資餘額的版本和每檔上市還是上櫃)：版本要在查資料之前拿。上市上櫃決定斷頭線的成數，轉上市那天要跟著變。"""
+    from brew_launch import bars_since
+    from brew_launch_history import _markets
+    from database import initialize_database
+
+    initialize_database()                                  # 全新的資料庫：表還沒建
+    codes = sorted({c for cs in _group_members(_all_groups()).values() for c in cs})
+    return (("margin-call", as_of, limit),
+            (day_versions.bars_1d.between(bars_since(as_of), as_of), day_versions.margin_daily.between(_margin_since(as_of), as_of),
+             frozenset(_markets(codes).items())))
+
+
+def _all_groups() -> list[str]:
+    from stock_groups import SPECIAL_GROUP_NAMES, STOCK_GROUPS
+
+    return [g for g in STOCK_GROUPS if g not in SPECIAL_GROUP_NAMES]
+
+
+def _margin_since(as_of: str) -> str:
+    return (datetime.strptime(as_of, "%Y-%m-%d") - timedelta(days=60)).strftime("%Y-%m-%d")
+
+
+def _payload(as_of: str | None, groups: list[str] | None, codes: list[str] | None, limit: int) -> dict[str, Any]:
+    from brew_launch import _load_bars
+    from brew_launch_history import _markets, group_and_name
+    from stock_groups import STOCK_GROUPS
+
     if not as_of:
         return {"status": "empty", "date": None, "reason": "還沒有日K資料"}
     if groups and "all" in groups:
-        names = [g for g in STOCK_GROUPS if g not in SPECIAL_GROUP_NAMES]
+        names = _all_groups()
     else:
         names = [g for g in (groups or list(DEFAULT_GROUPS)) if g in STOCK_GROUPS]
     members = _group_members(names)
@@ -228,12 +262,14 @@ def payload(as_of: str | None = None, groups: list[str] | None = None, codes: li
     opens = _load_open_map(wanted, as_of)
     rows: list[dict[str, Any]] = []
     margin_hist: dict[str, dict[str, dict[str, int]]] = {}
+    failed: dict[str, Any] = {}
     try:
         from margin_balance import history as margin_history
 
-        margin_hist = margin_history(wanted, (datetime.strptime(as_of, "%Y-%m-%d") - timedelta(days=60)).strftime("%Y-%m-%d"), as_of)
+        margin_hist = margin_history(wanted, _margin_since(as_of), as_of)
     except Exception:  # noqa: BLE001
         logger.exception("融資餘額讀取失敗")
+        failed = {"marginError": True}
     for code in wanted:
         full = [b for b in bars_by_code.get(code, []) if b[0] <= as_of]
         bars = [(b[0], b[1], b[3]) for b in full]
@@ -254,4 +290,4 @@ def payload(as_of: str | None = None, groups: list[str] | None = None, codes: li
                "aNew": pick(lambda r: r["aNew"]), "bNew": pick(lambda r: r["bNew"])}
     return {"status": "ok", "date": as_of, "groups": names, "counts": counts, "summary": summary, "rows": rows[:max(1, min(limit, 1000))],
             "rule": {"factorTse": FACTOR_TSE, "factorOtc": FACTOR_OTC, "highDays": HIGH_DAYS, "maDays": MA_DAYS, "nearPct": NEAR_LIMIT_PCT,
-                     "summaryNearPct": SUMMARY_NEAR_PCT}}
+                     "summaryNearPct": SUMMARY_NEAR_PCT}, **failed}

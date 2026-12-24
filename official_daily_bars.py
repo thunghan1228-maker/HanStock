@@ -11,6 +11,7 @@ from typing import Any, Callable, Iterable
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+import day_versions
 from database import get_connection, initialize_database
 
 TWSE_DAILY_URL = "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX"
@@ -429,7 +430,10 @@ def _save_day(rows: list[dict[str, Any]]) -> int:
             """,
             bar_rows,
         )
-        return connection.total_changes - changes_before_bars
+        changed = connection.total_changes - changes_before_bars
+    if changed:
+        day_versions.bars_1d.touched(row[1] for row in bar_rows)
+    return changed
 
 
 # 2026-12-05 日K成交量修正：2026-11-24 全部股票的日K只有正常成交量的 3～30%，而且很多檔開盤價＝收盤價（2330 開 2230 收 2230）——
@@ -565,7 +569,10 @@ def _upsert_day(rows: list[dict[str, Any]]) -> int:
             """,
             bar_rows,
         )
-        return connection.total_changes - changes_before_bars
+        changed = connection.total_changes - changes_before_bars
+    if changed:
+        day_versions.bars_1d.touched(row[1] for row in bar_rows)
+    return changed
 
 
 def _suspect_volume_days(start: date, end: date) -> set[date]:
@@ -1036,6 +1043,8 @@ def raise_volumes(trade_date: date, rows: list[dict[str, Any]]) -> dict[str, int
         if updates:
             connection.executemany("UPDATE bars_1d SET volume = ? WHERE stock_code = ? AND bar_time = ? AND volume < ?", updates)
             out["raised"] = len(updates)
+    if out["raised"]:
+        day_versions.bars_1d.touched([day])
     return out
 
 

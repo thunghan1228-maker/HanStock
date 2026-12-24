@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import day_versions
 from database import get_connection, initialize_database
 
 
@@ -89,11 +90,14 @@ def prune_old_daily_bars(keep_days: int = 365) -> int:
         return 0
     cutoff_date = dates[-1]
     with get_connection() as connection:
+        days = [r[0] for r in connection.execute("SELECT DISTINCT substr(bar_time, 1, 10) FROM bars_1d WHERE bar_time < ?", (cutoff_date,))]
         cursor = connection.execute(
             "DELETE FROM bars_1d WHERE bar_time < ?",
             (cutoff_date,),
         )
-        return int(cursor.rowcount or 0)
+        removed = int(cursor.rowcount or 0)
+    day_versions.bars_1d.touched(days)
+    return removed
 
 
 def daily_bars_storage_status() -> dict[str, Any]:

@@ -26,6 +26,7 @@
 from __future__ import annotations
 
 import re
+import sqlite3
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Iterable
 
@@ -47,10 +48,16 @@ def _schema(connection) -> None:
         """CREATE TABLE IF NOT EXISTS dividend_events (
             stock_code TEXT NOT NULL, ex_date TEXT NOT NULL,
             prev_close REAL NOT NULL, ref_price REAL NOT NULL, factor REAL NOT NULL,
-            source TEXT NOT NULL, note TEXT, updated_at TEXT NOT NULL,
+            source TEXT NOT NULL, note TEXT, updated_at TEXT NOT NULL, base_price REAL,
             PRIMARY KEY (stock_code, ex_date)
         )"""
     )
+    if not any(r[1] == "base_price" for r in connection.execute("PRAGMA table_info(dividend_events)")):   # 2026-12-24 以前的資料庫沒有這一欄
+        try:
+            connection.execute("ALTER TABLE dividend_events ADD COLUMN base_price REAL")
+        except sqlite3.OperationalError as exc:            # 另一個執行緒剛好先加了
+            if "duplicate column" not in str(exc):
+                raise
 
 
 def _now() -> str:
@@ -90,7 +97,8 @@ def _price(text: Any) -> float | None:
 
 def parse_table(payload: Any, *, source: str) -> list[dict[str, Any]]:
     """證交所 TWT49U（fields＋data）、櫃買 exDailyQ（tables[0] 或鏡像存的 fields＋data）→ 事件列。
-    欄位用名稱找：資料日期／除權息日期、股票代號／代號、除權息前收盤價、除權息參考價（兩邊名稱一樣）。"""
+    欄位用名稱找：資料日期／除權息日期、股票代號／代號、除權息前收盤價、除權息參考價（兩邊名稱一樣）；
+    basePrice＝交易所那天的開盤基準價（證交所「開盤競價基準」、櫃買「開始交易基準價」，漲跌幅從這個價位算），沒有這欄＝None。"""
     if not isinstance(payload, dict):
         return []
     fields, data = payload.get("fields"), payload.get("data")
@@ -112,6 +120,7 @@ def parse_table(payload: Any, *, source: str) -> list[dict[str, Any]]:
     i_prev = find("除權息前收盤價")
     i_ref = find("除權息參考價")
     i_kind = find("權/息")
+    i_base = find("開盤競價基準", "開始交易基準價")
     if None in (i_date, i_code, i_prev, i_ref):
         return []
     out = []
@@ -132,12 +141,16 @@ def parse_table(payload: Any, *, source: str) -> list[dict[str, Any]]:
         note = str(row[i_kind]).strip() if i_kind is not None and i_kind < len(row) else None
         if not note or ("息" not in note and "權" not in note):   # 2026-12-03：除權、除權息也存（K 線圖蔡老師版照 XQ 還原日線要用）；均線分數照舊只用純除息（load_events 預設濾掉）
             continue
-        out.append({"code": code, "date": day, "prevClose": prev, "refPrice": ref, "factor": factor, "source": source, "note": note})
+        base = _price(row[i_base]) if i_base is not None and i_base < len(row) else None
+        if base and not MIN_FACTOR <= base / prev <= MAX_FACTOR:      # 欄位跑掉、打錯：當作沒有
+            base = None
+        out.append({"code": code, "date": day, "prevClose": prev, "refPrice": ref, "factor": factor, "source": source, "note": note,
+                    "basePrice": base})
     return out
 
 
 def save_events(events: Iterable[dict[str, Any]]) -> int:
-    """寫入事件；回「新增或內容有變」的筆數（沒變的不算，呼叫端用它判斷要不要重算黑龍表）。"""
+    """寫入事件；回「新增或內容有變」的筆數（沒變的不算，呼叫端用它判斷要不要重算黑龍表；只補上開盤基準價的不算，還原價沒有變）。"""
     rows = [e for e in events if e.get("prevClose") and e.get("refPrice")]
     if not rows:
         return 0
@@ -145,21 +158,27 @@ def save_events(events: Iterable[dict[str, Any]]) -> int:
     changed = 0
     with get_connection() as connection:
         _schema(connection)
-        existing = {(str(r["stock_code"]), str(r["ex_date"])): (float(r["prev_close"]), float(r["ref_price"]))
-                    for r in connection.execute("SELECT stock_code, ex_date, prev_close, ref_price FROM dividend_events").fetchall()}
+        existing, bases = {}, {}
+        for r in connection.execute("SELECT stock_code, ex_date, prev_close, ref_price, base_price FROM dividend_events").fetchall():
+            key = (str(r["stock_code"]), str(r["ex_date"]))
+            existing[key], bases[key] = (float(r["prev_close"]), float(r["ref_price"])), r["base_price"]
         for e in rows:
             key = (str(e["code"]).strip().upper(), str(e["date"])[:10])
+            base = e.get("basePrice")
             if existing.get(key) == (float(e["prevClose"]), float(e["refPrice"])):
+                if base and base != bases.get(key):
+                    connection.execute("UPDATE dividend_events SET base_price = ?, updated_at = ? WHERE stock_code = ? AND ex_date = ?", (base, _now(), *key))
+                    bases[key] = base
                 continue
             connection.execute(
-                """INSERT INTO dividend_events (stock_code, ex_date, prev_close, ref_price, factor, source, note, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """INSERT INTO dividend_events (stock_code, ex_date, prev_close, ref_price, factor, source, note, updated_at, base_price)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(stock_code, ex_date) DO UPDATE SET prev_close=excluded.prev_close, ref_price=excluded.ref_price,
-                     factor=excluded.factor, source=excluded.source, note=excluded.note, updated_at=excluded.updated_at""",
+                     factor=excluded.factor, source=excluded.source, note=excluded.note, updated_at=excluded.updated_at, base_price=excluded.base_price""",
                 (key[0], key[1], float(e["prevClose"]), float(e["refPrice"]), round(float(e["refPrice"]) / float(e["prevClose"]), 8),
-                 e["source"], e.get("note"), _now()),
+                 e["source"], e.get("note"), _now(), base),
             )
-            existing[key] = (float(e["prevClose"]), float(e["refPrice"]))
+            existing[key], bases[key] = (float(e["prevClose"]), float(e["refPrice"])), base
             changed += 1
     return changed
 
@@ -187,6 +206,27 @@ def load_events(codes: Iterable[str] | None = None, *, skip_sources: Iterable[st
         if (wanted is not None and code not in wanted) or not (MIN_FACTOR <= factor <= MAX_FACTOR):
             continue
         out.setdefault(code, []).append((str(r["ex_date"]), factor))
+    return out
+
+
+def prepare() -> None:
+    """開機、背景工作還沒開始寫資料庫的時候先把表和欄位弄好（加欄位要等別人寫完，不要留給第一個看 K 線的人等）。"""
+    with get_connection() as connection:
+        _schema(connection)
+
+
+def recent_events(day: str, days: int = 14) -> dict[str, list[tuple[str, float, float, float | None]]]:
+    """day 以前（含）最近幾個日曆天除權息的：{代號: [(除權息日, 前一天收盤, 還原因子, 交易所的開盤基準價), ...舊到新]}。
+    開盤基準價平常＝除權息參考價（照升降單位進位）；現金增資的部分交易所不扣，所以增資除權那天會比參考價高（櫃買 2026 年 43 次）。"""
+    since = (date.fromisoformat(day) - timedelta(days=days)).isoformat()
+    out: dict[str, list[tuple[str, float, float, float | None]]] = {}
+    with get_connection() as connection:
+        _schema(connection)
+        rows = connection.execute("SELECT stock_code, ex_date, prev_close, factor, base_price FROM dividend_events WHERE ex_date > ? AND ex_date <= ? ORDER BY ex_date",
+                                  (since, day)).fetchall()
+    for r in rows:
+        out.setdefault(str(r["stock_code"]), []).append(
+            (str(r["ex_date"]), float(r["prev_close"]), float(r["factor"]), float(r["base_price"]) if r["base_price"] else None))
     return out
 
 
@@ -238,12 +278,12 @@ def last_event_date() -> str | None:
 
 
 def event_counts() -> dict[str, Any]:
-    """診斷：各來源筆數、最早／最晚除權息日。"""
+    """診斷：各來源筆數、最早／最晚除權息日、有開盤基準價的幾筆。"""
     initialize_database()
     with get_connection() as connection:
         _schema(connection)
-        rows = connection.execute("SELECT source, COUNT(*) AS n, MIN(ex_date) AS a, MAX(ex_date) AS b FROM dividend_events GROUP BY source").fetchall()
-    return {str(r["source"]): {"n": int(r["n"]), "from": r["a"], "to": r["b"]} for r in rows}
+        rows = connection.execute("SELECT source, COUNT(*) AS n, MIN(ex_date) AS a, MAX(ex_date) AS b, COUNT(base_price) AS p FROM dividend_events GROUP BY source").fetchall()
+    return {str(r["source"]): {"n": int(r["n"]), "from": r["a"], "to": r["b"], "base": int(r["p"])} for r in rows}
 
 
 def adjust(bars: list[tuple], events: list[tuple[str, float]] | None) -> list[tuple]:

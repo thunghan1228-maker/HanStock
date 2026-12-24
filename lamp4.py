@@ -11,7 +11,7 @@
 建 book 的時候順手算好放在每檔的 Entry.lamp —— 不另外讀日K、不寫資料庫、不問永豐。給網頁：/api/hub/lamp4（persistent_app.py）。
 也可以問前一、兩個交易日的（date＝那一天；2026-12-23 使用者：選股頁切「前一天」時，首次、密集 4 天燈也要有）：建 book 時順手把倒數第二、三根
 當成最後一根各整理一份（summarize 的 back），列出來的就是那天收盤後看到的名單。再往前的沒有留。
-那天日K只到一部分（上市先到、上櫃晚到）：先到的照列、complete＝False；除權息事件還沒補的幾檔不列（_unchecked）。
+那天日K只到一部分（上市先到、上櫃晚到）：先到的照列、complete＝False；除權息事件還沒補的幾檔不列（_check_refs）。
 這只是「價格創了幾種天數的新高／新低」的名單，不是買賣訊號。
 """
 
@@ -124,10 +124,11 @@ def _is_stock(code: str) -> bool:
     return len(code) == 4 and code.isdigit() and not code.startswith("00")
 
 
-def _row(code: str, e: Any) -> list[Any]:
+def _row(code: str, e: Any, base: float | None = None) -> list[Any]:
+    """base＝交易所那天的開盤基準價（除權息那天才有，base_of）；沒給就用事件因子算。"""
     chg = None
     if e.raw_prev:
-        ref = e.raw_prev * e.factor_between(e.prev_date, e.last_date)      # 除權息日：參考價＝前一天收盤 × 那天的事件因子
+        ref = base or e.raw_prev * e.factor_between(e.prev_date, e.last_date)      # 除權息日：參考價＝前一天收盤 × 那天的事件因子
         if ref > 0:
             chg = round((e.raw_last / ref - 1) * 100, 2)
     s = e.lamp
@@ -156,19 +157,69 @@ def _market_days(book: dict[str, Any]) -> list[str]:
     return days
 
 
-def _unchecked(flip_live: Any, day: str, entries: dict[str, Any]) -> set[str]:
-    """那天除權息（或減資）事件還沒補進來的幾檔：盤中報價的參考價跟「前一根收盤 × 事件因子」對不上，到現在的 book 還是對不上。
-    這種的還原價是錯的，除息缺口會被當成跌破、亮出假的地燈 → 不列。跟翻轉直線收盤確認不算的是同一批（flip_live.confirm 的 unchecked）；
-    事件補進來以後 book 會換，自己就回來。只在 book 換了、重排名單的時候讀一次那天存的那一筆，平常回應不碰資料庫。
-    entries＝那天要列的每一檔（問前一天的時候已經換成那天的樣子）。"""
+_bases: dict[Any, dict[str, Any]] = {}
+
+
+def exchange_bases(book: dict[str, Any], day: str) -> dict[str, list[tuple[str, float, float, float | None]]]:
+    """day 以前最近幾天的除權息事件（dividend_adjust.recent_events）；讀不到就當沒有：名單照出、對不上的照舊不列。
+    同一個 book 只讀一次（band_board 盤中每 5 秒算一次，不要每次都讀資料庫）；事件有新的、有改過，book 的 key 十分鐘內會換。讀不到的不記。"""
+    import database
+    import dividend_adjust
+
+    key = (str(database.DATABASE_PATH), book.get("key"), day)
+    hit = _bases.get(key)
+    if hit is not None:
+        return hit
+    try:
+        out = dividend_adjust.recent_events(day)
+        if len(_bases) > 8:
+            _bases.clear()
+        _bases[key] = out
+        return out
+    except Exception:  # noqa: BLE001
+        logger.warning("四組天燈：%s 的除權息事件讀不到", day, exc_info=True)
+        return {}
+
+
+def base_of(events: Sequence[tuple[str, float, float, float | None]], close: float | None, after: str | None, day: str, factor: float) -> tuple[float | None, bool]:
+    """回 (交易所那天的開盤基準價, 手上的還原因子是不是剛好就是那個事件)。
+    after＝手上前一根日K的日期、close＝它的收盤、factor＝book 在那段日子的還原因子。基準價只在「那段日子剛好一個事件、事件記的前一天收盤跟手上的一樣」時才有；
+    同一段日子還有減資、分割（因子不只那個事件）的不給，照因子算。
+    現金增資除權那天基準價沒有扣掉增資那部分，跟「前一根收盤 × 因子」不一樣，但事件有、還原價是對的（2026-12-24：這種股票那天收盤後從名單消失）。"""
+    hits = [x for x in events if (after is None or x[0] > after) and x[0] <= day]
+    if len(hits) != 1 or close is None or abs(hits[0][1] - close) > 1e-6 or not hits[0][3]:
+        return None, False
+    same = abs(factor / hits[0][2] - 1) < 1e-6
+    if not same and abs(factor - 1) > 1e-6:                # 因子＝1：事件比 book 晚進來，還沒還原，但漲跌還是照交易所的
+        return None, False
+    return hits[0][3], same
+
+
+def _check_refs(flip_live: Any, day: str, entries: dict[str, Any], events: dict[str, Any]) -> tuple[set[str], dict[str, float]]:
+    """回 (不列的, {代號: 交易所那天的開盤基準價}：除權息那天算漲跌用)。
+    不列的＝那天除權息（或減資）事件還沒補進來的幾檔：盤中報價的參考價跟「前一根收盤 × 事件因子」對不上，到現在的 book 還是對不上。
+    這種的還原價是錯的，除息缺口會被當成跌破、亮出假的地燈 → 不列。事件補進來以後 book 會換，自己就回來。
+    book 裡有那個事件、參考價就是交易所的基準價的（現金增資除權），還原價是對的 → 照列；翻轉直線收盤確認（flip_live.confirm）還是不算它。
+    只在 book 換了、重排名單的時候讀一次那天存的那一筆，平常回應不碰資料庫。entries＝那天要列的每一檔（問前一天的時候已經換成那天的樣子）。"""
+    bases, known = {}, set()
+    for code, e in entries.items():
+        if code in events:
+            base, same = base_of(events[code], e.raw_prev, e.prev_date, day, e.factor_between(e.prev_date, day))
+            if base:
+                bases[code] = base
+                if same:
+                    known.add(code)
     try:
         mismatch = flip_live._load_payload(day).get("refMismatch") or {}
-        if not mismatch:
-            return set()
-        return {code for code, e in entries.items() if code in mismatch and flip_live._mismatch_still(mismatch[code], e, day)}
+        skip = {code for code, e in entries.items() if code in mismatch and flip_live._mismatch_still(mismatch[code], e, day)}
+        for code in skip & known:
+            m = mismatch[code]
+            if isinstance(m, dict) and m.get("ref") and flip_live.ref_ok(float(m["ref"]), bases[code], 1.0):
+                skip = skip - {code}
+        return skip, bases
     except Exception:  # noqa: BLE001 - 讀不到就當沒有：名單照出
         logger.warning("四組天燈：%s 的參考價核對讀不到，名單照出", day, exc_info=True)
-        return set()
+        return set(), bases
 
 
 def payload(book: dict[str, Any] | None = None, date: str | None = None) -> dict[str, Any]:
@@ -198,8 +249,8 @@ def payload(book: dict[str, Any] | None = None, date: str | None = None) -> dict
         return {"status": "none", "date": as_of, "count": 0, "rows": [], **base}
     stocks = [(code, e) for code, e in sorted(book["entries"].items()) if _is_stock(code) and e.lamp]
     today = [(code, d) for code, d in ((code, _on(e, as_of)) for code, e in stocks) if d is not None]
-    skip = _unchecked(flip_live, as_of, dict(today))
-    rows = [_row(code, e) for code, e in today if code not in skip]
+    skip, bases = _check_refs(flip_live, as_of, dict(today), exchange_bases(book, as_of))
+    rows = [_row(code, e, bases.get(code)) for code, e in today if code not in skip]
     # 那天的日K還沒到齊（上市先到、上櫃晚一點）：先到的照列，complete＝False 讓網頁標「還沒到齊」；全到了（翻轉直線那邊補進來）book 會換、這裡跟著重排。
     # 分母＝book 裡的股票（最近 10 個交易日有成交的才在 book 裡：下市、長期停牌的本來就不在），到九成就算齊（跟翻轉直線收盤確認同一個門檻）
     complete = bool(today) and len(today) >= len(stocks) * flip_live.COMPLETE_RATIO

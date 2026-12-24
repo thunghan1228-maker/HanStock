@@ -127,6 +127,10 @@ class PayloadTests(unittest.TestCase):
     def test_payload_lists_only_stocks_with_patterns(self) -> None:
         from unittest.mock import patch
 
+        import list_cache
+
+        list_cache.clear()
+        self.addCleanup(list_cache.clear)
         w_bars = series([(100.0, 60), (80, 40), (92, 15), (80.8, 15), (88, 8)], 100.0)
         flat = series([(100, 110)], 100.0)
         as_of = w_bars[-1][0]
