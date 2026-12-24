@@ -79,7 +79,7 @@ class BandRuleTests(unittest.TestCase):
         bars = _dicts(_wave())
         seed, want = bb.summarize(bars[:-1], bars[:-1])["seed"], bb.summarize(bars, bars)["days"][0]
         got = bb.live_day(seed, bars[-2]["close"], bars[-1]["close"], bars[-2]["close"], bars[-1]["volume"])
-        for k in ("pos", "pos1", "slope", "bw", "bwx", "vol", "av", "edge"):
+        for k in ("pos", "pos1", "slope", "bw", "bwx", "vol", "av", "edge", "brk"):
             self.assertAlmostEqual(got[k], want[k], places=9, msg=k)
 
     def test_ex_dividend_day_scales_the_live_price_back(self):
@@ -101,6 +101,83 @@ class BandRuleTests(unittest.TestCase):
         before = bb.summarize(raw[:35], raw[:35])["seed"]
         self.assertEqual(bb.live_day(before, 400.0, 100.0, 100.0, 4000)["av"], 4000)
         self.assertEqual(bb.summarize(adj[:35], raw[:35])["seed"]["av"], 1000)            # 最後一根還是拆股前的單位
+
+
+def _range(n=130, low=95.0, high=105.0, close=100.0, lean=0.0):
+    """盤整：每天最高 high、最低 low，收盤在中間；lean＝每天墊高（正）或墊低（負）多少，讓季線有方向。"""
+    return [(close + lean * i, high + lean * i, low + lean * i, close + lean * i, 1000) for i in range(n)]
+
+
+def _brk(series):
+    bars = _dicts(series)
+    return bb.summarize(bars, bars)["days"][0]["brk"]
+
+
+class BreakoutTests(unittest.TestCase):
+    def test_first_close_above_the_box_by_hand(self):
+        series = _range(lean=0.01) + [(102, 108, 101, 107.0, 3000)]
+        side, box, price, season, near = _brk(series)
+        top, bottom = 105 + 0.01 * 129, 95 + 0.01 * 110                                   # 前 20 根＝第 110～129 根
+        self.assertEqual((side, price), (1, round(top, 2)))
+        self.assertEqual(box, round((top / bottom - 1) * 100, 2))
+        closes = [b[3] for b in series]
+        self.assertEqual(season, round((sum(closes[-60:]) / sum(closes[-65:-5]) - 1) * 100, 3))
+        self.assertGreater(season, 0)
+        self.assertEqual(near, round((107 / top - 1) * 100, 2))
+
+    def test_first_close_below_the_box_is_the_mirror(self):
+        side, box, price, season, near = _brk(_range(lean=-0.01) + [(98, 99, 92, 93.0, 800)])
+        bottom = 95 - 0.01 * 129
+        self.assertEqual((side, price, near), (-1, round(bottom, 2), round((93 / bottom - 1) * 100, 2)))
+        self.assertGreater(box, 10)
+        self.assertLess(season, 0)
+
+    def test_only_the_first_day_counts(self):
+        up, down = _range() + [(102, 108, 101, 107.0, 3000)], _range() + [(98, 99, 92, 93.0, 800)]
+        self.assertIsNone(_brk(up + [(107, 111, 106, 110.0, 3000)]))                       # 昨天已經站上：今天再創高不是第一天
+        self.assertIsNone(_brk(down + [(93, 94, 90, 91.0, 800)]))
+        back = up + [(107, 108, 103, 104.0, 1000)]
+        self.assertIsNone(_brk(back))
+        self.assertEqual(_brk(back + [(104, 110, 104, 109.0, 1000)])[0], 1)                # 跌回去再站上＝重新算第一天
+
+    def test_touching_the_edge_or_an_intraday_spike_is_not_a_breakout(self):
+        self.assertIsNone(_brk(_range() + [(102, 105, 101, 105.0, 3000)]))
+        self.assertIsNone(_brk(_range() + [(102, 109, 101, 104.5, 3000)]))
+        self.assertIsNone(_brk(_range() + [(98, 99, 95, 95.0, 3000)]))
+        self.assertEqual(_brk(_range() + [(102, 105.1, 101, 105.1, 3000)])[0], 1)
+
+    def test_needs_half_a_year_of_bars_and_no_bad_prices(self):
+        last = [(102, 108, 101, 107.0, 3000)]
+        self.assertIsNone(_brk(_range(120) + last))
+        self.assertIsNotNone(_brk(_range(121) + last))
+        self.assertIsNone(_brk(_range(60) + [(100, 105, 0, 100, 1)] + _range(69) + last))
+
+    def test_the_half_year_high_is_older_than_the_box(self):
+        old = [(120, 125, 118, 120.0, 1000)] + _range(119)
+        self.assertEqual(_brk(_range(20) + old + [(102, 108, 101, 107.0, 3000)])[4], round((107 / 125 - 1) * 100, 2))
+        self.assertEqual(_brk(_range(20) + old + _range(1) + [(102, 108, 101, 107.0, 3000)])[4], round((107 / 105 - 1) * 100, 2))   # 超過 120 根就不看
+
+    def test_live_price_gives_the_same_answer_as_the_closed_bar(self):
+        for close in (107.0, 93.0, 100.0, 105.0, 95.0):
+            series = _range(lean=0.01)
+            bars, seed = _dicts(series + [(100, 112, 90, close, 3000)]), None
+            seed = bb.summarize(bars[:-1], bars[:-1])["seed"]
+            last = bars[-2]["close"]
+            self.assertEqual(bb.live_day(seed, last, close, last, 3000)["brk"], bb.summarize(bars, bars)["days"][0]["brk"], close)
+
+    def test_ex_dividend_day_moves_the_breakout_price_with_the_reference(self):
+        """昨收 100、今天參考價 95：箱頂 105 換成 99.75。現價 99.75 只是碰到、99.8 才是站上；不會因為除息就說跌破。"""
+        bars = _dicts(_range())
+        seed = bb.summarize(bars, bars)["seed"]
+        self.assertIsNone(bb.live_day(seed, 100.0, 99.75, 95.0, 1)["brk"])
+        self.assertIsNone(bb.live_day(seed, 100.0, 91.0, 95.0, 1)["brk"])
+        self.assertEqual(bb.live_day(seed, 100.0, 99.8, 95.0, 1)["brk"][:3], [1, round((105 / 95 - 1) * 100, 2), 99.75])
+
+    def test_breakout_price_is_in_that_days_money(self):
+        """之後除權息過：日K整段乘 0.5，前一天的突破價還是要寫那天實際的價位。"""
+        raw = _dicts(_range() + [(102, 108, 101, 107.0, 3000)])
+        adj = [{**b, **{k: b[k] * 0.5 for k in ("open", "high", "low", "close")}} for b in raw]
+        self.assertEqual(bb.summarize(adj, raw)["days"][0]["brk"], bb.summarize(raw, raw)["days"][0]["brk"])
 
 
 class LiveQuoteTests(unittest.TestCase):
@@ -176,6 +253,84 @@ class BandBoardPayloadTests(unittest.TestCase):
         out2, rows2 = self._get(_at(9, 30), PREV)
         self.assertEqual((out2["date"], out2["live"], len(rows2)), (PREV, False, 3))
         self.assertAlmostEqual(rows["9101"]["pos1"], rows2["9101"]["pos"])
+
+    def test_a_breakout_shows_live_after_the_close_and_the_next_morning(self):
+        series = _range(lean=0.01)
+        _insert(_bars("9104", series))
+        fv.rebuild("test")
+        last = fv._book["entries"]["9104"].raw_last
+        other = {"price": 50.0, "ref": fv._book["entries"]["9102"].raw_last, "volume": 9.0, "src": "m"}
+        self.quotes = {"9104": {"price": 107.0, "ref": last, "volume": 3000.0, "src": "t"}, "9102": other}
+        live = self._get(_at(10, 0))[1]
+        self.assertEqual(live["9104"]["brk"][0], 1)
+        self.assertIsNone(live["9102"]["brk"])                                           # 日K不到半年
+        self.quotes["9104"] = {**self.quotes["9104"], "price": 104.0}                      # 盤中又跌回來：當場就不列
+        self.assertIsNone(self._get(_at(11, 0))[1]["9104"]["brk"])
+        self.assertIsNone(self._get(_at(11, 0), PREV)[1]["9104"]["brk"])
+        _insert([("9104", DAY + "T00:00:00+00:00", 102, 108, 101, 107.0, 3000)])
+        fv.rebuild("test")
+        done = self._get(_at(16, 40))[1]["9104"]
+        self.assertEqual((done["src"], done["brk"]), ("k", live["9104"]["brk"]))
+        self.assertEqual(self._get(_at(8, 30, day=15), DAY)[1]["9104"]["brk"], done["brk"])
+
+    def _box_stock(self, **kw):
+        """9104：盤整 95～105、收 100；9102 陪襯。"""
+        _insert(_bars("9104", _range(), **kw))
+        fv.rebuild("test")
+        self.quotes = {"9102": {"price": 50.0, "ref": fv._book["entries"]["9102"].raw_last, "volume": 9.0, "src": "m"}}
+
+    def test_touching_the_edge_is_not_a_breakout_even_when_a_later_event_rescales_the_bars(self):
+        for code, price in (("9105", 23.1), ("9106", 11.4)):
+            k = price / (105 if code == "9105" else 95)
+            _insert(_bars(code, [tuple(round(x * k, 2) for x in b[:4]) + (1000,) for b in _range()]))
+            _dividend(code, "2026-12-24", 0.95696946)                                    # 還沒到的除息：日K整段乘過因子、只留四位小數
+        self._box_stock()
+        for code, price in (("9105", 23.1), ("9106", 11.4)):
+            self.quotes[code] = {"price": price, "ref": fv._book["entries"][code].raw_last, "volume": 9.0, "src": "t"}
+        rows = self._get(_at(10, 0))[1]
+        self.assertEqual((rows["9105"]["brk"], rows["9106"]["brk"]), (None, None))
+        self.quotes["9105"]["price"], self.quotes["9106"]["price"] = 23.15, 11.35            # 多一個升降單位就算
+        rows = self._get(_at(10, 0))[1]
+        self.assertEqual((rows["9105"]["brk"][0], rows["9106"]["brk"][0]), (1, -1))
+
+    def test_a_late_ex_dividend_event_is_not_a_breakdown_after_the_close(self):
+        self._box_stock()
+        self.quotes["9104"] = {"price": 94.0, "ref": 94.0, "volume": 900.0, "src": "m"}      # 除息參考價 94＝沒漲沒跌；事件表還沒有
+        self.assertIsNone(self._get(_at(10, 0))[1]["9104"]["brk"])
+        _insert([("9104", DAY + "T00:00:00+00:00", 94, 95, 93, 94.0, 900)])
+        fv.rebuild("test")
+        row = self._get(_at(14, 30))[1]["9104"]
+        self.assertEqual((row["src"], row["brk"]), ("k", None))
+        self.quotes["9104"]["ref"] = 100.0                                               # 參考價就是昨收：那是真的跌破
+        self.assertEqual(self._get(_at(14, 30))[1]["9104"]["brk"][0], -1)
+
+    def test_a_missing_bar_yesterday_does_not_make_today_the_first_day(self):
+        self._box_stock(end="2026-12-10")                                                # 昨天那根沒到，昨天其實已經跌到 93
+        _insert([("9104", DAY + "T00:00:00+00:00", 93, 93, 91, 92.0, 900)])
+        fv.rebuild("test")
+        self.quotes["9104"] = {"price": 92.0, "ref": 93.0, "volume": 900.0, "src": "m"}
+        self.assertIsNone(self._get(_at(14, 30))[1]["9104"]["brk"])
+        self.quotes["9104"]["ref"] = 100.0                                               # 昨天沒成交
+        self.assertEqual(self._get(_at(14, 30))[1]["9104"]["brk"][0], -1)
+
+    def test_an_ex_dividend_day_without_a_reference_price_uses_the_event(self):
+        _dividend("9104", DAY, 0.96)
+        self._box_stock()
+        self.quotes["9104"] = {"price": 94.0, "ref": None, "volume": 900.0, "src": "t"}      # 箱底 95 換成今天的錢是 91.2
+        row = self._get(_at(9, 5))[1]["9104"]
+        self.assertEqual((row["brk"], row["chg"]), (None, round((94 / 96 - 1) * 100, 2)))
+        self.quotes["9104"]["price"] = 91.0
+        self.assertEqual(self._get(_at(9, 5))[1]["9104"]["brk"][:3], [-1, 10.53, 91.2])
+
+    def test_a_cash_issue_day_can_still_break_out_after_the_close(self):
+        _rights("9104", DAY, 100.0, 95.0, 100.0)                                         # 現金增資：交易所的參考價還是昨收 100，還原價照 95 算
+        _insert([("9104", DAY + "T00:00:00+00:00", 100, 107, 99, 106.0, 900)])
+        self._box_stock()
+        self.quotes["9104"] = {"price": 106.0, "ref": 100.0, "volume": 900.0, "src": "t"}
+        _insert(_bars("9104", _range()))
+        fv.rebuild("test")
+        row = self._get(_at(14, 30))[1]["9104"]
+        self.assertEqual((row["src"], row["brk"][0], row["brk"][2]), ("k", 1, 99.75))
 
     def test_a_holiday_without_quotes_keeps_the_last_day(self):
         fv.rebuild("test")

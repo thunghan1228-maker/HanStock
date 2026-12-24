@@ -5,6 +5,9 @@
   - 月斜＝今天的月線比昨天的月線漲跌幾 %。
   - 均量比＝今天成交量 ÷ 前 20 天的平均量（不含今天；中間有分割、減資、除權息的換成同一個單位，跟圖上還原的量一樣）。
   - 帶寬＝上軌到下軌的距離 ÷ 月線（%）；bwx＝今天的帶寬是昨天的幾倍；edge＝1：上軌往上而且下軌往下（喇叭打開）。
+  - 剛起漲／剛起跌的材料（brk；2026-12-24 使用者：剛突破盤整區起漲的、剛起跌的，剛好顛倒）：前 20 根（不含當天）的最高、最低當作盤整的箱子，
+    收盤「第一天」站上箱子最高價＝1、第一天跌破最低價＝−1（前一天已經在它自己的箱子外面＝不是第一天，不給）。附箱子多高、突破價、季線方向、離半年高低點多遠，
+    要多窄、多近由網頁決定。盤中的「收盤」是現價，收盤前還會變。要有半年（121 根）日K 才算。
   - 券資比＝融券餘額 ÷ 融資餘額（%）；融資使用率＝融資餘額 ÷ 融資限額（%）。都用那一天以前最新的一天（官方晚上才公布）。
 
 日K直接用翻轉直線那份 book（flip_live：每檔最近 365 根，收盤後官方日K進來重建、盤中停在前一個交易日），建 book 時順手算好放在 Entry.band：
@@ -31,14 +34,19 @@ from trading_days import is_trading_day, previous_trading_day
 logger = logging.getLogger("hanstock.band_board")
 TW_TZ = timezone(timedelta(hours=8))
 LENGTH = 20
+EPS = 1e-4                         # 剛好等於最高（最低）價不算突破：還原價只留四位小數、盤中的價也換算過，會差一點點（一個升降單位至少是價格的萬分之五，不會漏掉真的）
+BOX = 20                           # 盤整的箱子看前幾根（不含當天）
+SEASON, SEASON_BACK = 60, 5        # 季線往上往下：跟 5 根以前的季線比
+HALF_YEAR = 120                    # 半年的最高、最低看前幾根（不含當天）
 BACK_DAYS = 2                      # 往回留幾個交易日（跟 lamp4 一樣）
 LIVE_SECONDS = 5                   # 盤中的回應快取幾秒
 MIN_LIVE_QUOTES = 50               # 今天的報價不到這麼多檔＝今天還沒開始（或颱風假），列最近一個交易日的
 OPEN = dt_time(9, 0)
 MARKET_SECONDS = 20                # 全市場報價多久問一次 turnover_rank（真的多久抓一輪由它自己的快取決定：盤中 3 分鐘）
-FIELDS = ["code", "name", "close", "chg", "vol", "av", "vr", "pos", "pos1", "slope", "bw", "bwx", "edge", "ssr", "mur", "src"]
+FIELDS = ["code", "name", "close", "chg", "vol", "av", "vr", "pos", "pos1", "slope", "bw", "bwx", "edge", "ssr", "mur", "src", "brk"]
 NOTE = ("pos＝位階（月線 0、布林上軌 10、下軌 −10）、pos1＝前一天的位階、slope＝月線比前一天漲跌幾%、av＝前 20 天均量（張，不含當天）、vr＝當天量÷av、"
-        "bw＝布林帶寬（%）、bwx＝帶寬是前一天的幾倍、edge＝1：上軌往上而且下軌往下、ssr＝券資比（%）、mur＝融資使用率（%）、src＝k 官方日K／t 逐筆／m 證交所報價。只是名單的材料，不是買賣訊號。")
+        "bw＝布林帶寬（%）、bwx＝帶寬是前一天的幾倍、edge＝1：上軌往上而且下軌往下、ssr＝券資比（%）、mur＝融資使用率（%）、src＝k 官方日K／t 逐筆／m 證交所報價、"
+        "brk＝收盤第一天站上（1）／跌破（−1）前 20 天的最高／最低價：[方向, 那 20 天高低差%, 突破（跌破）價, 季線比 5 天前漲跌幾%, 離前 120 天最高（跌的是最低）幾%]，沒有＝null。只是名單的材料，不是買賣訊號。")
 
 _lock = threading.Lock()
 _build_lock = threading.Lock()                             # 同時只排一次
@@ -74,12 +82,35 @@ def _shape(close: float, mean: float, sd: float, mean1: float | None, sd1: float
     return out
 
 
+def _box(closes: Sequence[float], highs: Sequence[float], lows: Sequence[float], end: int) -> dict[str, Any] | None:
+    """第 end 根以前（不含）的日K → 接在後面那一天（第 end 根，或盤中的今天）要比的東西；日K不夠半年、有壞價＝None。"""
+    if end < HALF_YEAR + 1 or min(lows[end - HALF_YEAR:end]) <= 0:
+        return None
+    before = end - 1                                       # 前一天，跟它自己的箱子比：已經在外面＝今天不是第一天
+    return {"hi": max(highs[end - BOX:end]), "lo": min(lows[end - BOX:end]),
+            "up1": closes[before] > max(highs[before - BOX:before]) * (1 + EPS), "dn1": closes[before] < min(lows[before - BOX:before]) * (1 - EPS),
+            "sum": sum(closes[end - SEASON + 1:end]), "ma": sum(closes[end - SEASON_BACK - SEASON + 1:end - SEASON_BACK + 1]) / SEASON,
+            "hh": max(highs[end - HALF_YEAR:end]), "ll": min(lows[end - HALF_YEAR:end])}
+
+
+def _break(box: dict[str, Any] | None, close: float, unit: float = 1.0) -> list[float] | None:
+    """收盤第一天站上／跌破箱子 → [方向, 箱高%, 突破價, 季線%, 離半年高低點%]；其他＝None。unit＝還原價換回那天實際價位要乘的。"""
+    if box is None:
+        return None
+    side = 1 if close > box["hi"] * (1 + EPS) and not box["up1"] else -1 if close < box["lo"] * (1 - EPS) and not box["dn1"] else 0
+    if not side:
+        return None
+    edge, far = (box["hi"], box["hh"]) if side > 0 else (box["lo"], box["ll"])
+    return [side, round((box["hi"] / box["lo"] - 1) * 100, 2), round(edge * unit, 2), round(((box["sum"] + close) / SEASON / box["ma"] - 1) * 100, 3), round((close / far - 1) * 100, 2)]
+
+
 def summarize(adjusted: Sequence[dict[str, Any]], raw: Sequence[dict[str, Any]]) -> dict[str, Any] | None:
     """adjusted＝一檔的還原日K、raw＝沒還原的（一根對一根，舊到新）→ {days: [最後一根, 前一根, 前兩根], seed: 盤中接今天要用的}；不到 20 根＝None。"""
     size = len(adjusted)
     if size < LENGTH or len(raw) != size:
         return None
     closes = [float(b["close"]) for b in adjusted]
+    highs, lows = [float(b["high"]) for b in adjusted], [float(b["low"]) for b in adjusted]
     vols = [float(b["volume"] or 0) for b in raw]
     adj_vols = [float(b["volume"] or 0) for b in adjusted]
 
@@ -100,10 +131,11 @@ def summarize(adjusted: Sequence[dict[str, Any]], raw: Sequence[dict[str, Any]])
         mean1, sd1 = bands.get(end - 1, (None, None))
         pos1 = _pos(closes[end - 2], mean1, sd1) if mean1 is not None else None
         av = mean_vol(end - 1) if end > LENGTH else None
-        days.append({"date": str(raw[end - 1]["ts"])[:10], "vol": vols[end - 1], "av": av, **_shape(closes[end - 1], mean, sd, mean1, sd1, pos1)})
+        days.append({"date": str(raw[end - 1]["ts"])[:10], "vol": vols[end - 1], "av": av, **_shape(closes[end - 1], mean, sd, mean1, sd1, pos1),
+                     "brk": _break(_box(closes, highs, lows, end - 1), closes[end - 1], float(raw[end - 1]["close"]) / closes[end - 1])})
     tail = closes[size - LENGTH + 1:]
     mean, sd = bands[size]
-    seed = {"tail": tuple(tail), "mean": mean, "sd": sd, "pos": days[0]["pos"], "last": closes[-1], "av": mean_vol(size)}
+    seed = {"tail": tuple(tail), "mean": mean, "sd": sd, "pos": days[0]["pos"], "last": closes[-1], "av": mean_vol(size), "box": _box(closes, highs, lows, size)}
     return {"days": days, "seed": seed}
 
 
@@ -112,7 +144,8 @@ def live_day(seed: dict[str, Any], raw_last: float, price: float, ref: float | N
     base = ref if ref and ref > 0 else raw_last
     close = price * seed["last"] / base
     mean, sd = _band((*seed["tail"], close))
-    return {"vol": volume, "av": seed["av"] * raw_last / base, **_shape(close, mean, sd, seed["mean"], seed["sd"], seed["pos"])}
+    return {"vol": volume, "av": seed["av"] * raw_last / base, **_shape(close, mean, sd, seed["mean"], seed["sd"], seed["pos"]),
+            "brk": _break(seed["box"], close, base / seed["last"])}
 
 
 # ------------------------------------------------------------------ 盤中的現價
@@ -199,7 +232,7 @@ def _r(x: float | None, nd: int) -> float | None:
 def _row(code: str, name: str, close: float, ref: float | None, d: dict[str, Any], margin: tuple[float | None, float | None] | None, src: str) -> list[Any]:
     av = d["av"]
     return [code, name, close, _r((close / ref - 1) * 100, 2) if ref and ref > 0 else None, int(round(d["vol"])), _r(av, 0), _r(d["vol"] / av, 2) if av else None,
-            _r(d["pos"], 2), _r(d["pos1"], 2), _r(d["slope"], 2), _r(d["bw"], 2), _r(d["bwx"], 3), d["edge"], *(_r(x, 1) for x in margin or (None, None)), src]
+            _r(d["pos"], 2), _r(d["pos1"], 2), _r(d["slope"], 2), _r(d["bw"], 2), _r(d["bwx"], 3), d["edge"], *(_r(x, 1) for x in margin or (None, None)), src, d["brk"]]
 
 
 def _day_of(e: Any, day: str) -> dict[str, Any] | None:
@@ -223,18 +256,24 @@ def _rows(book: dict[str, Any], day: str, quotes: dict[str, dict[str, Any]], mar
         if x is not None:
             if code in skip:
                 continue
-            ref = bases.get(code) or (x.raw_prev * e.factor_between(x.prev_date, day) if x.raw_prev else None)
-            rows.append(_row(code, e.name or "", x.raw_last, ref, _day_of(e, day), margin.get(code), "k"))
+            factor = e.factor_between(x.prev_date, day)
+            ref = bases.get(code) or (x.raw_prev * factor if x.raw_prev else None)
+            d, q_ref = _day_of(e, day), (quotes.get(code) or {}).get("ref")
+            if d["brk"] and q_ref and x.raw_prev:              # 手上還有那天的報價：參考價對不上＝除權息、減資還沒補進來，或前一天的日K沒到 → 箱子是錯的，不說它突破
+                base, same = lamp4.base_of(events.get(code, ()), x.raw_prev, x.prev_date, day, factor)
+                if not flip_live.ref_ok(float(q_ref), x.raw_prev, factor) and not (same and flip_live.ref_ok(float(q_ref), base, 1.0)):
+                    d = {**d, "brk": None}
+            rows.append(_row(code, e.name or "", x.raw_last, ref, d, margin.get(code), "k"))
             bars += 1
             continue
         q = quotes.get(code)
         if q is None or e.last_date >= day:
             continue
-        ref = float(q["ref"]) if q.get("ref") else e.raw_last
         factor = e.factor_between(e.last_date, day)
         base, same = lamp4.base_of(events.get(code, ()), e.raw_last, e.last_date, day, factor)
+        ref = float(q["ref"]) if q.get("ref") else base or e.raw_last * factor      # 報價沒帶參考價：平常就是昨收，除權息日照事件算（不然缺口會被當成跌破）
         known = same and flip_live.ref_ok(ref, base, 1.0)      # 今天除權息、事件已經有：位階照事件因子算（跟收盤後的日K、K 線圖一樣），漲跌照交易所的參考價
-        if e.last_date < prev_day and not known and not (q.get("ref") and flip_live.ref_ok(ref, e.raw_last, factor)):
+        if e.last_date < prev_day and not (q.get("ref") and (known or flip_live.ref_ok(ref, e.raw_last, factor))):
             behind += 1                                    # 昨天有成交、日K沒到（只是昨天沒成交的，參考價會等於最後一根收盤）
             continue
         rows.append(_row(code, e.name or "", q["price"], ref, live_day(e.band["seed"], e.raw_last, q["price"], e.raw_last * factor if known else ref, q["volume"]),

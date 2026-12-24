@@ -716,6 +716,7 @@ def _day_param(date: str | None) -> str | None:
 @app.get("/api/hub/band-board")
 def get_band_board(date: str | None = Query(None)) -> dict[str, Any]:
     """位階、月斜、均量比、帶寬、券資比（2026-12-24 使用者：選股頁的強勢股、弱勢股名單；band_board.py）：全市場每檔一列。
+    brk＝剛起漲／剛起跌的材料（收盤第一天站上／跌破前 20 天的最高／最低價）。
     開盤以後就是今天的（盤中用現成的報價即時算，不問永豐）；date（YYYY-MM-DD）＝要前幾個交易日的，不是那幾天回 status none。"""
     from band_board import payload
 
