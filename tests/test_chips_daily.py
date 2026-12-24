@@ -181,6 +181,49 @@ class CollectAndPayloadTests(unittest.TestCase):
         self.assertEqual(yesterday["stocks"]["2330"]["foreign"], 300.0)
         self.assertEqual(yesterday["stocks"]["2330"]["streak"]["foreign"], 1)
 
+    def test_past_days_are_summed_once(self) -> None:
+        """2026-12-24：盤後籌碼每次都把 30 天主力重新加總，選股頁要等好幾秒。過去的日子記著；那天有寫進新資料才重算那一天。"""
+        module._mf_net_cache.clear()
+        real, asked = module.main_force_daily, []
+
+        def spy(day, codes):
+            asked.append(day)
+            return real(day, codes)
+
+        with patch.object(module, "main_force_daily", side_effect=spy):
+            first = module.chips_daily()
+            self.assertEqual(sorted(asked), ["2026-09-23", "2026-09-24", "2026-09-24"])   # 兩天各算一次淨張數＋最新那天的金額
+            asked.clear()
+            again = module.chips_daily()
+            self.assertEqual(asked, ["2026-09-24"])   # 只剩最新那天的金額
+            self.assertEqual(again["stocks"], first["stocks"])
+            self.assertEqual(first["stocks"]["2330"]["streak"]["mf"], 2)
+            # 補進 9/23 的資料（收盤後的回補）：只重算那一天，連買天數跟著變
+            ts = int(datetime(2026, 9, 23, 11, 0, tzinfo=TW).timestamp() * 1000)
+            main_force_store.save_main_force_bars("2330", "5m", [{
+                "ts": ts, "main_force_available": True, "main_buy_volume": 0, "main_sell_volume": 99999, "main_buy_amount": 0, "main_sell_amount": 1, "main_tick_count": 1, "total_amount": 1}])
+            asked.clear()
+            changed = module.chips_daily()
+            self.assertEqual(sorted(asked), ["2026-09-23", "2026-09-24"])
+            self.assertEqual(changed["stocks"]["2330"]["streak"]["mf"], 1)
+            # 只寫 1 分K 不影響（加總用的是 5 分K）
+            main_force_store.save_main_force_bars("2330", "1m", [{
+                "ts": ts, "main_force_available": True, "main_buy_volume": 1, "main_sell_volume": 0, "main_buy_amount": 1, "main_sell_amount": 0, "main_tick_count": 1, "total_amount": 1}])
+            asked.clear()
+            module.chips_daily()
+            self.assertEqual(asked, ["2026-09-24"])
+
+    def test_dates_follow_new_day_and_delete(self) -> None:
+        self.assertEqual(module.main_force_dates(), ["2026-09-24", "2026-09-23"])
+        module.main_force_dates().clear()   # 拿到的是副本：改它不會弄壞記著的那份
+        self.assertEqual(module.main_force_dates(), ["2026-09-24", "2026-09-23"])
+        ts = int(datetime(2026, 9, 22, 10, 0, tzinfo=TW).timestamp() * 1000)
+        main_force_store.save_main_force_bars("2330", "5m", [{
+            "ts": ts, "main_force_available": True, "main_buy_volume": 5, "main_sell_volume": 1, "main_buy_amount": 5, "main_sell_amount": 1, "main_tick_count": 1, "total_amount": 6}])
+        self.assertEqual(module.main_force_dates(), ["2026-09-24", "2026-09-23", "2026-09-22"])
+        self.assertGreater(main_force_store.prune_old_bars(1), 0)
+        self.assertEqual(module.main_force_dates(), ["2026-09-24"])
+
     def test_endpoints(self) -> None:
         client = TestClient(persistent_app.app)
         data = client.get("/api/hub/chips/daily").json()   # 還沒有法人資料：用最新有主力資料的那天
@@ -250,6 +293,21 @@ class InstRankTests(unittest.TestCase):
         self.assertEqual((tsmc["c"], tsmc["p"], tsmc["v"]), (1020.0, 2.0, 25000))
         ship = by["2603"]
         self.assertEqual((ship["f"], ship["t"], ship["fs"], ship["ts"], ship["g"]), (-500, 40, -3, 3, ""))   # 外資連賣、投信連買、不在 67 族群
+
+    def test_two_dates_do_not_push_each_other_out(self) -> None:
+        """2026-12-24：選股頁同時問最新一天和前一天；以前只記一份，兩份一直互相蓋掉、每次都重算。"""
+        with patch.object(module, "daily_quotes", wraps=module.daily_quotes) as quotes:
+            latest, past = module.inst_rank(), module.inst_rank("2026-09-23")
+            self.assertEqual(quotes.call_count, 2)
+            self.assertEqual(module.inst_rank()["rows"], latest["rows"])
+            self.assertEqual(module.inst_rank("2026-09-23")["rows"], past["rows"])
+            self.assertEqual(quotes.call_count, 2)
+            later = module.time.time() + 300   # 5 分鐘後：最新那天重算（晚上還會補資料），往日的照用
+            with patch.object(module.time, "time", return_value=later):
+                module.inst_rank("2026-09-23")
+                self.assertEqual(quotes.call_count, 2)
+                module.inst_rank()
+                self.assertEqual(quotes.call_count, 3)
 
     def test_past_date_has_otc_and_endpoint(self) -> None:
         data = module.inst_rank("2026-09-23")

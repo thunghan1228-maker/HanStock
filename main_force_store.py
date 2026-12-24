@@ -20,6 +20,37 @@ IO_PARTIAL_KEY = "io_partial"
 # 13:30 收盤撮合在 5 分K 併進 13:25 那根，1 分K 的 13:30 那根不存（不在 is_regular_otc_session 裡）。
 FULL_SESSION_BARS = {"1m": 270, "5m": 54}
 
+# 2026-12-24：哪一天的 5 分K 有沒有被動過。盤後籌碼每次都要把 30 天的主力重新加總（正式站 1.7～5 秒），
+# 其實過去的日子不會變——照這個版本決定要不要重算：每寫一次那天就加一，刪資料時全部換版。
+_version_lock = threading.Lock()
+_day_versions: dict[tuple[str, str], int] = {}   # (資料庫, 日期) → 寫過幾次
+_epoch = 0
+
+
+def day_version(trade_date: str) -> tuple[Any, ...]:
+    """這一天的 5 分K 版本；跟上次拿到的一樣＝這段時間沒有寫進新的。要在查資料「之前」拿。"""
+    with _version_lock:
+        path = str(database.DATABASE_PATH)
+        return (path, _epoch, _day_versions.get((path, trade_date), 0))
+
+
+def dates_version() -> tuple[Any, ...]:
+    """有哪些日子的版本：出現這次開機以來沒寫過的日子、或刪過資料才會變。"""
+    with _version_lock:
+        path = str(database.DATABASE_PATH)
+        return (path, _epoch, sum(1 for key in _day_versions if key[0] == path))
+
+
+def _touched(dates: Iterable[str] = (), *, removed: bool = False) -> None:
+    """寫完（交易已經送出）才叫：先叫的話，別人會用新版本記住舊資料。"""
+    global _epoch
+    path = str(database.DATABASE_PATH)
+    with _version_lock:
+        for day in dates:
+            _day_versions[(path, day)] = _day_versions.get((path, day), 0) + 1
+        if removed:
+            _epoch += 1
+
 
 def _ensure_table() -> None:
     global _table_ready_path
@@ -173,6 +204,7 @@ def _write_rows(rows: list[tuple[Any, ...]]) -> int:
             """,
             rows,
         )
+    _touched({row[1] for row in rows if row[2] == "5m"})
     return len(rows)
 
 
@@ -744,7 +776,10 @@ def prune_old_bars(keep_days: int = 30) -> int:
             "DELETE FROM main_force_bars WHERE trade_date < ?",
             (cutoff_date,),
         )
-        return int(cursor.rowcount or 0)
+        removed = int(cursor.rowcount or 0)
+    if removed:
+        _touched(removed=True)
+    return removed
 
 
 def purge_out_of_session_bars() -> int:
@@ -763,7 +798,10 @@ def purge_out_of_session_bars() -> int:
         cursor = connection.execute(
             f"DELETE FROM main_force_bars WHERE bar_ts IN ({placeholders})", bad_ts
         )
-        return int(cursor.rowcount or 0)
+        removed = int(cursor.rowcount or 0)
+    if removed:
+        _touched(removed=True)
+    return removed
 
 
 def main_force_storage_status() -> dict[str, Any]:
