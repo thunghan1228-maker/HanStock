@@ -23,6 +23,7 @@ import urllib.request
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable
 
+import day_versions
 from chips_daily import TPEX_MIRROR_BASE
 from database import get_connection, initialize_database
 from official_daily_bars import TSE_DAY_COMPLETE_MIN, UTC, _save_day, _session_open, fetch_json, fetch_twse_day, shares_to_lots
@@ -396,6 +397,8 @@ def repair_otc_from_mirror(today: date, *, months: int = OTC_REPAIR_MONTHS, raw:
                     connection.executemany("UPDATE bars_1d SET volume = ? WHERE stock_code = ? AND bar_time = ? AND volume < ?", raises)
                     result["volumeRaised"] += len(raises)
                     result["volumeDays"][day] = len(raises)
+            if fixes or raises:
+                day_versions.bars_1d.touched([day])
             if missing:
                 result["filled"] += _save_day(missing)
                 result["filledDays"][day] = len(missing)

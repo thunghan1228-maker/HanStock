@@ -18,6 +18,7 @@ import urllib.error
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable
 
+import day_versions
 from chips_daily import _default_fetcher, _mirror_url
 from database import get_connection, initialize_database
 from trading_days import is_trading_day, previous_trading_day
@@ -77,6 +78,7 @@ def save_margin(trade_date: str, market: str, rows: list[dict[str, Any]], source
             "margin_balance, margin_limit, short_balance, source, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [(trade_date, r["code"], market, r["buy"], r["sell"], r["repay"], r["prev"], r["balance"], r["limit"], r["short"], source, now) for r in rows],
         )
+    day_versions.margin_daily.touched([trade_date])
     return len(rows)
 
 

@@ -58,6 +58,10 @@ def _dividend(code, day, factor):
     dividend_adjust.save_events([{"code": code, "date": day, "prevClose": 100.0, "refPrice": round(100.0 * factor, 4), "source": "twse", "note": "息"}])
 
 
+def _rights(code, day, prev, ref, note="權"):
+    dividend_adjust.save_events([{"code": code, "date": day, "prevClose": prev, "refPrice": ref, "source": "tpex", "note": note}])
+
+
 def _at(hh, mm):
     return datetime(2026, 12, 14, hh, mm, tzinfo=TW_TZ)
 

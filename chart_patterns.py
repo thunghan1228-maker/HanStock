@@ -14,6 +14,8 @@ from __future__ import annotations
 
 from typing import Any
 
+import day_versions
+import list_cache
 from single_flight import single_flight
 
 # bars：舊到新，(日期, 最高, 最低, 收盤, 成交量張)；最後一根是資料日
@@ -341,9 +343,23 @@ def detect_all(bars: list[Bar]) -> dict[str, dict[str, Any]]:
 def payload(as_of: str | None = None, codes: list[str] | None = None) -> dict[str, Any]:
     """全部族群股（或指定代號）在 as_of（預設最新日K）那天的形態候選：只列至少符合一種形態的，每檔 patterns＝{vcp, hl, w, hs}。
     日K用 brew_launch 的載入（約 420 個日曆天）。給系統選股、醞釀／發動的形態標籤、盤中突破提醒用。
-    2026-12-11 例行檢查：同樣的查詢同時來好幾個（收盤後一起重算時一個要 90 秒）只算一次，其他的等它。"""
-    key = ("patterns", as_of, tuple(sorted({str(c).strip().upper() for c in codes})) if codes else None)
-    return single_flight(key, lambda: _payload(as_of, codes))
+    2026-12-11 例行檢查：同樣的查詢同時來好幾個（收盤後一起重算時一個要 90 秒）只算一次，其他的等它。
+    2026-12-24：全部族群股那份算一次就記著（list_cache），日K有新的才重算。"""
+    if codes:
+        return single_flight(("patterns", as_of, tuple(sorted({str(c).strip().upper() for c in codes}))), lambda: _payload(as_of, codes))
+    from brew_launch import _latest_bar_date
+
+    as_of = as_of or _latest_bar_date()
+    if not as_of:
+        return _payload(None, None)
+    return list_cache.cached(*cache_key(as_of), lambda: _payload(as_of, None))
+
+
+def cache_key(as_of: str) -> tuple[Any, Any]:
+    """(哪一份, 用到的日K的版本)：版本要在查日K之前拿。"""
+    from brew_launch import bars_since
+
+    return ("patterns", as_of), day_versions.bars_1d.between(bars_since(as_of), as_of)
 
 
 def _payload(as_of: str | None, codes: list[str] | None) -> dict[str, Any]:

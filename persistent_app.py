@@ -189,6 +189,9 @@ async def _persistent_lifespan(fastapi_app):
             start_macro_calendar_collector()  # 國際大事行事曆：TradingView 經濟日曆每小時更新公布值（2026-10-10 使用者）
             from margin_balance import start_margin_collector
 
+            from list_cache import start_list_cache_warmer
+
+            start_list_cache_warmer()  # 形態選股、融資斷頭線：日K進來後先算好，選股頁打開不用等（2026-12-24 使用者）
             start_margin_collector()  # 個股融資餘額：上市證交所直抓、上櫃走鏡像，融資斷頭線看那檔融資還剩多少（2026-10-23 使用者）
             start_margin_maintenance_collector()  # 大盤融資維持率：證交所融資融券彙總×收盤價，每天 21:00 後（首頁融資那塊最上面，2026-11-21 使用者）
             start_stock_futures_collector()  # 股票期貨成交量排行：期交所每日行情，收盤後 13:50 起每 20 分鐘看（2026-11-22 使用者）

@@ -20,6 +20,8 @@ import logging
 from datetime import datetime, timedelta
 from typing import Any
 
+import day_versions
+import list_cache
 from margin_balance import metrics as margin_metrics
 
 logger = logging.getLogger(__name__)
@@ -202,12 +204,33 @@ def _group_members(groups: list[str]) -> dict[str, list[str]]:
 
 
 def payload(as_of: str | None = None, groups: list[str] | None = None, codes: list[str] | None = None, limit: int = 60) -> dict[str, Any]:
-    """名單：指定族群（沒給用預設三個、給 all 就是全部族群）加上額外代號，照 B 的距離排（已破的在最前面）。"""
-    from brew_launch import _latest_bar_date, _load_bars
+    """名單：指定族群（沒給用預設三個、給 all 就是全部族群）加上額外代號，照 B 的距離排（已破的在最前面）。
+    沒有額外代號的算一次就記著（list_cache，2026-12-24），日K、融資餘額有新的才重算。"""
+    from brew_launch import _latest_bar_date
+
+    as_of = as_of or _latest_bar_date()
+    if not as_of or codes:
+        return _payload(as_of, groups, codes, limit)
+    return list_cache.cached(*cache_key(as_of, groups, limit), lambda: _payload(as_of, groups, None, limit))
+
+
+def cache_key(as_of: str, groups: list[str] | None, limit: int) -> tuple[Any, Any]:
+    """(哪一份, 用到的日K和融資餘額的版本)：版本要在查資料之前拿。"""
+    from brew_launch import bars_since
+
+    return (("margin-call", as_of, tuple(groups) if groups else None, limit),
+            (day_versions.bars_1d.between(bars_since(as_of), as_of), day_versions.margin_daily.between(_margin_since(as_of), as_of)))
+
+
+def _margin_since(as_of: str) -> str:
+    return (datetime.strptime(as_of, "%Y-%m-%d") - timedelta(days=60)).strftime("%Y-%m-%d")
+
+
+def _payload(as_of: str | None, groups: list[str] | None, codes: list[str] | None, limit: int) -> dict[str, Any]:
+    from brew_launch import _load_bars
     from brew_launch_history import _markets, group_and_name
     from stock_groups import SPECIAL_GROUP_NAMES, STOCK_GROUPS
 
-    as_of = as_of or _latest_bar_date()
     if not as_of:
         return {"status": "empty", "date": None, "reason": "還沒有日K資料"}
     if groups and "all" in groups:
@@ -231,7 +254,7 @@ def payload(as_of: str | None = None, groups: list[str] | None = None, codes: li
     try:
         from margin_balance import history as margin_history
 
-        margin_hist = margin_history(wanted, (datetime.strptime(as_of, "%Y-%m-%d") - timedelta(days=60)).strftime("%Y-%m-%d"), as_of)
+        margin_hist = margin_history(wanted, _margin_since(as_of), as_of)
     except Exception:  # noqa: BLE001
         logger.exception("融資餘額讀取失敗")
     for code in wanted:

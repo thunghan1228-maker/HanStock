@@ -1,0 +1,109 @@
+"""收盤後才會變的大名單（形態選股、融資斷頭線）：算一次就記著（2026-12-24 使用者：選股頁形態那幾組要等 6～7 秒）。
+
+這兩份每次都要讀五百多檔、一年多的日K，單獨算 1 秒多，跟選股頁其他名單擠在一起要 4～6 秒。日K、融資沒有新的就用上次算好的；
+有新的（day_versions）下一次就重算，不會拿舊的充數。背景另外看著：資料進來、停下來以後先算好最近兩個交易日的，第一個打開的人也不用等。
+拿到的回應大家共用同一份，不可以改它。
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from collections import OrderedDict
+from typing import Any, Callable, Hashable
+
+from single_flight import single_flight
+
+logger = logging.getLogger(__name__)
+
+MAX_ENTRIES = 12
+MAX_SECONDS = 24 * 3600        # 萬一有別的程式直接改資料庫（版本不會變）：最晚這麼久也會重算。每個交易日收盤後本來就會重算，一天才不會剛好在盤中到期
+WARM_START_SECONDS = 90        # 剛開機先讓別的工作起來
+WARM_EVERY_SECONDS = 30
+WARM_LIMIT = 1000              # 網頁問融資斷頭線用的檔數上限
+
+_lock = threading.Lock()
+_entries: "OrderedDict[Hashable, tuple[Any, float, dict[str, Any]]]" = OrderedDict()   # 哪一份 → (版本, 算好的時間, 回應)
+_started = False
+
+
+def fresh(key: Hashable, version: Hashable) -> bool:
+    with _lock:
+        hit = _entries.get(key)
+    return hit is not None and hit[0] == version and time.monotonic() - hit[1] < MAX_SECONDS
+
+
+def cached(key: Hashable, version: Hashable, build: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+    """version 要在這之前（查資料以前）就拿好。同時好幾個人問只算一次；算失敗不記。"""
+    with _lock:
+        hit = _entries.get(key)
+        if hit is not None and hit[0] == version and time.monotonic() - hit[1] < MAX_SECONDS:
+            _entries.move_to_end(key)
+            return hit[2]
+
+    def run() -> dict[str, Any]:
+        out = build()
+        with _lock:
+            _entries[key] = (version, time.monotonic(), out)
+            _entries.move_to_end(key)
+            while len(_entries) > MAX_ENTRIES:
+                _entries.popitem(last=False)
+        return out
+
+    return single_flight(("list_cache", key, version), run)
+
+
+def clear() -> None:
+    with _lock:
+        _entries.clear()
+
+
+# ------------------------------------------------------------------ 先在背景算好
+
+def _jobs() -> list[tuple[Hashable, Hashable, Callable[[], Any]]]:
+    """選股頁會問的：最近兩個交易日各一份形態、一份融資斷頭線。[(哪一份, 現在的版本, 怎麼算)]"""
+    import chart_patterns
+    import margin_call_lines
+    from daily_bars_store import recent_bar_dates
+
+    out: list[tuple[Hashable, Hashable, Callable[[], Any]]] = []
+    for day in recent_bar_dates(2):
+        out.append((*chart_patterns.cache_key(day), lambda d=day: chart_patterns.payload(d)))
+        out.append((*margin_call_lines.cache_key(day, ["all"], WARM_LIMIT), lambda d=day: margin_call_lines.payload(d, ["all"], None, WARM_LIMIT)))
+    return out
+
+
+def warm_once(seen: dict[Hashable, Hashable]) -> int:
+    """缺的、過期的各算一次；資料還一批一批在進來的（版本跟上次看的不一樣）先不算，等它停。回這次算了幾份。seen 由呼叫端留著。"""
+    done = 0
+    for key, version, build in _jobs():
+        if fresh(key, version):
+            seen.pop(key, None)
+        elif seen.get(key) == version:
+            build()
+            done += 1
+        else:
+            seen[key] = version
+    return done
+
+
+def _loop() -> None:
+    seen: dict[Hashable, Hashable] = {}
+    time.sleep(WARM_START_SECONDS)
+    while True:
+        try:
+            warm_once(seen)
+        except Exception:  # noqa: BLE001 - 算不出來就等有人問的時候再算
+            logger.warning("名單先算好：這一輪失敗", exc_info=True)
+        time.sleep(WARM_EVERY_SECONDS)
+
+
+def start_list_cache_warmer() -> bool:
+    global _started
+    with _lock:
+        if _started:
+            return False
+        _started = True
+    threading.Thread(target=_loop, name="list-cache-warmer", daemon=True).start()
+    return True

@@ -190,6 +190,18 @@ def load_events(codes: Iterable[str] | None = None, *, skip_sources: Iterable[st
     return out
 
 
+def rights_events(codes: Iterable[str]) -> dict[str, list[tuple[str, float, float]]]:
+    """{代號: [(除權日, 除權前收盤, 除權參考價), ...舊到新]}：除權、除權息（配股、現金增資都在這裡），給少數幾檔核對用。"""
+    out: dict[str, list[tuple[str, float, float]]] = {}
+    with get_connection() as connection:
+        _schema(connection)
+        for code in codes:
+            for r in connection.execute("SELECT ex_date, prev_close, ref_price, note FROM dividend_events WHERE stock_code = ? ORDER BY ex_date", (code,)):
+                if is_rights(r["note"]):
+                    out.setdefault(code, []).append((str(r["ex_date"]), float(r["prev_close"]), float(r["ref_price"])))
+    return out
+
+
 def cash_reduction_undo(codes: Iterable[str] | None = None) -> dict[str, list[tuple[str, float]]]:
     """{代號: [(事件日, 1÷因子)]}：現金減資（含證交所的「退還股款」）的反向因子。價格已經套過 price_adjust 的減資還原時，再乘上這個就等於「現金減資不還原」。
     2026-10-24 老師均線分數排行頁 10/22：信昌電 10/19 現金減資（前收 284、參考價 301.49），老師的分數（9／6／3）等於沒還原，

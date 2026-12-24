@@ -13,7 +13,7 @@ import database
 import flip_live as fv
 from database import get_connection, initialize_database
 from otc_index import TW_TZ
-from tests.test_flip_live import DAY, PREV, _bars, _dividend, _flat, _insert
+from tests.test_flip_live import DAY, PREV, _bars, _dividend, _flat, _insert, _rights
 
 
 def _wave(n=80, base=100.0, v=1000):
@@ -226,6 +226,34 @@ class BandBoardPayloadTests(unittest.TestCase):
         _out, rows = self._get(_at(8, 0))
         e = fv._book["entries"]["9101"]
         self.assertAlmostEqual(rows["9101"]["chg"], round((e.raw_last / (e.raw_prev * 0.95) - 1) * 100, 2))
+
+    def test_a_cash_issue_day_reads_the_same_before_and_after_the_official_bar(self):
+        last = _wave()[-1][3]
+        _rights("9101", DAY, last, round(last * 0.95, 2))                                 # 現金增資：交易所的基準價還是昨收
+        fv.rebuild("test")
+        q = {"price": round(last * 1.01, 2), "ref": last, "volume": 2500.0, "src": "t"}
+        self.quotes = {"9101": q, "9102": {"price": 55.0, "ref": fv._book["entries"]["9102"].raw_last, "volume": 9.0, "src": "t"}}
+        live = self._get(_at(10, 0))[1]["9101"]
+        fv._save(DAY, [], {"refMismatch": {"9101": {"ref": last, "base": last, "baseDate": PREV}}})
+        c = q["price"]
+        _insert([("9101", DAY + "T00:00:00+00:00", c, c, c, c, 2500)])
+        fv.rebuild("test")
+        out, rows = self._get(_at(16, 40))
+        self.assertEqual((out["unchecked"], live["src"], rows["9101"]["src"]), (0, "t", "k"))
+        self.assertAlmostEqual(rows["9101"]["chg"], 1.0, places=1)                       # 對昨收，不是對除權參考價（那樣是 +6%）
+        self.assertEqual({**live, "src": ""}, {**rows["9101"], "src": ""})               # 盤中看到的跟收盤後一樣
+        self.assertEqual(self._get(_at(8, 30, day=15), DAY)[1]["9101"]["chg"], rows["9101"]["chg"])   # 隔天看前一天也在
+
+    def test_a_cash_issue_after_a_day_without_trades_is_not_dropped(self):
+        series = _wave()
+        _insert(_bars("9104", series, end="2026-12-10"))                                  # 昨天沒成交，今天現金增資除權
+        last = series[-1][3]
+        _rights("9104", DAY, last, round(last * 0.95, 2))
+        fv.rebuild("test")
+        quote = {"price": last, "ref": last, "volume": 9.0, "src": "m"}
+        self.quotes = {"9104": quote, "9102": {**quote, "ref": fv._book["entries"]["9102"].raw_last}}
+        out, rows = self._get(_at(9, 30))
+        self.assertEqual((out["behind"], rows["9104"]["chg"]), (0, 0.0))
 
     def test_margin_ratios_use_the_newest_day_each_market_has(self):
         import margin_balance

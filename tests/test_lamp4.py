@@ -12,7 +12,7 @@ import flip_live as fv
 import lamp4
 import mrl_daily_live as md
 from database import get_connection, initialize_database
-from tests.test_flip_live import PREV, _bars, _dividend, _flat, _insert
+from tests.test_flip_live import PREV, _bars, _dividend, _flat, _insert, _rights
 
 
 def _b(high, low, close, volume=1000):
@@ -220,6 +220,37 @@ class LampPayloadTests(unittest.TestCase):
         self.assertEqual(fv.refresh_changed(), ["9501"])
         out = lamp4.payload()
         self.assertEqual((out["unchecked"], self._rows(out)["9501"]["n"]), (0, 0))
+
+    def _cash_issue(self, ref, prev=100.0, theory=95.0, note="權"):
+        """9501 今天除權（除權前收盤 prev、除權參考價 theory），盤中報價的參考價是 ref；收 103。回 (不列幾檔, 9501 那列或 None)。"""
+        _insert(_bars("9501", _flat(119) + [(101.0, 104.0, 100.0, 103.0, 30000)]))
+        if theory:
+            _rights("9501", PREV, prev, theory, note)
+        fv.rebuild("test")
+        fv._save(PREV, [], {"refMismatch": {"9501": {"ref": ref, "base": 100.0}}})
+        lamp4._cache.update({"key": None, "payload": None})
+        out = lamp4.payload()
+        return out["unchecked"], self._rows(out).get("9501")
+
+    def test_a_cash_issue_whose_exchange_base_is_the_previous_close_is_listed(self):
+        skipped, a = self._cash_issue(100.0)                                     # 現金增資：交易所的基準價＝昨收，沒扣掉增資那部分
+        self.assertEqual((skipped, a["n"], a["chg"]), (0, 4, 3.0))               # 漲跌照交易所的基準價（103 對 100），不是對 95
+
+    def test_a_cash_issue_with_a_dividend_on_the_same_day_is_listed(self):
+        skipped, a = self._cash_issue(98.0, note="權息")                         # 同一天配息 2 元：基準價只扣掉息
+        self.assertEqual((skipped, a["chg"]), (0, round((103 / 98 - 1) * 100, 2)))
+
+    def test_other_mismatches_stay_hidden(self):
+        for why, kw in {"事件還沒補": {"ref": 97.0, "theory": None}, "參考價比昨收還高": {"ref": 104.0}, "比除權參考價還低": {"ref": 90.0},
+                        "前一根日K沒到（事件記的昨收不一樣）": {"ref": 105.0, "prev": 108.0, "theory": 102.6}, "純除息": {"ref": 100.0, "note": "息"}}.items():
+            with self.subTest(why):
+                self.tearDown()
+                self.setUp()
+                self.assertEqual(self._cash_issue(**kw), (1, None))
+
+    def test_events_that_cannot_be_read_keep_the_stock_hidden(self):
+        with patch("dividend_adjust.rights_events", side_effect=RuntimeError("db locked")), self.assertLogs("lamp4", level="WARNING"):
+            self.assertEqual(self._cash_issue(100.0), (1, None))
 
     def test_reference_check_failure_never_breaks_the_list(self):
         fv.rebuild("test")
