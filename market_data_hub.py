@@ -510,6 +510,14 @@ class MarketDataHub:
         ts_5m = close_ms - 1 if is_close_tick else tick_ts_ms
         self._note_io_coverage(code, tick_ts_ms, is_regular_tick or is_close_tick, ts_1m, ts_5m, volume, total_volume)
 
+        # 連次連量、買賣盤竭盡（2026-12-24 使用者，tick_runs.py）：只收正式成交，在這裡只做加減，寫資料庫在它自己的執行緒。
+        if is_regular_tick or is_close_tick:
+            try:
+                from tick_runs import monitor as tick_run_monitor
+                tick_run_monitor.on_trade(code, side, float(price), int(volume), total_volume, tick_ts_ms, tick_data, closing=is_close_tick)
+            except Exception:  # noqa: BLE001
+                logger.exception("連次連量計算失敗 code=%s", code)
+
         # 更新 1 分 K Aggregator
         completed_bar_1m = (
             self.bars_1m.on_tick(
