@@ -23,6 +23,7 @@ import urllib.request
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable
 
+import main_force_store
 from database import get_connection, initialize_database
 from stock_groups import TICK_ADD_CODES, industry_group_codes
 from trading_days import is_trading_day, previous_trading_day
@@ -409,7 +410,45 @@ def main_force_daily(trade_date: str, codes: list[str]) -> dict[str, dict[str, A
     return out
 
 
+# 主力連買天數只要每天的淨張數：過去的日子不會變，照 main_force_store 的版本記著，有寫進新資料的那天才重算。
+# 版本是這個行程自己記的；萬一有別的程式直接改資料庫，最晚 MF_CACHE_SECONDS 後也會重算。
+MF_CACHE_SECONDS = 6 * 3600
+_mf_lock = threading.Lock()
+_mf_net_cache: dict[str, dict[str, Any]] = {}      # 日期 → {ver, at, codes, net}
+_mf_dates_cache: dict[int, dict[str, Any]] = {}    # 幾天 → {ver, at, dates}
+
+
+def _fresh(entry: dict[str, Any] | None, version: tuple[Any, ...]) -> bool:
+    return bool(entry) and entry["ver"] == version and time.time() - entry["at"] < MF_CACHE_SECONDS
+
+
+def main_force_net_by_date(dates: list[str], codes: list[str]) -> dict[str, dict[str, int]]:
+    """{日期: {代號: 主力淨張數}}（連買天數用）。同時好幾個人問只算一次：後面的等前面的算完直接拿。"""
+    if not codes:
+        return {d: {} for d in dates}
+    wanted = frozenset(codes)
+    out: dict[str, dict[str, int]] = {}
+    with _mf_lock:
+        for day in dates:
+            version, entry = main_force_store.day_version(day), _mf_net_cache.get(day)
+            if not _fresh(entry, version) or entry["codes"] != wanted:
+                net = {code: row["net"] for code, row in main_force_daily(day, codes).items()}
+                entry = _mf_net_cache[day] = {"ver": version, "at": time.time(), "codes": wanted, "net": net}
+            out[day] = entry["net"]
+        for day in sorted(_mf_net_cache)[:-2 * STREAK_DAYS]:   # 舊的日子不用一直留著
+            del _mf_net_cache[day]
+    return out
+
+
 def main_force_dates(limit: int = STREAK_DAYS) -> list[str]:
+    """最近幾個有主力 5 分K 的交易日（新的在前）。要掃整張表，所以照版本記著。"""
+    version, entry = main_force_store.dates_version(), _mf_dates_cache.get(limit)
+    if not _fresh(entry, version):
+        entry = _mf_dates_cache[limit] = {"ver": version, "at": time.time(), "dates": _main_force_dates(limit)}
+    return list(entry["dates"])
+
+
+def _main_force_dates(limit: int) -> list[str]:
     initialize_database()
     with get_connection() as connection:
         exists = connection.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'main_force_bars'").fetchone()
@@ -518,11 +557,11 @@ def chips_daily(trade_date: str | None = None) -> dict[str, Any]:
     inst_window = [d for d in inst_dates if d <= trade_date][:STREAK_DAYS]
     mf_window = [d for d in mf_dates if d <= trade_date][:STREAK_DAYS]
     inst = _institutional_by_date(inst_window, codes)
-    mf_by_date = {d: main_force_daily(d, codes) for d in mf_window}
+    mf_net = main_force_net_by_date(mf_window, codes)
     quotes = daily_quotes(trade_date, codes)
     scores = _ma_scores(trade_date)
     today_inst = inst.get(trade_date, {})
-    today_mf = mf_by_date.get(trade_date, {})
+    today_mf = main_force_daily(trade_date, codes) if trade_date in mf_net else {}
     stocks: dict[str, Any] = {}
     for code in codes:
         row_inst = today_inst.get(code)
@@ -531,7 +570,7 @@ def chips_daily(trade_date: str | None = None) -> dict[str, Any]:
             continue
         group, name = group_and_name(code)
         streak = {m: _streak([(inst.get(d, {}).get(code) or {}).get(m) for d in inst_window]) for m in MEASURES}
-        streak["mf"] = _streak([(mf_by_date.get(d, {}).get(code) or {}).get("net") for d in mf_window])
+        streak["mf"] = _streak([mf_net[d].get(code) for d in mf_window])
         entry: dict[str, Any] = {
             "name": (row_inst or {}).get("name") or name, "group": group,
             "market": (row_inst or {}).get("market"),
@@ -563,7 +602,9 @@ def chips_daily(trade_date: str | None = None) -> dict[str, Any]:
 # 還有「外資跟投信同買、同賣」的篩選。範圍是全市場的一般股票（4 碼數字；ETF、特別股、權證不算），不只 67 個族群。
 RANK_DATES = 90                        # 日期選單回看幾個有資料的交易日
 RANK_STREAK_WINDOW = STREAK_DAYS       # 連買／連賣天數、近 5 日累計用這個窗口
-RANK_CACHE_SECONDS = 120
+RANK_CACHE_SECONDS = 120               # 最新那天（收盤價、上櫃資料晚上還會補）
+RANK_CACHE_SECONDS_PAST = 30 * 60      # 往日的不會再變
+RANK_CACHE_ENTRIES = 4                 # 選股頁一打開就同時問當天和前一天：只記一份的話兩份一直互相蓋掉
 _COMMON_STOCK = re.compile(r"^[1-9]\d{3}$")
 _rank_cache: dict[str, Any] = {}
 
@@ -595,8 +636,8 @@ def inst_rank(trade_date: str | None = None) -> dict[str, Any]:
         return {"status": "empty", "date": trade_date, "dates": [{"date": d, "markets": sorted(markets_by_date[d])} for d in all_dates], "rows": []}
     window = [d for d in all_dates if d <= trade_date][:RANK_STREAK_WINDOW]
     cache_key = f"{trade_date}|{window[0]}|{len(window)}|{sorted(markets_by_date[trade_date])}"
-    hit = _rank_cache.get("entry")
-    if hit and hit["key"] == cache_key and time.time() - hit["at"] < RANK_CACHE_SECONDS:
+    hit = _rank_cache.get(cache_key)
+    if hit and time.time() - hit["at"] < (RANK_CACHE_SECONDS if trade_date == all_dates[0] else RANK_CACHE_SECONDS_PAST):
         return {**hit["data"], "dates": [{"date": d, "markets": sorted(markets_by_date[d])} for d in all_dates]}
     series: dict[str, dict[str, list[int | None]]] = {}
     names: dict[str, tuple[str, str]] = {}
@@ -642,7 +683,10 @@ def inst_rank(trade_date: str | None = None) -> dict[str, Any]:
         "streakDays": len(window), "rows": out_rows,
         "generatedAt": datetime.now(TW_TZ).isoformat(timespec="seconds"),
     }
-    _rank_cache["entry"] = {"key": cache_key, "at": time.time(), "data": data}
+    _rank_cache.pop(cache_key, None)
+    _rank_cache[cache_key] = {"at": time.time(), "data": data}
+    for old in list(_rank_cache)[:-RANK_CACHE_ENTRIES]:
+        _rank_cache.pop(old, None)
     return {**data, "dates": [{"date": d, "markets": sorted(markets_by_date[d])} for d in all_dates]}
 
 
