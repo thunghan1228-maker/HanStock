@@ -214,7 +214,7 @@ def _rows(book: dict[str, Any], day: str, quotes: dict[str, dict[str, Any]], mar
     stocks = [(code, e) for code, e in sorted(book["entries"].items()) if lamp4._is_stock(code) and getattr(e, "band", None)]
     done = {code: lamp4._on(e, day) for code, e in stocks if _day_of(e, day)}
     done = {code: x for code, x in done.items() if x is not None}
-    events = lamp4.exchange_bases(day)
+    events = lamp4.exchange_bases(book, day)
     skip, bases = lamp4._check_refs(flip_live, day, done, events)
     prev_day = previous_trading_day(day).isoformat()
     rows, bars, behind = [], 0, 0

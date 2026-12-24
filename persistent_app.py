@@ -131,6 +131,12 @@ async def _persistent_lifespan(fastapi_app):
             fix_stale_four_gate_labels()
         except Exception:  # noqa: BLE001
             pass
+        try:
+            import dividend_adjust
+
+            dividend_adjust.prepare()  # 除權息事件表加欄位：趁背景工作還沒開始寫資料庫（2026-12-24）；失敗的話第一次用到時會再試
+        except Exception:  # noqa: BLE001
+            pass
 
         if quote_deployment_role() == "primary":
             # 櫃買指數每收掉一根5分K就存進SQLite：重新部署/跨日後的MA20歷史不再

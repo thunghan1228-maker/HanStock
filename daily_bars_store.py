@@ -90,13 +90,13 @@ def prune_old_daily_bars(keep_days: int = 365) -> int:
         return 0
     cutoff_date = dates[-1]
     with get_connection() as connection:
-        newest = connection.execute("SELECT MAX(bar_time) FROM bars_1d WHERE bar_time < ?", (cutoff_date,)).fetchone()[0]
+        days = [r[0] for r in connection.execute("SELECT DISTINCT substr(bar_time, 1, 10) FROM bars_1d WHERE bar_time < ?", (cutoff_date,))]
         cursor = connection.execute(
             "DELETE FROM bars_1d WHERE bar_time < ?",
             (cutoff_date,),
         )
         removed = int(cursor.rowcount or 0)
-    day_versions.bars_1d.touched([newest])   # 刪掉的裡面最新的那天：用到那天以前的才要重算
+    day_versions.bars_1d.touched(days)
     return removed
 
 

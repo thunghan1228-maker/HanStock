@@ -98,9 +98,15 @@ def warm_once(seen: dict[Hashable, tuple[Hashable, float]]) -> int:
         if time.monotonic() < not_before:
             continue
         seen[key] = (version, time.monotonic() + WARM_RETRY_SECONDS)
+        with _lock:
+            before = _entries.get(key)
         try:
             build()
             done += 1
+            with _lock:
+                after = _entries.get(key)
+            if after is not before and after is not None and after[0] != version:      # 等到的是別人用舊資料在算的那份：下一輪再算
+                seen[key] = (version, 0.0)
         except Exception:  # noqa: BLE001 - 等有人問、或過一陣子再算
             logger.warning("名單先算好：%s 算不出來", key, exc_info=True)
     return done

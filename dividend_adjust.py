@@ -141,8 +141,11 @@ def parse_table(payload: Any, *, source: str) -> list[dict[str, Any]]:
         note = str(row[i_kind]).strip() if i_kind is not None and i_kind < len(row) else None
         if not note or ("息" not in note and "權" not in note):   # 2026-12-03：除權、除權息也存（K 線圖蔡老師版照 XQ 還原日線要用）；均線分數照舊只用純除息（load_events 預設濾掉）
             continue
+        base = _price(row[i_base]) if i_base is not None and i_base < len(row) else None
+        if base and not MIN_FACTOR <= base / prev <= MAX_FACTOR:      # 欄位跑掉、打錯：當作沒有
+            base = None
         out.append({"code": code, "date": day, "prevClose": prev, "refPrice": ref, "factor": factor, "source": source, "note": note,
-                    "basePrice": _price(row[i_base]) if i_base is not None and i_base < len(row) else None})
+                    "basePrice": base})
     return out
 
 
@@ -204,6 +207,12 @@ def load_events(codes: Iterable[str] | None = None, *, skip_sources: Iterable[st
             continue
         out.setdefault(code, []).append((str(r["ex_date"]), factor))
     return out
+
+
+def prepare() -> None:
+    """開機、背景工作還沒開始寫資料庫的時候先把表和欄位弄好（加欄位要等別人寫完，不要留給第一個看 K 線的人等）。"""
+    with get_connection() as connection:
+        _schema(connection)
 
 
 def recent_events(day: str, days: int = 14) -> dict[str, list[tuple[str, float, float, float | None]]]:

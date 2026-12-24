@@ -142,6 +142,28 @@ class CacheTests(unittest.TestCase):
         self.assertTrue(list_cache.fresh("a", 1))
         self.assertEqual(list_cache.cached("a", 3, self._build)["n"], 2)
 
+    def test_warming_that_joined_an_older_computation_tries_again_next_round(self) -> None:
+        """背景要算新版本的時候，剛好有人用舊資料在算：等到的是舊的那份，下一輪就要再算，不是等十分鐘。"""
+        started, gate = threading.Event(), threading.Event()
+
+        def slow() -> dict:
+            started.set()
+            gate.wait(5)
+            return self._build()
+
+        visitor = threading.Thread(target=lambda: list_cache.cached("a", 1, slow))
+        visitor.start()
+        self.assertTrue(started.wait(5))
+        seen: dict = {}
+        with patch.object(list_cache, "_jobs", return_value=[("a", 2, lambda: list_cache.cached("a", 2, self._build))]):
+            self.assertEqual(list_cache.warm_once(seen), 0)
+            threading.Timer(0.2, gate.set).start()
+            list_cache.warm_once(seen)
+            visitor.join(5)
+            self.assertFalse(list_cache.fresh("a", 2))
+            self.assertEqual(list_cache.warm_once(seen), 1)
+            self.assertTrue(list_cache.fresh("a", 2))
+
     def test_one_list_that_keeps_failing_does_not_block_the_others(self) -> None:
         def broken() -> dict:
             self.calls += 1
@@ -253,6 +275,9 @@ class RealListTests(unittest.TestCase):
         self.assertEqual(self._changed(old), (False, False))
         self.assertEqual(daily_bars_store.prune_old_daily_bars(100), 19)                # 用得到的被刪掉就要重算
         self.assertEqual(self._changed(old), (True, True))
+        early = self._both(self.days[30])                                               # 一次刪好幾天：比最後刪掉那天還早的名單也要重算
+        self.assertEqual(daily_bars_store.prune_old_daily_bars(60), 40)
+        self.assertEqual(self._changed(early, self.days[30]), (True, True))
 
     def test_asking_for_single_stocks_is_not_remembered(self) -> None:
         a = margin_call_lines.payload(None, ["none"], ["9101"], 1000)
@@ -264,6 +289,8 @@ class RealListTests(unittest.TestCase):
     def test_empty_database(self) -> None:
         with patch.object(database, "DATABASE_PATH", Path(self.temp_dir.name) / "empty.db"):
             self.assertEqual([x["status"] for x in self._both()], ["empty", "empty"])
+        with patch.object(database, "DATABASE_PATH", Path(self.temp_dir.name) / "new.db"):           # 全新的、直接問某一天
+            self.assertEqual(margin_call_lines.payload("2026-12-24", ["all"], None, 60)["rows"], [])
 
     def test_warming_waits_until_the_data_stops_arriving(self) -> None:
         seen: dict = {}

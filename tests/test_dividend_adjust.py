@@ -91,6 +91,9 @@ class StoreTests(unittest.TestCase):
         events = module.parse_table(twse, source="twse") + module.parse_table(tpex, source="tpex")
         self.assertEqual([(e["code"], e["refPrice"], e["basePrice"]) for e in events], [("9101", 940.0, 1000.0), ("9102", 47.1, 50.0)])
         self.assertEqual({e["basePrice"] for e in module.parse_table(TWSE_PAYLOAD, source="twse")}, {None})                 # 沒有這一欄
+        for odd in ("--", "", "0.00", "5.00", "9,999,999.00", "nan"):                                                       # 沒有、打錯、欄位跑掉：當作沒有
+            row = [*twse["data"][0][:9], odd, ""]
+            self.assertEqual([e["basePrice"] for e in module.parse_table({**twse, "data": [row]}, source="twse")], [None], odd)
         self.assertEqual(module.save_events([{**e, "basePrice": None} for e in events]), 2)
         self.assertEqual(module.recent_events("2026-07-10")["9102"], [("2026-07-10", 50.0, 0.942, None)])
         self.assertEqual(module.save_events(events), 0)
@@ -105,6 +108,10 @@ class StoreTests(unittest.TestCase):
             connection.execute("""CREATE TABLE dividend_events (stock_code TEXT NOT NULL, ex_date TEXT NOT NULL, prev_close REAL NOT NULL, ref_price REAL NOT NULL, factor REAL NOT NULL,
                                   source TEXT NOT NULL, note TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (stock_code, ex_date))""")
             connection.execute("INSERT INTO dividend_events VALUES ('9101', '2026-07-09', 100, 94, 0.94, 'twse', '權', 'x')")
+        module.prepare()                                                                                                     # 開機先加好；叫兩次也沒事
+        module.prepare()
+        with database.get_connection() as connection:
+            self.assertIn("base_price", [r[1] for r in connection.execute("PRAGMA table_info(dividend_events)")])
         self.assertEqual(module.recent_events("2026-07-09"), {"9101": [("2026-07-09", 100.0, 0.94, None)]})
         self.assertEqual(module.save_events([{"code": "9101", "date": "2026-07-09", "prevClose": 100.0, "refPrice": 94.0, "basePrice": 100.0, "source": "twse", "note": "權"}]), 0)
         self.assertEqual(module.recent_events("2026-07-09"), {"9101": [("2026-07-09", 100.0, 0.94, 100.0)]})

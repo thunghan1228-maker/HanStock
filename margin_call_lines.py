@@ -218,7 +218,9 @@ def cache_key(as_of: str, limit: int) -> tuple[Any, Any]:
     """全部族群那一份的 (哪一份, 用到的日K、融資餘額的版本和每檔上市還是上櫃)：版本要在查資料之前拿。上市上櫃決定斷頭線的成數，轉上市那天要跟著變。"""
     from brew_launch import bars_since
     from brew_launch_history import _markets
+    from database import initialize_database
 
+    initialize_database()                                  # 全新的資料庫：表還沒建
     codes = sorted({c for cs in _group_members(_all_groups()).values() for c in cs})
     return (("margin-call", as_of, limit),
             (day_versions.bars_1d.between(bars_since(as_of), as_of), day_versions.margin_daily.between(_margin_since(as_of), as_of),

@@ -10,6 +10,7 @@ from unittest.mock import patch
 import database
 import flip_live as fv
 import lamp4
+import price_adjust
 import mrl_daily_live as md
 from database import get_connection, initialize_database
 from tests.test_flip_live import PREV, _bars, _dividend, _flat, _insert, _rights
@@ -271,6 +272,24 @@ class LampPayloadTests(unittest.TestCase):
         self.assertEqual(fv.refresh_changed(), ["9501"])
         skipped, a = self._list("9501")
         self.assertEqual((skipped, a["n"], a["chg"]), (0, 4, 1.25))                 # 還原以後是創新高，不是跌破
+
+    def test_a_capital_reduction_in_the_same_gap_uses_the_whole_factor(self):
+        """停牌減資（100 → 125）那段日子又除息 2 元：漲跌要對 122.5，不是對交易所除息那天的 98。"""
+        _insert(_bars("9501", _flat(119) + [(121.0, 124.0, 120.0, 122.5, 30000)]))
+        _rights("9501", PREV, 100.0, 98.0, 98.0, "息")
+        price_adjust.save_events([{"code": "9501", "date": PREV, "prevClose": 100.0, "refPrice": 125.0, "source": "tpex", "kind": "reduction", "note": ""}])
+        fv.rebuild("test")
+        skipped, a = self._list("9501")
+        self.assertEqual((skipped, abs(a["chg"])), (0, 0.0))
+
+    def test_events_are_read_once_per_book(self):
+        import dividend_adjust
+
+        with patch.object(dividend_adjust, "recent_events", wraps=dividend_adjust.recent_events) as read:
+            self._cash_issue(None)
+            for _ in range(3):
+                self.assertEqual(self._list("9501")[1]["chg"], 3.0)
+        self.assertEqual(read.call_count, 1)
 
     def test_events_that_cannot_be_read_keep_the_stock_hidden(self):
         with patch("dividend_adjust.recent_events", side_effect=RuntimeError("db locked")), self.assertLogs("lamp4", level="WARNING"):
