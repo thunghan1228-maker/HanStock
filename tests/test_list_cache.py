@@ -5,6 +5,7 @@ import re
 import sqlite3
 import tempfile
 import threading
+import time
 import unittest
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -117,6 +118,45 @@ class CacheTests(unittest.TestCase):
         for t in threads:
             t.join(5)
         self.assertEqual((out, self.calls), ([1] * 6, 1))
+
+
+    def test_new_data_while_computing_does_not_start_a_second_one(self) -> None:
+        """收盤後上櫃一檔一檔補進來，每一檔版本都變：同時來的人等同一個，不要疊著算；那份記在算之前的版本，下一次就重算。"""
+        started, gate, out = threading.Event(), threading.Event(), []
+
+        def slow() -> dict:
+            started.set()
+            gate.wait(5)
+            return self._build()
+
+        threads = [threading.Thread(target=lambda v=v: out.append(list_cache.cached("a", v, slow)["n"])) for v in (1, 2, 3)]
+        threads[0].start()
+        self.assertTrue(started.wait(5))
+        for t in threads[1:]:
+            t.start()
+        time.sleep(0.2)
+        gate.set()
+        for t in threads:
+            t.join(5)
+        self.assertEqual((out, self.calls), ([1, 1, 1], 1))
+        self.assertTrue(list_cache.fresh("a", 1))
+        self.assertEqual(list_cache.cached("a", 3, self._build)["n"], 2)
+
+    def test_one_list_that_keeps_failing_does_not_block_the_others(self) -> None:
+        def broken() -> dict:
+            self.calls += 1
+            raise RuntimeError("壞資料")
+
+        good = lambda: list_cache.cached("good", 1, lambda: {"n": 0})  # noqa: E731
+        seen: dict = {}
+        with patch.object(list_cache, "_jobs", return_value=[("bad", 1, broken), ("good", 1, good)]), self.assertLogs("list_cache", level="WARNING") as logs:
+            self.assertEqual([list_cache.warm_once(seen) for _ in range(5)], [0, 1, 0, 0, 0])
+            self.assertEqual((self.calls, len(logs.output)), (1, 1))                    # 資料沒變：不會每 30 秒再試一次
+            with patch.object(list_cache, "WARM_RETRY_SECONDS", 0), patch.object(list_cache.time, "monotonic", return_value=time.monotonic() + 601):
+                list_cache.warm_once(seen)
+            self.assertEqual(self.calls, 2)                                             # 隔十分鐘再試
+        with patch.object(list_cache, "_jobs", return_value=[("bad", 2, self._build)]):
+            self.assertEqual([list_cache.warm_once(seen) for _ in range(2)], [0, 1])     # 資料變了：照平常的步調重算
 
 
 class RealListTests(unittest.TestCase):

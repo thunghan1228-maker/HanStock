@@ -21,6 +21,7 @@ MAX_ENTRIES = 12
 MAX_SECONDS = 24 * 3600        # 萬一有別的程式直接改資料庫（版本不會變）：最晚這麼久也會重算。每個交易日收盤後本來就會重算，一天才不會剛好在盤中到期
 WARM_START_SECONDS = 90        # 剛開機先讓別的工作起來
 WARM_EVERY_SECONDS = 30
+WARM_RETRY_SECONDS = 600       # 算失敗的（或缺了東西、沒有記的）：資料沒變就隔這麼久再試，不要每 30 秒重算
 WARM_LIMIT = 1000              # 網頁問融資斷頭線用的檔數上限
 
 _lock = threading.Lock()
@@ -35,7 +36,9 @@ def fresh(key: Hashable, version: Hashable) -> bool:
 
 
 def cached(key: Hashable, version: Hashable, build: Callable[[], dict[str, Any]], keep: Callable[[dict[str, Any]], bool] = lambda out: True) -> dict[str, Any]:
-    """version 要在這之前（查資料以前）就拿好。同時好幾個人問只算一次；算失敗、或 keep 說缺了東西的不記（照樣回給這次問的人，下次重算）。"""
+    """version 要在這之前（查資料以前）就拿好。算失敗、或 keep 說缺了東西的不記（照樣回給這次問的人，下次重算）。
+    同一份同時只算一個：正在算的時候又有新資料進來，後到的人也等同一個，拿到的可能少那幾秒進來的；它記在算之前的版本，下一次問就會重算。
+    （收盤後上櫃一檔一檔補進來，版本一直變：每個版本各算一次的話，幾個人同時開就疊在一起，每個人等更久。）"""
     with _lock:
         hit = _entries.get(key)
         if hit is not None and hit[0] == version and time.monotonic() - hit[1] < MAX_SECONDS:
@@ -43,6 +46,10 @@ def cached(key: Hashable, version: Hashable, build: Callable[[], dict[str, Any]]
             return hit[2]
 
     def run() -> dict[str, Any]:
+        with _lock:
+            hit = _entries.get(key)
+            if hit is not None and hit[0] == version and time.monotonic() - hit[1] < MAX_SECONDS:      # 前一個人剛好算完
+                return hit[2]
         out = build()
         if not keep(out):
             return out
@@ -53,7 +60,7 @@ def cached(key: Hashable, version: Hashable, build: Callable[[], dict[str, Any]]
                 _entries.popitem(last=False)
         return out
 
-    return single_flight(("list_cache", key, version), run)
+    return single_flight(("list_cache", key), run)
 
 
 def clear() -> None:
@@ -76,27 +83,36 @@ def _jobs() -> list[tuple[Hashable, Hashable, Callable[[], Any]]]:
     return out
 
 
-def warm_once(seen: dict[Hashable, Hashable]) -> int:
-    """缺的、過期的各算一次；資料還一批一批在進來的（版本跟上次看的不一樣）先不算，等它停。回這次算了幾份。seen 由呼叫端留著。"""
+def warm_once(seen: dict[Hashable, tuple[Hashable, float]]) -> int:
+    """缺的、過期的各算一次；資料還一批一批在進來的（版本跟上次看的不一樣）先不算，等它停。一份算失敗不擋後面的。回這次算了幾份。
+    seen 由呼叫端留著：哪一份 → (上次看到的版本, 這個時間以前先不算)。"""
     done = 0
     for key, version, build in _jobs():
         if fresh(key, version):
             seen.pop(key, None)
-        elif seen.get(key) == version:
+            continue
+        last, not_before = seen.get(key, (None, 0.0))
+        if last != version:
+            seen[key] = (version, 0.0)
+            continue
+        if time.monotonic() < not_before:
+            continue
+        seen[key] = (version, time.monotonic() + WARM_RETRY_SECONDS)
+        try:
             build()
             done += 1
-        else:
-            seen[key] = version
+        except Exception:  # noqa: BLE001 - 等有人問、或過一陣子再算
+            logger.warning("名單先算好：%s 算不出來", key, exc_info=True)
     return done
 
 
 def _loop() -> None:
-    seen: dict[Hashable, Hashable] = {}
+    seen: dict[Hashable, tuple[Hashable, float]] = {}
     time.sleep(WARM_START_SECONDS)
     while True:
         try:
             warm_once(seen)
-        except Exception:  # noqa: BLE001 - 算不出來就等有人問的時候再算
+        except Exception:  # noqa: BLE001 - 資料庫剛好讀不到：下一輪再看
             logger.warning("名單先算好：這一輪失敗", exc_info=True)
         time.sleep(WARM_EVERY_SECONDS)
 
