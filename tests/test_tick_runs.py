@@ -161,6 +161,14 @@ class TickRunTests(unittest.TestCase):
         self.assertEqual(tr._saved_rows(DAY), live)                                      # 切前一天看到的＝那天收盤時的樣子
         self.assertEqual(tr.events_payload(DAY)["rows"][0][:4], ["9101", _ms(9, 31), 1, 99.0])
 
+    def test_overnight_the_last_day_is_not_live(self):
+        """半夜到隔天第一筆成交以前手上還是昨天的：不是即時、不能拿現在幾點當它的時間（不然「10 分鐘內」會整天都算）。"""
+        self._t("buy", ts=_ms(13, 20))
+        out = tr.payload(now=datetime(2026, 12, 14, 13, 21, 5, tzinfo=TW_TZ))
+        self.assertEqual((out["date"], out["live"], out["asOf"]), (DAY, True, "13:21:05"))
+        out = tr.payload(now=datetime(2026, 12, 15, 8, 30, tzinfo=TW_TZ))
+        self.assertEqual((out["status"], out["date"], out["live"], out["asOf"], out["count"]), ("ok", DAY, False, None, 1))
+
     def test_late_exhaustion_uses_the_closing_price(self):
         for _ in range(10):
             self._t("buy", ts=_ms(13, 20))

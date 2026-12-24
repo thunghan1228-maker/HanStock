@@ -399,7 +399,7 @@ def start_tick_runs_collector() -> bool:
     return True
 
 
-def payload(date: str | None = None) -> dict[str, Any]:
+def payload(date: str | None = None, *, now: datetime | None = None) -> dict[str, Any]:
     """GET /api/hub/tick-runs。不給 date＝最新的（今天有成交就是今天；還沒開盤、剛重開機＝資料庫裡最近的一天）。那天沒有存＝status none。"""
     base = {"fields": FIELDS, "note": NOTE, "minCount": MIN_COUNT, "minAmount": MIN_AMOUNT}
     if not enabled():
@@ -407,7 +407,9 @@ def payload(date: str | None = None) -> dict[str, Any]:
     day = monitor.day()
     if day and date in (None, day):
         d, rows = monitor.rows()
-        return {"status": "ok", "date": d, "live": True, "asOf": datetime.now(TW_TZ).strftime("%H:%M:%S"), "count": len(rows), "rows": rows, **base}
+        now = now or datetime.now(TW_TZ)
+        live = d == now.strftime("%Y-%m-%d")               # 半夜到隔天第一筆成交以前，手上還是昨天的：不是即時，也不能拿現在幾點當它的時間
+        return {"status": "ok", "date": d, "live": live, "asOf": now.strftime("%H:%M:%S") if live else None, "count": len(rows), "rows": rows, **base}
     want = date or next(iter(_saved_days(1)), None)
     if not want:
         return {"status": "none", "date": date, "count": 0, "rows": [], **base}
