@@ -214,17 +214,8 @@ def _rows(book: dict[str, Any], day: str, quotes: dict[str, dict[str, Any]], mar
     stocks = [(code, e) for code, e in sorted(book["entries"].items()) if lamp4._is_stock(code) and getattr(e, "band", None)]
     done = {code: lamp4._on(e, day) for code, e in stocks if _day_of(e, day)}
     done = {code: x for code, x in done.items() if x is not None}
-    skip, bases = lamp4._check_refs(flip_live, day, done)
-    # 現金增資除權那天：交易所的基準價沒扣掉增資那部分。漲跌照交易所的，位階、月斜用事件因子算（跟收盤後的日K、K 線圖一樣）
-    odd = {}
-    for code, e in stocks:
-        q = quotes.get(code)
-        if code in done or q is None or not q.get("ref") or e.last_date >= day:
-            continue
-        factor = e.factor_between(e.last_date, day)
-        if factor != 1.0 and not flip_live.ref_ok(float(q["ref"]), e.raw_last, factor):
-            odd[code] = (float(q["ref"]), e.raw_last, e.last_date)
-    rights = lamp4.rights_base(flip_live, day, odd)
+    events = lamp4.exchange_bases(day)
+    skip, bases = lamp4._check_refs(flip_live, day, done, events)
     prev_day = previous_trading_day(day).isoformat()
     rows, bars, behind = [], 0, 0
     for code, e in stocks:
@@ -240,11 +231,14 @@ def _rows(book: dict[str, Any], day: str, quotes: dict[str, dict[str, Any]], mar
         if q is None or e.last_date >= day:
             continue
         ref = float(q["ref"]) if q.get("ref") else e.raw_last
-        if e.last_date < prev_day and code not in rights and not (q.get("ref") and flip_live.ref_ok(ref, e.raw_last, e.factor_between(e.last_date, day))):
+        factor = e.factor_between(e.last_date, day)
+        base, same = lamp4.base_of(events.get(code, ()), e.raw_last, e.last_date, day, factor)
+        known = same and flip_live.ref_ok(ref, base, 1.0)      # 今天除權息、事件已經有：位階照事件因子算（跟收盤後的日K、K 線圖一樣），漲跌照交易所的參考價
+        if e.last_date < prev_day and not known and not (q.get("ref") and flip_live.ref_ok(ref, e.raw_last, factor)):
             behind += 1                                    # 昨天有成交、日K沒到（只是昨天沒成交的，參考價會等於最後一根收盤）
             continue
-        base = e.raw_last * e.factor_between(e.last_date, day) if code in rights else ref
-        rows.append(_row(code, e.name or "", q["price"], ref, live_day(e.band["seed"], e.raw_last, q["price"], base, q["volume"]), margin.get(code), q["src"]))
+        rows.append(_row(code, e.name or "", q["price"], ref, live_day(e.band["seed"], e.raw_last, q["price"], e.raw_last * factor if known else ref, q["volume"]),
+                         margin.get(code), q["src"]))
     return rows, bars, len(skip), behind
 
 

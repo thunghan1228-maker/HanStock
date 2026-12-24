@@ -221,35 +221,59 @@ class LampPayloadTests(unittest.TestCase):
         out = lamp4.payload()
         self.assertEqual((out["unchecked"], self._rows(out)["9501"]["n"]), (0, 0))
 
-    def _cash_issue(self, ref, prev=100.0, theory=95.0, note="權"):
-        """9501 今天除權（除權前收盤 prev、除權參考價 theory），盤中報價的參考價是 ref；收 103。回 (不列幾檔, 9501 那列或 None)。"""
+    def _cash_issue(self, ref, *, prev=100.0, theory=95.0, base=100.0, note="權"):
+        """9501 今天除權（前一天收盤 prev、除權參考價 theory、交易所的開盤基準價 base）收 103；ref＝盤中報價的參考價（None＝盤中沒輪到這檔）。
+        回 (不列幾檔, 9501 那列或 None)。"""
         _insert(_bars("9501", _flat(119) + [(101.0, 104.0, 100.0, 103.0, 30000)]))
         if theory:
-            _rights("9501", PREV, prev, theory, note)
+            _rights("9501", PREV, prev, theory, base, note)
         fv.rebuild("test")
-        fv._save(PREV, [], {"refMismatch": {"9501": {"ref": ref, "base": 100.0}}})
+        fv._save(PREV, [], {"refMismatch": {"9501": {"ref": ref, "base": 100.0}} if ref else {}})
+        return self._list("9501")
+
+    def _list(self, code):
         lamp4._cache.update({"key": None, "payload": None})
         out = lamp4.payload()
-        return out["unchecked"], self._rows(out).get("9501")
+        return out["unchecked"], self._rows(out).get(code)
 
     def test_a_cash_issue_whose_exchange_base_is_the_previous_close_is_listed(self):
         skipped, a = self._cash_issue(100.0)                                     # 現金增資：交易所的基準價＝昨收，沒扣掉增資那部分
         self.assertEqual((skipped, a["n"], a["chg"]), (0, 4, 3.0))               # 漲跌照交易所的基準價（103 對 100），不是對 95
 
+    def test_a_cash_issue_nobody_polled_still_reads_the_exchange_change(self):
+        skipped, a = self._cash_issue(None)                                      # 冷門股盤中沒輪到、或事件收盤後才進來：沒有對不上的紀錄
+        self.assertEqual((skipped, a["chg"]), (0, 3.0))                          # 以前是 +8.42%（對除權參考價 95）
+
     def test_a_cash_issue_with_a_dividend_on_the_same_day_is_listed(self):
-        skipped, a = self._cash_issue(98.0, note="權息")                         # 同一天配息 2 元：基準價只扣掉息
+        skipped, a = self._cash_issue(98.0, base=98.0, note="權息")              # 同一天配息 2 元：基準價只扣掉息
         self.assertEqual((skipped, a["chg"]), (0, round((103 / 98 - 1) * 100, 2)))
 
+    def test_a_cash_issue_priced_above_the_market_is_listed(self):
+        skipped, a = self._cash_issue(95.0, theory=96.0, base=95.0, note="權息")  # 認購價比市價高：基準價比除權參考價還低
+        self.assertEqual((skipped, a["chg"]), (0, round((103 / 95 - 1) * 100, 2)))
+
     def test_other_mismatches_stay_hidden(self):
-        for why, kw in {"事件還沒補": {"ref": 97.0, "theory": None}, "參考價比昨收還高": {"ref": 104.0}, "比除權參考價還低": {"ref": 90.0},
-                        "前一根日K沒到（事件記的昨收不一樣）": {"ref": 105.0, "prev": 108.0, "theory": 102.6}, "純除息": {"ref": 100.0, "note": "息"}}.items():
+        for why, kw in {"事件還沒補": {"ref": 97.0, "theory": None}, "參考價不是交易所的基準價": {"ref": 97.5},
+                        "前一根日K沒到（事件記的昨收不一樣）": {"ref": 105.0, "prev": 108.0, "theory": 102.6, "base": 105.0},
+                        "表上沒有基準價": {"ref": 100.0, "base": None}}.items():
             with self.subTest(why):
                 self.tearDown()
                 self.setUp()
                 self.assertEqual(self._cash_issue(**kw), (1, None))
 
+    def test_a_late_event_stays_hidden_until_the_book_has_it(self):
+        _insert(_bars("9501", _flat(119) + [(80.0, 82.0, 79.0, 81.0, 30000)]))   # 配股除權：100 → 80，事件還沒進來
+        fv.rebuild("test")
+        fv._save(PREV, [], {"refMismatch": {"9501": {"ref": 80.0, "base": 100.0}}})
+        self.assertEqual(self._list("9501"), (1, None))
+        _rights("9501", PREV, 100.0, 80.0, 80.0)
+        self.assertEqual(self._list("9501"), (1, None))                          # 資料庫有了、book 還沒換：還原價還是錯的（假的 4 盞地燈）
+        self.assertEqual(fv.refresh_changed(), ["9501"])
+        skipped, a = self._list("9501")
+        self.assertEqual((skipped, a["n"], a["chg"]), (0, 4, 1.25))                 # 還原以後是創新高，不是跌破
+
     def test_events_that_cannot_be_read_keep_the_stock_hidden(self):
-        with patch("dividend_adjust.rights_events", side_effect=RuntimeError("db locked")), self.assertLogs("lamp4", level="WARNING"):
+        with patch("dividend_adjust.recent_events", side_effect=RuntimeError("db locked")), self.assertLogs("lamp4", level="WARNING"):
             self.assertEqual(self._cash_issue(100.0), (1, None))
 
     def test_reference_check_failure_never_breaks_the_list(self):

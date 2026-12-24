@@ -199,6 +199,10 @@ def save_bars(
             rows,
         )
 
+    if table_name == "bars_1d":
+        import day_versions                    # 它會用到這個檔，所以在這裡才載入
+
+        day_versions.bars_1d.touched(row[1] for row in rows)
     return len(rows)
 
 

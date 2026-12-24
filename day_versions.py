@@ -37,5 +37,5 @@ class DayVersions:
             return path, max((n for (p, day), n in self._last.items() if p == path and since <= day <= upto), default=0)
 
 
-bars_1d = DayVersions()        # 日K表 bars_1d：每一個寫它的地方都要叫 bars_1d.touched（tests/test_day_versions.py 會檢查）
+bars_1d = DayVersions()        # 日K表 bars_1d：每一個寫它的地方都要叫 bars_1d.touched（tests/test_list_cache.py 會檢查）
 margin_daily = DayVersions()   # 個股融資餘額 margin_daily

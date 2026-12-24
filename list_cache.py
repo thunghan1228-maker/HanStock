@@ -34,8 +34,8 @@ def fresh(key: Hashable, version: Hashable) -> bool:
     return hit is not None and hit[0] == version and time.monotonic() - hit[1] < MAX_SECONDS
 
 
-def cached(key: Hashable, version: Hashable, build: Callable[[], dict[str, Any]]) -> dict[str, Any]:
-    """version 要在這之前（查資料以前）就拿好。同時好幾個人問只算一次；算失敗不記。"""
+def cached(key: Hashable, version: Hashable, build: Callable[[], dict[str, Any]], keep: Callable[[dict[str, Any]], bool] = lambda out: True) -> dict[str, Any]:
+    """version 要在這之前（查資料以前）就拿好。同時好幾個人問只算一次；算失敗、或 keep 說缺了東西的不記（照樣回給這次問的人，下次重算）。"""
     with _lock:
         hit = _entries.get(key)
         if hit is not None and hit[0] == version and time.monotonic() - hit[1] < MAX_SECONDS:
@@ -44,6 +44,8 @@ def cached(key: Hashable, version: Hashable, build: Callable[[], dict[str, Any]]
 
     def run() -> dict[str, Any]:
         out = build()
+        if not keep(out):
+            return out
         with _lock:
             _entries[key] = (version, time.monotonic(), out)
             _entries.move_to_end(key)
@@ -70,7 +72,7 @@ def _jobs() -> list[tuple[Hashable, Hashable, Callable[[], Any]]]:
     out: list[tuple[Hashable, Hashable, Callable[[], Any]]] = []
     for day in recent_bar_dates(2):
         out.append((*chart_patterns.cache_key(day), lambda d=day: chart_patterns.payload(d)))
-        out.append((*margin_call_lines.cache_key(day, ["all"], WARM_LIMIT), lambda d=day: margin_call_lines.payload(d, ["all"], None, WARM_LIMIT)))
+        out.append((*margin_call_lines.cache_key(day, WARM_LIMIT), lambda d=day: margin_call_lines.payload(d, ["all"], None, WARM_LIMIT)))
     return out
 
 

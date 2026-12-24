@@ -58,8 +58,9 @@ def _dividend(code, day, factor):
     dividend_adjust.save_events([{"code": code, "date": day, "prevClose": 100.0, "refPrice": round(100.0 * factor, 4), "source": "twse", "note": "息"}])
 
 
-def _rights(code, day, prev, ref, note="權"):
-    dividend_adjust.save_events([{"code": code, "date": day, "prevClose": prev, "refPrice": ref, "source": "tpex", "note": note}])
+def _rights(code, day, prev, ref, base, note="權"):
+    """除權：base＝交易所那天的開盤基準價（現金增資的部分不扣，會跟除權參考價 ref 不一樣）。"""
+    return dividend_adjust.save_events([{"code": code, "date": day, "prevClose": prev, "refPrice": ref, "basePrice": base, "source": "tpex", "note": note}])
 
 
 def _at(hh, mm):

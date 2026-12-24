@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -57,8 +58,8 @@ class DayVersionTests(unittest.TestCase):
                 if n:
                     writes[table][path.name] = (n, len(re.findall(rf"day_versions\.{table}\.touched\(", text)))
         self.assertEqual(writes, {
-            # database.py 那個是舊資料庫開機時的一次性換算；bars_history 兩個 UPDATE 在同一個迴圈，寫完一起回報
-            "bars_1d": {"bars_history.py": (2, 1), "daily_bars_store.py": (1, 1), "database.py": (1, 0), "official_daily_bars.py": (3, 3)},
+            # database.py：寫入在 save_bars（表名是變數，這裡數不到）、有回報；數到的那個是舊資料庫開機時的一次性換算，不用。bars_history 兩個 UPDATE 在同一個迴圈，寫完一起回報
+            "bars_1d": {"bars_history.py": (2, 1), "daily_bars_store.py": (1, 1), "database.py": (1, 1), "official_daily_bars.py": (3, 3)},
             "margin_daily": {"margin_balance.py": (1, 1)},
         })
 
@@ -92,6 +93,10 @@ class CacheTests(unittest.TestCase):
         self.assertTrue(list_cache.fresh("a", 1))
         self.assertFalse(list_cache.fresh(0, 1))
         self.assertEqual(len(list_cache._entries), list_cache.MAX_ENTRIES)
+
+    def test_an_incomplete_result_is_returned_but_not_remembered(self) -> None:
+        whole = lambda out: out["n"] > 1  # noqa: E731
+        self.assertEqual([list_cache.cached("a", 1, self._build, whole)["n"] for _ in range(3)], [1, 2, 2])
 
     def test_a_failed_build_is_not_remembered(self) -> None:
         with self.assertRaises(RuntimeError):
@@ -137,9 +142,9 @@ class RealListTests(unittest.TestCase):
         for i, day in enumerate(self.days[:-1]):
             self._save(day, 100 + i % 7)
 
-    def _save(self, day: str, price: float, volume: int = 1000, code: str = "9101", write=None) -> int:
+    def _save(self, day: str, price: float, volume: int = 1000, code: str = "9101", write=None, market: str = "TSE") -> int:
         at = datetime.combine(date.fromisoformat(day), datetime.min.time(), tzinfo=timezone.utc)
-        return (write or official_daily_bars._save_day)([{"stock_code": code, "stock_name": "甲", "market": "TSE", "time": at, "open": price, "high": price + 1,
+        return (write or official_daily_bars._save_day)([{"stock_code": code, "stock_name": "甲", "market": market, "time": at, "open": price, "high": price + 1,
                                                           "low": price - 1, "close": price, "volume": volume}])
 
     def _both(self, day: str | None = None) -> tuple[dict, dict]:
@@ -178,6 +183,29 @@ class RealListTests(unittest.TestCase):
         self.assertEqual(self._changed(old), (False, True))
         self.assertEqual(self._both()[1]["rows"][0]["margin"]["balance"], 1000)
 
+    def test_a_list_built_while_margin_could_not_be_read_is_not_remembered(self) -> None:
+        margin_balance.save_margin(self.days[-2], "TSE", [{"code": "9101", "buy": 1, "sell": 1, "repay": 0, "prev": 900, "balance": 1000, "limit": 9000, "short": 5}], "test")
+        with patch.object(margin_balance, "history", side_effect=sqlite3.OperationalError("disk I/O error")), self.assertLogs("margin_call_lines", level="ERROR"):
+            self.assertIsNone(self._both()[1]["rows"][0]["margin"])                     # 那一次：名單照出，融資欄位空的
+        self.assertEqual(self._both()[1]["rows"][0]["margin"]["balance"], 1000)         # 下一次就好了，不會整天都空的
+        self.assertEqual(self._changed(self._both()), (False, False))
+
+    def test_moving_to_another_market_changes_the_line_even_when_no_bar_changed(self) -> None:
+        old = self._both()
+        self.assertEqual(old[1]["rows"][0]["factor"], margin_call_lines.FACTOR_TSE)
+        self.assertEqual(self._save(self.days[-2], 91.0, 500, write=official_daily_bars._upsert_day, market="OTC"), 0)     # 日K沒有變，只有上市上櫃別變了
+        self.assertEqual(self._changed(old), (False, True))
+        self.assertEqual(self._both()[1]["rows"][0]["factor"], margin_call_lines.FACTOR_OTC)
+
+    def test_the_general_bar_writer_reports_daily_bars_too(self) -> None:
+        old, at = self._both(), datetime.combine(date.fromisoformat(self.days[-2]), datetime.min.time(), tzinfo=timezone.utc)
+        bar = {"time": at, "open": 60.0, "high": 61.0, "low": 59.0, "close": 60.0, "volume": 9}
+        database.save_bars("bars_5m", "9101", [bar])
+        self.assertEqual(self._changed(old), (False, False))
+        database.save_bars("bars_1d", "9101", [bar])
+        self.assertEqual(self._changed(old), (True, True))
+        self.assertEqual(self._both()[1]["rows"][0]["close"], 60.0)
+
     def test_pruning_days_nobody_uses_keeps_the_lists(self) -> None:
         self._save("2025-01-02", 70.0)
         old = self._both()
@@ -188,6 +216,7 @@ class RealListTests(unittest.TestCase):
 
     def test_asking_for_single_stocks_is_not_remembered(self) -> None:
         a = margin_call_lines.payload(None, ["none"], ["9101"], 1000)
+        self.assertIsNot(margin_call_lines.payload(None, ["測試一"], None, 60), margin_call_lines.payload(None, ["測試一"], None, 60))      # 只挑幾個族群的也不記
         self.assertIsNot(a, margin_call_lines.payload(None, ["none"], ["9101"], 1000))
         self.assertIsNot(chart_patterns.payload(None, ["9101"]), chart_patterns.payload(None, ["9101"]))
         self.assertEqual(len(list_cache._entries), 0)

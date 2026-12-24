@@ -229,7 +229,7 @@ class BandBoardPayloadTests(unittest.TestCase):
 
     def test_a_cash_issue_day_reads_the_same_before_and_after_the_official_bar(self):
         last = _wave()[-1][3]
-        _rights("9101", DAY, last, round(last * 0.95, 2))                                 # 現金增資：交易所的基準價還是昨收
+        _rights("9101", DAY, last, round(last * 0.95, 2), last)                                 # 現金增資：交易所的基準價還是昨收
         fv.rebuild("test")
         q = {"price": round(last * 1.01, 2), "ref": last, "volume": 2500.0, "src": "t"}
         self.quotes = {"9101": q, "9102": {"price": 55.0, "ref": fv._book["entries"]["9102"].raw_last, "volume": 9.0, "src": "t"}}
@@ -248,12 +248,23 @@ class BandBoardPayloadTests(unittest.TestCase):
         series = _wave()
         _insert(_bars("9104", series, end="2026-12-10"))                                  # 昨天沒成交，今天現金增資除權
         last = series[-1][3]
-        _rights("9104", DAY, last, round(last * 0.95, 2))
+        _rights("9104", DAY, last, round(last * 0.95, 2), last)
         fv.rebuild("test")
         quote = {"price": last, "ref": last, "volume": 9.0, "src": "m"}
         self.quotes = {"9104": quote, "9102": {**quote, "ref": fv._book["entries"]["9102"].raw_last}}
         out, rows = self._get(_at(9, 30))
         self.assertEqual((out["behind"], rows["9104"]["chg"]), (0, 0.0))
+
+    def test_a_missing_bar_after_a_cash_issue_day_is_still_left_out(self):
+        series = _wave()
+        _insert(_bars("9104", series, end="2026-12-10"))                                  # 昨天除權、有成交，那根日K還沒到
+        last = series[-1][3]
+        _rights("9104", PREV, last, round(last * 0.9, 2), last)
+        fv.rebuild("test")
+        quote = {"price": last, "ref": round(last * 0.955, 1), "volume": 9.0, "src": "m"}  # 參考價＝昨天的收盤，剛好在除權參考價和前收盤之間
+        self.quotes = {"9104": quote, "9102": {**quote, "ref": fv._book["entries"]["9102"].raw_last}}
+        out, rows = self._get(_at(9, 30))
+        self.assertEqual((out["behind"], sorted(rows)), (1, ["9102"]))
 
     def test_margin_ratios_use_the_newest_day_each_market_has(self):
         import margin_balance
