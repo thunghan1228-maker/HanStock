@@ -175,6 +175,9 @@ async def _persistent_lifespan(fastapi_app):
             from flip_live import start_flip_live_collector
 
             start_flip_live_collector()  # 翻轉直線・自選股盤中提醒：用最小阻力線那份報價（不多問永豐）算今天這根有沒有紅綠直線（2026-12-12 使用者）
+            from tick_runs import start_tick_runs_collector
+
+            start_tick_runs_collector()  # 連次連量、買賣盤竭盡：用本來就訂著的逐筆算，存起來之後算勝率（2026-12-24 使用者）
             from stock_futures_board import start_stock_futures_close_grabber
 
             start_stock_futures_close_grabber()  # 股期看板：收盤後、夜盤前自己抓幾次，記下 13:45 白天盤收盤那筆（2026-12-09）
@@ -247,6 +250,12 @@ async def _persistent_lifespan(fastapi_app):
                 flush_pending_bars_5m(force=True)
             except Exception:  # noqa: BLE001
                 logging.getLogger("hanstock.persistent_app").exception("關閉前寫入排隊中的 5 分K失敗")
+            try:
+                from tick_runs import flush_on_exit
+
+                flush_on_exit()
+            except Exception:  # noqa: BLE001
+                logging.getLogger("hanstock.persistent_app").exception("關閉前寫入連次連量失敗")
 
 
 app.router.lifespan_context = _persistent_lifespan
@@ -683,6 +692,42 @@ def get_lamp4(date: str | None = Query(None)) -> dict[str, Any]:
             from fastapi import HTTPException
             raise HTTPException(status_code=422, detail="date 必須是 YYYY-MM-DD") from exc
     return payload(date=date)
+
+
+def _day_param(date: str | None) -> str | None:
+    if date is None:
+        return None
+    try:
+        return datetime.strptime(date, "%Y-%m-%d").strftime("%Y-%m-%d")
+    except ValueError as exc:
+        from fastapi import HTTPException
+        raise HTTPException(status_code=422, detail="date 必須是 YYYY-MM-DD") from exc
+
+
+@app.get("/api/hub/band-board")
+def get_band_board(date: str | None = Query(None)) -> dict[str, Any]:
+    """位階、月斜、均量比、帶寬、券資比（2026-12-24 使用者：選股頁的強勢股、弱勢股名單；band_board.py）：全市場每檔一列。
+    開盤以後就是今天的（盤中用現成的報價即時算，不問永豐）；date（YYYY-MM-DD）＝要前幾個交易日的，不是那幾天回 status none。"""
+    from band_board import payload
+
+    return payload(date=_day_param(date))
+
+
+@app.get("/api/hub/tick-runs")
+def get_tick_runs(date: str | None = Query(None)) -> dict[str, Any]:
+    """連次連量＋最後一次買盤／賣盤竭盡（2026-12-24 使用者；tick_runs.py）：訂著逐筆的約 780 檔。date＝那天收盤時存下來的。"""
+    from tick_runs import payload
+
+    return payload(date=_day_param(date))
+
+
+@app.get("/api/hub/tick-runs/events")
+def get_tick_run_events(date: str | None = Query(None), code: str | None = Query(None, max_length=10),
+                        limit: int = Query(50_000, ge=1, le=200_000)) -> dict[str, Any]:
+    """那一天的每一次竭盡和之後 5／15／30 分鐘的價位（算勝率用，只讀）。"""
+    from tick_runs import events_payload
+
+    return events_payload(_day_param(date), code.strip().upper() if code else None, limit)
 
 
 @app.get("/api/hub/intraday-signals/dates")
