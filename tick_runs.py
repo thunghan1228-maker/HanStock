@@ -64,12 +64,13 @@ def lit(count: int, amount: float) -> int:
 
 class _Run:
     """一檔現在的狀態。"""
-    __slots__ = ("side", "n", "lots", "amount", "run_ts", "price", "ts", "ref", "up", "down", "total", "old")
+    __slots__ = ("side", "n", "lots", "amount", "run_ts", "price", "ts", "ref", "up", "down", "total", "old", "open")
 
     def __init__(self) -> None:
         self.side = self.n = self.lots = self.run_ts = self.ts = self.total = 0
         self.amount = self.price = 0.0
         self.ref = self.up = self.down = None              # 今天的參考價、漲停價、跌停價
+        self.open = None                                   # 今天的開盤價（逐筆本來就帶著）
         self.old = False                                   # 重開機讀回來的：只拿來列，下一筆成交重新數
 
     def clear(self) -> None:
@@ -120,6 +121,8 @@ class RunMonitor:
             r.price, r.ts = price, ts_ms
             if r.ref is None:
                 self._limits(r, price, tick)
+            if r.open is None:
+                r.open = tick.get("open") or None
             if closing or lots <= 0:
                 return
             if gap or r.old:
@@ -188,11 +191,11 @@ class RunMonitor:
             return _day_text(self._day) if self._day and self._runs else None
 
     def quotes(self, day: str) -> dict[str, dict[str, Any]]:
-        """day 那天每一檔最後一筆正式成交：{代號: {price, ref, volume(張), src}}。"""
+        """day 那天每一檔最後一筆正式成交：{代號: {price, ref, open, volume(張), src}}。"""
         with self._lock:
             if not self._day or _day_text(self._day) != day:
                 return {}
-            return {code: {"price": r.price, "ref": r.ref, "volume": float(r.total), "src": "t"} for code, r in self._runs.items() if r.price > 0 and r.total > 0}
+            return {code: {"price": r.price, "ref": r.ref, "open": r.open, "volume": float(r.total), "src": "t"} for code, r in self._runs.items() if r.price > 0 and r.total > 0}
 
     def rows(self) -> tuple[str | None, list[list[Any]]]:
         with self._lock:

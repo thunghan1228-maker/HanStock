@@ -8,6 +8,7 @@
   - 剛起漲／剛起跌的材料（brk；2026-12-24 使用者：剛突破盤整區起漲的、剛起跌的，剛好顛倒）：前 20 根（不含當天）的最高、最低當作盤整的箱子，
     收盤「第一天」站上箱子最高價＝1、第一天跌破最低價＝−1（前一天已經在它自己的箱子外面＝不是第一天，不給）。附箱子多高、突破價、季線方向、離半年高低點多遠，
     要多窄、多近由網頁決定。盤中的「收盤」是現價，收盤前還會變。要有半年（121 根）日K 才算。
+  - 週轉率那兩組要的（2026-12-25 使用者補的參考名單）：oc＝收盤比開盤漲跌幾%（紅 K、黑 K），vol1、chg1＝前一天的成交量（換成當天的單位）、漲跌幅（還原價）。
   - 券資比＝融券餘額 ÷ 融資餘額（%）；融資使用率＝融資餘額 ÷ 融資限額（%）。都用那一天以前最新的一天（官方晚上才公布）。
 
 日K直接用翻轉直線那份 book（flip_live：每檔最近 365 根，收盤後官方日K進來重建、盤中停在前一個交易日），建 book 時順手算好放在 Entry.band：
@@ -43,10 +44,10 @@ LIVE_SECONDS = 5                   # 盤中的回應快取幾秒
 MIN_LIVE_QUOTES = 50               # 今天的報價不到這麼多檔＝今天還沒開始（或颱風假），列最近一個交易日的
 OPEN = dt_time(9, 0)
 MARKET_SECONDS = 20                # 全市場報價多久問一次 turnover_rank（真的多久抓一輪由它自己的快取決定：盤中 3 分鐘）
-FIELDS = ["code", "name", "close", "chg", "vol", "av", "vr", "pos", "pos1", "slope", "bw", "bwx", "edge", "ssr", "mur", "src", "brk"]
+FIELDS = ["code", "name", "close", "chg", "vol", "av", "vr", "pos", "pos1", "slope", "bw", "bwx", "edge", "ssr", "mur", "src", "brk", "oc", "vol1", "chg1"]
 NOTE = ("pos＝位階（月線 0、布林上軌 10、下軌 −10）、pos1＝前一天的位階、slope＝月線比前一天漲跌幾%、av＝前 20 天均量（張，不含當天）、vr＝當天量÷av、"
         "bw＝布林帶寬（%）、bwx＝帶寬是前一天的幾倍、edge＝1：上軌往上而且下軌往下、ssr＝券資比（%）、mur＝融資使用率（%）、src＝k 官方日K／t 逐筆／m 證交所報價、"
-        "brk＝收盤第一天站上（1）／跌破（−1）前 20 天的最高／最低價：[方向, 那 20 天高低差%, 突破（跌破）價, 季線比 5 天前漲跌幾%, 離前 120 天最高（跌的是最低）幾%]，沒有＝null。只是名單的材料，不是買賣訊號。")
+        "brk＝收盤第一天站上（1）／跌破（−1）前 20 天的最高／最低價：[方向, 那 20 天高低差%, 突破（跌破）價, 季線比 5 天前漲跌幾%, 離前 120 天最高（跌的是最低）幾%]，沒有＝null、oc＝今天收盤（盤中＝現價）比今天開盤漲跌幾%（紅 K＞0、黑 K＜0）、vol1＝前一天成交量（張）、chg1＝前一天漲跌幾%。只是名單的材料，不是買賣訊號。")
 
 _lock = threading.Lock()
 _build_lock = threading.Lock()                             # 同時只排一次
@@ -111,6 +112,7 @@ def summarize(adjusted: Sequence[dict[str, Any]], raw: Sequence[dict[str, Any]])
         return None
     closes = [float(b["close"]) for b in adjusted]
     highs, lows = [float(b["high"]) for b in adjusted], [float(b["low"]) for b in adjusted]
+    opens = [float(b["open"] or 0) for b in raw]
     vols = [float(b["volume"] or 0) for b in raw]
     adj_vols = [float(b["volume"] or 0) for b in adjusted]
 
@@ -118,6 +120,10 @@ def summarize(adjusted: Sequence[dict[str, Any]], raw: Sequence[dict[str, Any]])
         """end 以前 20 根的均量，換成第 end 根（最後一根以後＝最後一根）那天的單位。"""
         k = min(end, size - 1)
         return sum(adj_vols[end - LENGTH:end]) / LENGTH * closes[k] / float(raw[k]["close"])
+
+    def before(k: int, unit: float) -> dict[str, float | None]:
+        """第 k 根（當天的前一根）的成交量（unit＝還原量換成當天的張數）、漲跌幅。"""
+        return {"vol1": adj_vols[k] * unit, "chg1": (closes[k] / closes[k - 1] - 1) * 100 if k > 0 and closes[k - 1] > 0 else None}
 
     bands = {}
     for end in range(size, size - BACK_DAYS - 3, -1):       # 每一天要跟它的前一天比，所以多算一根
@@ -132,20 +138,23 @@ def summarize(adjusted: Sequence[dict[str, Any]], raw: Sequence[dict[str, Any]])
         pos1 = _pos(closes[end - 2], mean1, sd1) if mean1 is not None else None
         av = mean_vol(end - 1) if end > LENGTH else None
         days.append({"date": str(raw[end - 1]["ts"])[:10], "vol": vols[end - 1], "av": av, **_shape(closes[end - 1], mean, sd, mean1, sd1, pos1),
-                     "brk": _break(_box(closes, highs, lows, end - 1), closes[end - 1], float(raw[end - 1]["close"]) / closes[end - 1])})
+                     "brk": _break(_box(closes, highs, lows, end - 1), closes[end - 1], float(raw[end - 1]["close"]) / closes[end - 1]),
+                     "oc": (float(raw[end - 1]["close"]) / opens[end - 1] - 1) * 100 if opens[end - 1] > 0 else None, **before(end - 2, closes[end - 1] / float(raw[end - 1]["close"]))})
     tail = closes[size - LENGTH + 1:]
     mean, sd = bands[size]
-    seed = {"tail": tuple(tail), "mean": mean, "sd": sd, "pos": days[0]["pos"], "last": closes[-1], "av": mean_vol(size), "box": _box(closes, highs, lows, size)}
+    seed = {"tail": tuple(tail), "mean": mean, "sd": sd, "pos": days[0]["pos"], "last": closes[-1], "av": mean_vol(size), "box": _box(closes, highs, lows, size),
+            **before(size - 1, closes[-1] / float(raw[-1]["close"]))}
     return {"days": days, "seed": seed}
 
 
-def live_day(seed: dict[str, Any], raw_last: float, price: float, ref: float | None, volume: float) -> dict[str, Any]:
+def live_day(seed: dict[str, Any], raw_last: float, price: float, ref: float | None, volume: float, opening: float | None = None) -> dict[str, Any]:
     """今天的現價接在昨天的日K後面。ref＝今天的參考價：平常就是昨收；除權息日不是，照比例把現價換回昨天那個價位再算（不用等事件表）。"""
     base = ref if ref and ref > 0 else raw_last
     close = price * seed["last"] / base
     mean, sd = _band((*seed["tail"], close))
     return {"vol": volume, "av": seed["av"] * raw_last / base, **_shape(close, mean, sd, seed["mean"], seed["sd"], seed["pos"]),
-            "brk": _break(seed["box"], close, base / seed["last"])}
+            "brk": _break(seed["box"], close, base / seed["last"]), "oc": (price / opening - 1) * 100 if opening else None,
+            "vol1": seed["vol1"] * raw_last / base, "chg1": seed["chg1"]}
 
 
 # ------------------------------------------------------------------ 盤中的現價
@@ -172,7 +181,7 @@ def _refresh_market(now: datetime) -> None:
 
 
 def live_quotes(day: str) -> dict[str, dict[str, Any]]:
-    """{代號: {price, ref, volume(張), src, time（證交所報價才有）, mid（價格是估的才有：[委買, 委賣]）}}：只收 day 那天的。
+    """{代號: {price, ref, open, volume(張), src, time（證交所報價才有）, mid（價格是估的才有：[委買, 委賣]）}}：只收 day 那天的。
     兩邊都有的用逐筆；證交所的當天總量明顯比較多＝這一檔的逐筆停了，用證交所的。"""
     out: dict[str, dict[str, Any]] = {}
     try:
@@ -182,7 +191,7 @@ def live_quotes(day: str) -> dict[str, dict[str, Any]]:
         if memo.get("date") == day:
             for code, q in dict(memo.get("quotes") or {}).items():
                 if q.get("close") and q.get("volume"):
-                    out[code] = {"price": float(q["close"]), "ref": q.get("prevClose"), "volume": float(q["volume"]), "src": "m", "time": q.get("time"),
+                    out[code] = {"price": float(q["close"]), "ref": q.get("prevClose"), "volume": float(q["volume"]), "src": "m", "time": q.get("time"), "open": q.get("open"),
                                  **({"mid": q["mid"]} if q.get("mid") else {})}
     except Exception:  # noqa: BLE001
         logger.warning("位階：全市場報價讀不到", exc_info=True)
@@ -192,7 +201,7 @@ def live_quotes(day: str) -> dict[str, dict[str, Any]]:
         for code, q in tick_runs.quotes(day).items():
             m = out.get(code)
             if m is None or m["volume"] <= q["volume"] * 1.02 + 10:
-                out[code] = q if q["ref"] or m is None else {**q, "ref": m["ref"]}
+                out[code] = {**q, "ref": q["ref"] or (m or {}).get("ref"), "open": q.get("open") or (m or {}).get("open")}
     except Exception:  # noqa: BLE001
         logger.warning("位階：逐筆報價讀不到", exc_info=True)
     return out
@@ -233,7 +242,7 @@ def _r(x: float | None, nd: int) -> float | None:
 def _row(code: str, name: str, close: float, ref: float | None, d: dict[str, Any], margin: tuple[float | None, float | None] | None, src: str) -> list[Any]:
     av = d["av"]
     return [code, name, close, _r((close / ref - 1) * 100, 2) if ref and ref > 0 else None, int(round(d["vol"])), _r(av, 0), _r(d["vol"] / av, 2) if av else None,
-            _r(d["pos"], 2), _r(d["pos1"], 2), _r(d["slope"], 2), _r(d["bw"], 2), _r(d["bwx"], 3), d["edge"], *(_r(x, 1) for x in margin or (None, None)), src, d["brk"]]
+            _r(d["pos"], 2), _r(d["pos1"], 2), _r(d["slope"], 2), _r(d["bw"], 2), _r(d["bwx"], 3), d["edge"], *(_r(x, 1) for x in margin or (None, None)), src, d["brk"], _r(d["oc"], 2), None if d["vol1"] is None else int(round(d["vol1"])), _r(d["chg1"], 2)]
 
 
 def _day_of(e: Any, day: str) -> dict[str, Any] | None:
@@ -281,7 +290,7 @@ def _rows(book: dict[str, Any], day: str, quotes: dict[str, dict[str, Any]], mar
             behind += 1                                    # 昨天有成交、日K沒到（只是昨天沒成交的，參考價會等於最後一根收盤）
             continue
         start = e.raw_last * factor if known else ref
-        d = live_day(e.band["seed"], e.raw_last, q["price"], start, q["volume"])
+        d = live_day(e.band["seed"], e.raw_last, q["price"], start, q["volume"], q.get("open"))
         if d["brk"] and q.get("mid"):                          # 價格是委買委賣取中間的：要買的（跌破看要賣的）那一邊也過了才算
             sure = q["mid"][0 if d["brk"][0] > 0 else 1]
             if not live_day(e.band["seed"], e.raw_last, sure, start, q["volume"])["brk"]:
