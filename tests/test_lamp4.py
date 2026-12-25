@@ -181,6 +181,7 @@ class LampPayloadTests(unittest.TestCase):
         self.assertEqual((a["name"], a["close"], a["chg"], a["n"], a["prev"], a["run"], a["c5"], a["st"]),
                          ("甲", 103.0, 3.0, 4, 0, 1, [0, 0, 0, 0, 4], [1, 1, 1, 1]))
         self.assertEqual(a["v20"], (19 * 10000 + 30000) / 20)
+        self.assertEqual(a["vol"], 30000)                                        # 當天量（沒還原的那份）
         b = rows["2317"]
         self.assertEqual((b["chg"], b["n"], b["st"]), (-3.0, -4, [-1, -1, -1, -1]))
         self.assertEqual((rows["1101"]["n"], rows["1101"]["st"]), (0, [0, 0, 0, 0]))
@@ -367,7 +368,7 @@ class LampPayloadTests(unittest.TestCase):
         self.assertIs(lamp4.payload(date=days[1]), got[0])                       # 同一份 book 只排一次
         self.assertIs(lamp4.payload(), now)                                      # 最新那份不受影響
         self.assertIs(lamp4.payload(date=PREV), now)
-        seen = set()
+        seen, stairs = set(), set()
         for d, out in zip(days[1:], got):
             with get_connection() as connection:
                 connection.execute("DELETE FROM bars_1d WHERE substr(bar_time, 1, 10) > ?", (d,))
@@ -377,10 +378,12 @@ class LampPayloadTests(unittest.TestCase):
             a, b = self._rows(out), self._rows(real)
             self.assertEqual(sorted(a), sorted(b))
             for code, r in b.items():
-                self.assertEqual({k: v for k, v in a[code].items() if k != "st"}, {k: v for k, v in r.items() if k != "st"}, (d, code))
+                self.assertEqual(a[code], r, (d, code))                          # 四組在哪一邊、當天量也要是那天的（四樓梯切前一天用）
                 seen.add(r["n"])
+                stairs.add(tuple(x > 0 for x in r["st"]))
             self.assertEqual((out["count"], out["fields"]), (real["count"], real["fields"]))
         self.assertTrue({4, -4} & seen and len(seen) >= 5, seen)
+        self.assertTrue((True,) * 4 in stairs and len(stairs) >= 4, stairs)
 
     def test_other_days_are_not_answered_with_a_different_day(self):
         self.assertEqual(lamp4.payload(date="2026-12-10")["status"], "warming")

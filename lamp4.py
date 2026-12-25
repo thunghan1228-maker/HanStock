@@ -5,7 +5,7 @@
     前面要有滿 N 根才算那一組；剛好等於不算。一根 K 棒不會同時有天燈跟地燈（前一根的最高一定 ≥ 最低）。
   - 那一根幾盞＝四組裡成立幾組（這裡用正數記天燈、負數記地燈，−4～+4）。
   - 首次 4 天燈＝今天 4 盞天燈，而且「上一次有亮燈的那一根」不是 4 盞天燈（中間隔幾根沒亮的不算斷）。地燈一樣反過來。
-  - 四組各自在哪一邊：那一組最後一次亮的是天燈＝多方、地燈＝空方；翻過去第幾根（當根＝1）。
+  - 四組各自在哪一邊：那一組最後一次亮的是天燈＝多方、地燈＝空方；翻過去第幾根（當根＝1）。四組都在多方＝網頁的「四樓梯多方」（2026-12-25）。
 
 全市場名單直接用翻轉直線那份 book（flip_live：每檔最近 365 根還原日K，收盤後官方日K進來重建、開盤前再建一次、盤中停在前一個交易日），
 建 book 的時候順手算好放在每檔的 Entry.lamp —— 不另外讀日K、不寫資料庫、不問永豐。給網頁：/api/hub/lamp4（persistent_app.py）。
@@ -29,10 +29,10 @@ WINDOWS = (13, 21, 34, 55)
 MAX_WINDOW = WINDOWS[-1]
 BACK_DAYS = 2                      # 往回留幾個交易日的（收盤後天燈先到今天、法人籌碼還是昨天的，那時候網頁的「前一天」是兩個交易日前）
 EPS = 1e-9                         # 還原價是乘出來的小數：差不到十億分之一當成一樣（不算突破）
-FIELDS = ["code", "name", "close", "chg", "v20", "n", "prev", "run", "c5", "st"]
+FIELDS = ["code", "name", "close", "chg", "v20", "n", "prev", "run", "c5", "st", "vol"]
 NOTE = ("天燈＝收盤站上前 13／21／34／55 根的最高價（各一盞），地燈＝收盤跌破前 13／21／34／55 根的最低價；n＝今天幾盞（正＝天燈、負＝地燈）、"
         "prev＝上一次有亮燈那根幾盞、run＝連續幾根 4 盞（今天不是 4 盞＝0）、c5＝最近 5 根各幾盞（舊到新）、"
-        "st＝四組各自在多方（正）還是空方（負）、翻過去第幾根（當根＝1；0＝還沒亮過）。只是名單，不是買賣訊號。")
+        "st＝四組各自在多方（正）還是空方（負）、翻過去第幾根（當根＝1；0＝還沒亮過）、vol＝那天的成交量（張）。只是名單，不是買賣訊號。")
 
 _cache: dict[str, Any] = {"key": None, "payload": None}
 _past: dict[str, Any] = {"key": None, "days": {}}          # 前一、兩個交易日的名單：{日期: 回應}，book 換了就整個重來
@@ -85,33 +85,35 @@ def _tail(cnt: Sequence[int]) -> dict[str, Any]:
     return {"n": today, "prev": prev, "run": run, "c5": [0] * (5 - len(c5)) + c5}
 
 
-def _past_day(cnt: Sequence[int], raw: Sequence[dict[str, Any]], back: int) -> dict[str, Any]:
-    """倒數第 back＋1 根當成最後一根時的整理：盞數那幾個＋那天沒還原的收盤、再前一根的日期和收盤（算漲跌、核對參考價用）、那天的 20 日均量。"""
+def _past_day(cnt: Sequence[int], raw: Sequence[dict[str, Any]], back: int, st: list[int]) -> dict[str, Any]:
+    """倒數第 back＋1 根當成最後一根時的整理：盞數那幾個＋四組在哪一邊（st）＋那天沒還原的收盤、再前一根的日期和收盤（算漲跌、核對參考價用）、那天的 20 日均量和成交量。"""
     end = len(cnt) - back
     before = raw[end - 2] if end > 1 else None
     return {"date": str(raw[end - 1]["ts"])[:10], "close": float(raw[end - 1]["close"]),
             "prev_date": str(before["ts"])[:10] if before else None, "raw_prev": float(before["close"]) if before else None,
-            "v20": sum(b["volume"] for b in raw[end - 20:end]) / 20 if end >= 20 else None, "lamp": {**_tail(cnt[:end]), "st": []}}
+            "v20": sum(b["volume"] for b in raw[end - 20:end]) / 20 if end >= 20 else None, "lamp": {**_tail(cnt[:end]), "st": st, "vol": raw[end - 1]["volume"]}}
 
 
 def summarize(bars: Sequence[dict[str, Any]], raw: Sequence[dict[str, Any]] | None = None) -> dict[str, Any] | None:
-    """bars＝一檔的還原日K（舊到新）。回最後一根的 {n, prev, run, c5, st}；沒有K棒回 None。
+    """bars＝一檔的還原日K（舊到新）。回最後一根的 {n, prev, run, c5, st, vol}；沒有K棒回 None。
     另外給 raw（沒還原的，跟 bars 一根對一根）時多一個 back＝倒數第二、第三根各自當成最後一根的整理（_past_day）。"""
     if not bars:
         return None
     lengths = reach(bars)
     cnt = [_count(x) for x in lengths]
     size = len(bars)
-    st: list[int] = []
+    past = [k for k in range(1, BACK_DAYS + 1) if size > k]
+    sts: dict[int, list[int]] = {k: [] for k in (0, *past)}     # 倒數第 k＋1 根當成最後一根時，四組各在哪一邊、翻過去第幾根
     for w in WINDOWS:
         side, since = 0, -1
         for i, x in enumerate(lengths):
             s = 1 if x >= w else -1 if -x >= w else 0
             if s and s != side:
                 side, since = s, i
-        st.append(side * (size - since) if side else 0)
-    back = [_past_day(cnt, raw, k) for k in range(1, BACK_DAYS + 1) if size > k] if raw is not None and len(raw) == size else []
-    return {**_tail(cnt), "st": st, "back": back}
+            if size - 1 - i in sts:
+                sts[size - 1 - i].append(side * (i + 1 - since) if side else 0)
+    back = [_past_day(cnt, raw, k, sts[k]) for k in past] if raw is not None and len(raw) == size else []
+    return {**_tail(cnt), "st": sts[0], "vol": (raw or bars)[-1].get("volume"), "back": back}
 
 
 def is_first(s: dict[str, Any] | None) -> bool:
@@ -132,7 +134,7 @@ def _row(code: str, e: Any, base: float | None = None) -> list[Any]:
         if ref > 0:
             chg = round((e.raw_last / ref - 1) * 100, 2)
     s = e.lamp
-    return [code, e.name or "", e.raw_last, chg, e.v20, s["n"], s["prev"], s["run"], s["c5"], s["st"]]
+    return [code, e.name or "", e.raw_last, chg, e.v20, s["n"], s["prev"], s["run"], s["c5"], s["st"], s.get("vol")]
 
 
 def _on(e: Any, day: str) -> Any | None:
@@ -224,7 +226,7 @@ def _check_refs(flip_live: Any, day: str, entries: dict[str, Any], events: dict[
 
 def payload(book: dict[str, Any] | None = None, date: str | None = None) -> dict[str, Any]:
     """GET /api/hub/lamp4 的回應：book 那天（asOf）有成交的每一檔股票一列。book 沒變就用上一次排好的。
-    date＝要哪一天的（前一、兩個交易日）：回那天收盤後的名單，每列的 st 是空的；不是那幾天＝status none（不拿別天的充數）。"""
+    date＝要哪一天的（前一、兩個交易日）：回那天收盤後的名單（四組在哪一邊也是那天的）；不是那幾天＝status none（不拿別天的充數）。"""
     import flip_live
 
     base = {"windows": list(WINDOWS), "fields": FIELDS, "note": NOTE}
