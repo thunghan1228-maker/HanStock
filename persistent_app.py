@@ -435,8 +435,9 @@ def get_stock_flags_market() -> dict[str, Any]:
       可融資／可融券 1＝可、0＝停資／停券、null＝還不知道；現股當沖 "yes"（可先買也可先賣）、"onlybuy"（只能先買後賣）、"no"、null；
       其餘 1／0，處置到期日沒有就是 null。還不知道、也不是處置股的不列。
     只讀背景查好的快取（族群那些有信用額度查詢，其餘只讀登入時下載好的合約資訊），請求路徑不碰永豐。"""
-    from stock_trading_eligibility import market_eligibility_status
+    from stock_trading_eligibility import market_eligibility_status, market_short_rule
 
+    short_rule = market_short_rule()
     disposition = get_disposition_map()
     sources = disposition_status().get("sources") or {}
     official_ok = bool((sources.get("shioaji") or {}).get("ok")) or all((sources.get(k) or {}).get("ok") for k in ("twse", "tpex"))
@@ -454,6 +455,12 @@ def get_stock_flags_market() -> dict[str, Any]:
                 continue
             info = {}
         marginable, shortable = info.get("marginable"), info.get("shortable")
+        source = str(info.get("source") or "")
+        if "credit" not in source:
+            if "info" not in source:
+                marginable = shortable = None   # 只有用餘額猜的那一種來源：寧可不標，不要標成停資／停券
+            elif short_rule["use"] and shortable and info.get("marginShortable") is False:
+                shortable = False               # 券商的個股資訊說不能融券賣出（停券）；融券成數還在不代表可以券
         level = int(info.get("dispositionLevel") or 0) if not official_ok else 0   # 公告清單抓不到時才看永豐的處置等級（跟上面那支同一套）
         info_date = info.get("infoDate")
         if info_date:
@@ -477,6 +484,7 @@ def get_stock_flags_market() -> dict[str, Any]:
         "unknown": unknown,
         "rows": rows,
         "warmer": market_eligibility_status(),
+        "shortRule": short_rule,   # 停券有沒有多看個股資訊的 margin_shortable（對過信用額度查詢才用）
     }
 
 
