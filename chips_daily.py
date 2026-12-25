@@ -534,6 +534,11 @@ def _streak(values: list[int | None]) -> int:
     return n * sign
 
 
+def _retail(foreign: int | None, trust: int | None) -> int | None:
+    """散戶買賣超（張）＝－（外資＋投信），近似值；跟 K 線圖「散戶買賣超」副圖（instNet）同一個算法，先加起來再四捨五入成張。"""
+    return None if foreign is None or trust is None else -round((foreign + trust) / 1000)
+
+
 def _ma_scores(trade_date: str) -> dict[str, dict[str, Any]]:
     """那天收盤的均線分數（2026-10-13 使用者：放空籌碼的均線分數欄都是「—」）：黑龍表 heilong_daily 的 score2
     （內定算法：站上 6 條均線＋創 6 個天期新高＋多頭排列 3 分，滿分 15，全站同一套），ma_bits 第 3 位＝收盤站上月線。
@@ -577,6 +582,8 @@ def chips_daily(trade_date: str | None = None) -> dict[str, Any]:
         group, name = group_and_name(code)
         streak = {m: _streak([(inst.get(d, {}).get(code) or {}).get(m) for d in inst_window]) for m in MEASURES}
         streak["mf"] = _streak([mf_net[d].get(code) for d in mf_window])
+        retail = [_retail(x.get("foreign"), x.get("trust")) for x in ((inst.get(d, {}).get(code) or {}) for d in inst_window)]
+        streak["retail"] = _streak(retail)
         entry: dict[str, Any] = {
             "name": (row_inst or {}).get("name") or name, "group": group,
             "market": (row_inst or {}).get("market"),
@@ -585,6 +592,7 @@ def chips_daily(trade_date: str | None = None) -> dict[str, Any]:
         }
         for m in MEASURES:
             entry[m] = round(row_inst[m] / 1000, 1) if row_inst else None   # 張
+        entry["retail"] = _retail(row_inst["foreign"], row_inst["trust"]) if row_inst else None
         entry["mf"] = row_mf
         sc = scores.get(code)
         entry["score"] = sc["score"] if sc else None            # 那天收盤的均線分數（內定 15 分）
@@ -677,10 +685,11 @@ def inst_rank(trade_date: str | None = None) -> dict[str, Any]:
         if f == 0 and t == 0:
             continue
         quote = quotes.get(code) or {}
+        retail = [_retail(a, b) for a, b in zip(foreign, trust)]
         out_rows.append({
             "code": code, "name": name, "mkt": market,
-            "f": f, "t": t,
-            "fs": _streak(foreign), "ts": _streak(trust),                           # 連買（正）／連賣（負）天數
+            "f": f, "t": t, "r": retail[0],                                         # r＝散戶（近似）
+            "fs": _streak(foreign), "ts": _streak(trust), "rs": _streak(retail),    # 連買（正）／連賣（負）天數
             "f5": _lots(sum(v or 0 for v in foreign[:5])), "t5": _lots(sum(v or 0 for v in trust[:5])),   # 近 5 個交易日累計（張）
             "c": quote.get("close"), "p": quote.get("changePct"), "v": quote.get("volume"),
             "g": group_and_name(code)[0] if code in grouped else "",
