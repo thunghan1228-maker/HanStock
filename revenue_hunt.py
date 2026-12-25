@@ -289,7 +289,8 @@ def _attach_details(records: dict[str, dict[str, Any]], codes: list[str] | None)
     from financials import all_singles, eps_summary
 
     singles = all_singles()
-    valuation, pe_day = _load_valuation()
+    valuation, pe_day = _load_valuation() if codes is None else ({}, None)   # 營收卡（一檔）用不到本益比：不要每開一張卡就讀全市場
+    pe_days: dict[str, str] = {}   # 上市、上櫃各自的本益比是哪一天的（上櫃常晚幾個小時到）
     from daily_bars_store import recent_bar_dates
 
     tech = load_tech(codes)
@@ -314,12 +315,14 @@ def _attach_details(records: dict[str, dict[str, Any]], codes: list[str] | None)
         rec.update(eps_summary(singles.get(code)))
         v = valuation.get(code) or {}
         rec.update({"pe": v.get("pe"), "dy": v.get("yield"), "pbr": v.get("pbr")})
+        if v.get("date") and rec.get("market"):
+            pe_days[rec["market"]] = max(pe_days.get(rec["market"], ""), v["date"])
         ma20, ma240, ma_date = _ma_on_price_day(t, p, bar_dates, events, code)
         rec.update({"close": p.get("close"), "closeDate": p.get("date"), "val5": p.get("val5"),
                     "ma20Pct": ma20, "ma240Pct": ma240, "maDate": ma_date, "score2": t.get("score2"),
                     "chip": chip.get(code), "revScore": score, "revParts": parts})
     return {"price": max((p["date"] for p in prices.values()), default=None), "tech": max((t["date"] for t in tech.values() if t["date"]), default=None),
-            "chip": chip_day, "pe": pe_day}
+            "chip": chip_day, "pe": pe_day, "peDays": pe_days}
 
 
 def _sort_key(rec: dict[str, Any]) -> tuple:
@@ -342,7 +345,7 @@ def build() -> dict[str, Any]:
     return {
         "status": "ok", "asOf": datetime.now(TW_TZ).isoformat(timespec="minutes"), "latestYm": latest, "months": _months(),
         "fields": FIELDS, "rows": [[rec.get(f) for f in FIELDS] for rec in ordered], "count": len(ordered),
-        "priceDate": dates["price"], "techDate": dates["tech"], "chipDate": dates["chip"], "peDate": dates["pe"],
+        "priceDate": dates["price"], "techDate": dates["tech"], "chipDate": dates["chip"], "peDate": dates["pe"], "peDates": dates["peDays"],
     }
 
 
@@ -361,8 +364,8 @@ def _data_key() -> tuple:
                     "SELECT COUNT(*), MAX(fetched_at) FROM revenue_chart_cache",
                     "SELECT COUNT(*), MAX(updated_at) FROM fin_season_cum", "SELECT MAX(trade_date) FROM heilong_daily",
                     "SELECT MAX(trade_date) FROM checkup_daily",
-                    # 本益比：最新那天的日期＋那天幾筆（上市、上櫃前後腳到：筆數會變）；都走主鍵，不掃整張表
-                    "SELECT COUNT(*), MAX(trade_date) FROM stock_pe_daily WHERE trade_date = (SELECT MAX(trade_date) FROM stock_pe_daily)"):
+                    # 本益比：每存一次（新的一天、晚到的那個市場、同一天更正）最大的 rowid 都會變；不掃整張表
+                    "SELECT MAX(rowid) FROM stock_pe_daily"):
             try:
                 row = tuple(connection.execute(sql).fetchone())
                 key.append(row if any(row) else None)   # 空表跟還沒建表當成一樣（本益比那張表第一次讀才建：不要因為「建了空表」多重算一次）

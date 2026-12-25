@@ -93,10 +93,13 @@ class FinancialsTests(unittest.TestCase):
         self.assertEqual(module.eps_summary(low), {"epsQ": "2026Q3", "eps": -0.5, "epsLY": 2.9, "eps4": 2.5, "epsHi": -1})
         tie = rows(zip(seasons, [2.9, 1.5, 1.0, 0.5, 2.9, 1.0, 1.0, 1.0]))            # 平最高不算「創」新高
         self.assertEqual(module.eps_summary(tie)["epsHi"], 0)
+        tie_low = rows(zip(seasons, [0.5, 1.5, 1.0, 0.5, 2.9, 1.0, 1.0, 1.0]))        # 平最低也不算「創」新低
+        self.assertEqual(module.eps_summary(tie_low)["epsHi"], 0)
         self.assertIsNone(module.eps_summary(rows(zip(seasons, [3.0, 1.5, 1.0, 0.5, 2.9, 1.0, 1.0])))["epsHi"])          # 只有 7 季
         gap = rows(zip(["2026Q3", "2026Q2", "2026Q1", "2025Q4", "2025Q3", "2025Q2", "2025Q1", "2024Q3"], [3.0] + [1.0] * 7))
         self.assertIsNone(module.eps_summary(gap)["epsHi"])                                                               # 8 季但中間缺 24Q4
         self.assertIsNone(module.eps_summary(rows(zip(seasons, [3.0, 1.5, None, 0.5, 2.9, 1.0, 1.0, 1.0])))["epsHi"])     # 中間一季沒有 EPS
+        self.assertIsNone(module.eps_summary(rows(zip(seasons, [3.0, 1.5, None, 0.5, 2.9, 1.0, 1.0, 1.0])))["eps4"])      # 近 4 季裡缺一季：不湊
         # 最新那季還沒有 EPS（只先公布營收的）：往回找第一個有 EPS 的季，去年同季、近 4 季都從那一季算
         late = rows(zip(seasons, [None, 1.5, 1.0, 0.5, 2.9, 0.7, 1.0, 1.0, 1.0]))
         self.assertEqual(module.eps_summary(late), {"epsQ": "2026Q2", "eps": 1.5, "epsLY": 0.7, "eps4": 5.9, "epsHi": 0})

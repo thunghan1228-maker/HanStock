@@ -119,7 +119,9 @@ class RevenueHuntTests(unittest.TestCase):
         import fundamentals_daily
 
         self.assertEqual(module.FIELDS[-8:], ["epsQ", "eps", "epsLY", "eps4", "epsHi", "pe", "dy", "pbr"])
-        self.assertEqual(module.FIELDS[:29][-1], "maDate")                                # 原本的 29 欄順序不動
+        self.assertEqual(module.FIELDS[:29], ["code", "name", "market", "industry", "group", "ym", "revYi", "yoy", "mom", "cumYoy", "y1", "y2", "y3", "streak", "turnYm",
+                                              "gm", "gmLY", "om", "omLY", "close", "ma20Pct", "ma240Pct", "score2", "chip", "revScore", "nextLowYi", "val5",
+                                              "groupMedYoy", "maDate"])                    # 原本的 29 欄順序不動
         cum = {"2024Q1": 0.5, "2024Q2": 1.0, "2024Q3": 1.5, "2024Q4": 2.0, "2025Q1": 1.0, "2025Q2": 2.0, "2025Q3": 3.2, "2025Q4": 4.0,
                "2026Q1": 1.1, "2026Q2": 2.4, "2026Q3": 4.4}                               # 今年累計 → 單季 26Q3 2.0、26Q2 1.3、26Q1 1.1、25Q4 0.8、25Q3 1.2…
         with database.get_connection() as c:
@@ -127,7 +129,7 @@ class RevenueHuntTests(unittest.TestCase):
         fundamentals_daily.save_pe("2026-12-15", "TSE", [{"code": "4916", "pe": 15.5, "pbr": 2.1, "yield": 3.3}, {"code": "2881", "pe": None, "pbr": 0.9, "yield": 0.0}], "twse")
         fundamentals_daily.save_pe("2026-12-16", "OTC", [{"code": "7717", "pe": 48.08, "pbr": 6.5, "yield": 0.4}], "mirror")
         first = module.payload()
-        self.assertEqual(first["peDate"], "2026-12-16")
+        self.assertEqual((first["peDate"], first["peDates"]), ("2026-12-16", {"上市": "2026-12-15", "上櫃": "2026-12-16"}))   # 兩個市場各是哪一天的
         rows = self.rows(first)
         pick = lambda r: tuple(r[k] for k in ("epsQ", "eps", "epsLY", "eps4", "epsHi", "pe", "dy", "pbr"))   # noqa: E731
         self.assertEqual(pick(rows["7717"]), ("2026Q3", 2.0, 1.2, 5.2, 1, 48.08, 0.4, 6.5))
@@ -141,13 +143,19 @@ class RevenueHuntTests(unittest.TestCase):
         rows = self.rows(again)
         self.assertEqual((again["peDate"], rows["4916"]["pe"], rows["7717"]["pe"]), ("2026-12-17", 16.0, 48.08))   # 上櫃還是自己最近那天
         self.assertIsNone(rows["2881"]["pbr"])                                                                    # 上市最新那天沒有它：不拿舊的補
-        card = module.card("7717")
-        self.assertEqual(list(card), module.CARD_FIELDS)                                                 # 營收卡的欄位不變
+        fundamentals_daily.save_pe("2026-12-16", "OTC", [{"code": "7717", "pe": 50.0, "pbr": 6.6, "yield": 0.4}], "mirror")
+        fixed = module.payload()                                                                                  # 比較晚到的那個市場（日期比另一邊舊）、同一天更正：也要重算
+        self.assertIsNot(fixed, again)
+        self.assertEqual((fixed["peDate"], self.rows(fixed)["7717"]["pe"], self.rows(fixed)["4916"]["pe"]), ("2026-12-17", 50.0, 16.0))
+        with patch.object(fundamentals_daily, "latest_valuation", side_effect=AssertionError("營收卡不該讀全市場的本益比")):
+            card = module.card("7717")
+        self.assertEqual(list(card), module.CARD_FIELDS)                                                 # 營收卡的欄位不變，也不去讀本益比
         module._cache.update({"at": 0.0, "key": None, "data": None})
         with patch.object(fundamentals_daily, "latest_valuation", side_effect=RuntimeError("boom")), self.assertLogs(module.logger, "WARNING"):
             broken = module.payload()
         rows = self.rows(broken)
         self.assertEqual((broken["status"], broken["peDate"], rows["7717"]["pe"], rows["7717"]["eps4"], rows["4916"]["yoy"]), ("ok", None, None, 5.2, 69.5))
+        self.assertEqual(broken["peDates"], {})
 
     def test_endpoint_rows_and_fields(self) -> None:
         response = TestClient(persistent_app.app).get("/api/hub/revenue-hunt")
