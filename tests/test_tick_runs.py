@@ -40,7 +40,7 @@ class TickRunTests(unittest.TestCase):
 
     def _t(self, side, price=100.0, lots=20, ts=None, code="9101", ref=100.0, closing=False):
         self.total[code] = self.total.get(code, 0) + lots
-        self.m.on_trade(code, side, price, lots, self.total[code], ts or _ms(9, 30), {"price_chg": price - ref}, closing)
+        self.m.on_trade(code, side, price, lots, self.total[code], ts or _ms(9, 30), {"price_chg": price - ref, "open": 101.5}, closing)
 
     def _row(self, code="9101"):
         _day, rows = self.m.rows()
@@ -130,7 +130,7 @@ class TickRunTests(unittest.TestCase):
         self._t("sell", price=98.0, lots=500, ts=_ms(13, 30), closing=True)
         r = self._row()
         self.assertEqual((r["side"], r["n"], r["xSide"], r["price"]), (1, 12, 0, 98.0))
-        self.assertEqual(self.m.quotes(DAY)["9101"], {"price": 98.0, "ref": 100.0, "volume": 740.0, "src": "t"})
+        self.assertEqual(self.m.quotes(DAY)["9101"], {"price": 98.0, "ref": 100.0, "open": 101.5, "volume": 740.0, "src": "t"})
         self.assertEqual(self.m.quotes("2026-12-15"), {})
 
     def test_replayed_trades_are_not_counted_twice(self):

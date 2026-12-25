@@ -48,6 +48,32 @@ class BandRuleTests(unittest.TestCase):
         self.assertAlmostEqual(d["bw"], 4 * sd / ma * 100)
         self.assertEqual(d["av"], sum(b["volume"] for b in bars[-21:-1]) / 20)          # 均量不含當天
 
+    def test_candle_colour_and_the_day_before_by_hand(self):
+        bars = _dicts(_wave()[:-1] + [(104.0, 106.0, 100.0, 101.4, 5000)])
+        d, b = bb.summarize(bars, bars)["days"][0], bars[-2]
+        self.assertAlmostEqual(d["oc"], (101.4 / 104 - 1) * 100)                        # 黑 K＝負的，跟前一天比是漲是跌不管
+        self.assertEqual(d["vol1"], b["volume"])
+        self.assertAlmostEqual(d["chg1"], (b["close"] / bars[-3]["close"] - 1) * 100)
+        self.assertIsNone(bb.summarize(bars, bars[:-1] + [{**bars[-1], "open": 0}])["days"][0]["oc"])
+
+    def test_the_day_before_is_in_todays_shares_after_a_split(self):
+        raw = _dicts([(400.0, 401.0, 399.0, 400.0, 1000)] * 40 + [(100.0, 101.0, 99.0, 100.0, 4000)])       # 一股拆四股
+        adj = [{**b, **({"open": 100.0, "high": 100.0, "low": 100.0, "close": 100.0, "volume": b["volume"] * 4} if b["close"] == 400 else {})} for b in raw]
+        d = bb.summarize(adj, raw)["days"][0]
+        self.assertEqual((d["vol1"], d["chg1"]), (4000, 0))
+        seed = bb.summarize(raw[:-1], raw[:-1])["seed"]
+        live = bb.live_day(seed, 400.0, 100.0, 100.0, 4000, 100.0)
+        self.assertEqual((live["vol1"], live["chg1"], live["oc"]), (4000, 0, 0))
+
+    def test_live_candle_and_day_before_equal_the_closed_bar(self):
+        bars = _dicts(_wave())
+        seed = bb.summarize(bars[:-1], bars[:-1])["seed"]
+        t, last = bars[-1], bars[-2]["close"]
+        live, done = bb.live_day(seed, last, t["close"], last, t["volume"], t["open"]), bb.summarize(bars, bars)["days"][0]
+        for k in ("oc", "vol1", "chg1"):
+            self.assertAlmostEqual(live[k], done[k])
+        self.assertIsNone(bb.live_day(seed, last, t["close"], last, 1)["oc"])             # 沒有開盤價：不知道紅黑，不猜
+
     def test_past_days_equal_the_summary_of_that_day(self):
         bars = _dicts(_wave())
         days = bb.summarize(bars, bars)["days"]
@@ -187,11 +213,15 @@ class LiveQuoteTests(unittest.TestCase):
 
         mis = {c: {"close": 91.0, "prevClose": 100.0, "volume": v, "time": "13:10:00"} for c, v in (("9101", 25000), ("9102", 1005), ("9103", 5))}
         mis["9101"]["mid"] = [90.5, 91.5]
+        for q in mis.values():
+            q["open"] = 95.0
         ticks = {c: {"price": 100.0, "ref": None, "volume": v, "src": "t"} for c, v in (("9101", 20.0), ("9102", 1000.0), ("9104", 7.0))}
+        ticks["9102"]["open"] = 94.0
         with patch.object(turnover_rank, "_live_memo", {"date": DAY, "quotes": mis}), patch.object(tick_runs, "quotes", lambda day: ticks):
             got = bb.live_quotes(DAY)
         self.assertEqual((got["9101"]["mid"], "mid" in got["9103"]), ([90.5, 91.5], False))
         self.assertEqual({c: (q["src"], q["ref"]) for c, q in got.items()}, {"9101": ("m", 100.0), "9102": ("t", 100.0), "9103": ("m", 100.0), "9104": ("t", None)})
+        self.assertEqual({c: q["open"] for c, q in got.items()}, {"9101": 95.0, "9102": 94.0, "9103": 95.0, "9104": None})   # 逐筆沒帶開盤價的用證交所的
 
     def test_market_refresh_asks_often_and_leaves_the_interval_to_turnover_rank(self):
         import turnover_rank
@@ -410,12 +440,12 @@ class BandBoardPayloadTests(unittest.TestCase):
         last = _wave()[-1][3]
         _rights("9101", DAY, last, round(last * 0.95, 2), last)                                 # 現金增資：交易所的基準價還是昨收
         fv.rebuild("test")
-        q = {"price": round(last * 1.01, 2), "ref": last, "volume": 2500.0, "src": "t"}
+        q = {"price": round(last * 1.01, 2), "ref": last, "volume": 2500.0, "src": "t", "open": last}
         self.quotes = {"9101": q, "9102": {"price": 55.0, "ref": fv._book["entries"]["9102"].raw_last, "volume": 9.0, "src": "t"}}
         live = self._get(_at(10, 0))[1]["9101"]
         fv._save(DAY, [], {"refMismatch": {"9101": {"ref": last, "base": last, "baseDate": PREV}}})
         c = q["price"]
-        _insert([("9101", DAY + "T00:00:00+00:00", c, c, c, c, 2500)])
+        _insert([("9101", DAY + "T00:00:00+00:00", last, c, last, c, 2500)])
         fv.rebuild("test")
         out, rows = self._get(_at(16, 40))
         self.assertEqual((out["unchecked"], live["src"], rows["9101"]["src"]), (0, "t", "k"))
