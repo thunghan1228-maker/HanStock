@@ -27,6 +27,7 @@ from typing import Any, Callable, Optional
 
 from chips_daily import _default_fetcher, _mirror_url
 from database import get_connection, initialize_database
+from packed_rows import fetch_rows
 
 logger = logging.getLogger(__name__)
 TW_TZ = timezone(timedelta(hours=8))
@@ -139,7 +140,7 @@ def load_month(month: str) -> list[dict[str, Any]]:
     initialize_database()
     with get_connection() as connection:
         _schema(connection)
-        rows = connection.execute("SELECT * FROM revenue_month WHERE ym = ?", (month,)).fetchall()
+        rows = fetch_rows(connection, "SELECT * FROM revenue_month WHERE ym = ?", (month,))
     return [dict(r) for r in rows]
 
 
@@ -244,11 +245,12 @@ def _closes(codes: list[str], since: str) -> dict[str, list[tuple[str, float, in
     with get_connection() as connection:
         for start in range(0, len(codes), 400):
             batch = codes[start:start + 400]
-            rows = connection.execute(
+            rows = fetch_rows(
+                connection,
                 f"""SELECT stock_code, substr(bar_time, 1, 10) AS d, close, volume FROM bars_1d
                     WHERE bar_time >= ? AND stock_code IN ({','.join('?' for _ in batch)}) ORDER BY bar_time""",
-                (since, *batch),
-            ).fetchall()
+                (since, *batch), by="stock_code",
+            )
             for r in rows:
                 out.setdefault(str(r["stock_code"]).upper(), []).append((r["d"], float(r["close"]), int(r["volume"] or 0)))
     return out

@@ -34,6 +34,7 @@ from typing import Any, Iterable
 from brew_launch import MA_PERIODS, _latest_bar_date, group_codes, ma_alignment_score, skipped_codes
 from brew_launch_history import group_and_name
 from database import get_connection, initialize_database
+from packed_rows import fetch_rows
 from fundamentals_daily import BIG_HOLDER_LEVELS, _schema as _fundamentals_schema
 from dividend_adjust import score_events as load_dividend_events
 from price_adjust import adjust_bars, events_version, load_events
@@ -163,13 +164,15 @@ def _load_bars(codes: list[str], *, since: str, until: str, adjusted: bool = Fal
         for start in range(0, len(codes), 400):
             batch = codes[start:start + 400]
             placeholders = ",".join("?" for _ in batch)
-            rows = connection.execute(
+            rows = fetch_rows(
+                connection,
                 f"""
                 SELECT stock_code, substr(bar_time, 1, 10) AS d, open, high, low, close, volume FROM bars_1d
                 WHERE stock_code IN ({placeholders}) AND bar_time >= ? AND bar_time < ? || 'z'
                 """,
                 (*batch, since, until),
-            ).fetchall()
+                by="stock_code",
+            )
             for row in rows:
                 out.setdefault(str(row["stock_code"]).strip().upper(), []).append(
                     (str(row["d"]), float(row["open"] or 0), float(row["high"]), float(row["low"]), float(row["close"]), int(row["volume"] or 0))
@@ -193,12 +196,14 @@ def _tdcc_weeks(codes: list[str]) -> dict[str, list[tuple[str, float]]]:
         _fundamentals_schema(connection)
         for start in range(0, len(codes), 400):
             batch = codes[start:start + 400]
-            rows = connection.execute(
+            rows = fetch_rows(
+                connection,
                 f"""SELECT data_date, stock_code, SUM(shares) AS shares FROM tdcc_weekly
                     WHERE stock_code IN ({','.join('?' for _ in batch)}) AND level IN ({levels})
                     GROUP BY data_date, stock_code""",
                 tuple(batch),
-            ).fetchall()
+                by="stock_code",
+            )
             for r in rows:
                 out.setdefault(str(r["stock_code"]).upper(), []).append((str(r["data_date"]), float(r["shares"] or 0)))
     for weeks in out.values():
@@ -620,7 +625,7 @@ def official_scores(dates: list[str], codes: Iterable[str]) -> dict[str, dict[st
     with get_connection() as connection:
         _schema(connection)
         for d in dates:
-            rows = connection.execute("SELECT stock_code, score2 FROM heilong_daily WHERE trade_date = ? AND score2 IS NOT NULL", (d,)).fetchall()
+            rows = fetch_rows(connection, "SELECT stock_code, score2 FROM heilong_daily WHERE trade_date = ? AND score2 IS NOT NULL", (d,))
             got = {str(r["stock_code"]).strip().upper(): int(r["score2"]) for r in rows if str(r["stock_code"]).strip().upper() in wanted}
             if got:
                 out[d] = got
@@ -644,9 +649,9 @@ def load_rows(days: int | None = None) -> tuple[list[str], dict[str, dict[str, d
         if days:
             dates = [str(r["trade_date"]) for r in connection.execute(
                 "SELECT DISTINCT trade_date FROM heilong_daily ORDER BY trade_date DESC LIMIT ?", (int(days),)).fetchall()]
-            rows = connection.execute("SELECT * FROM heilong_daily WHERE trade_date >= ?", (min(dates),)).fetchall() if dates else []
+            rows = fetch_rows(connection, "SELECT * FROM heilong_daily WHERE trade_date >= ?", (min(dates),), by="trade_date") if dates else []
         else:
-            rows = connection.execute("SELECT * FROM heilong_daily").fetchall()
+            rows = fetch_rows(connection, "SELECT * FROM heilong_daily", by="trade_date")
     table: dict[str, dict[str, dict[str, Any]]] = {}
     for r in rows:
         code = str(r["stock_code"])

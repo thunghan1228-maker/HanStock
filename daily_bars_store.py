@@ -7,6 +7,7 @@ from typing import Any
 
 import day_versions
 from database import get_connection, initialize_database
+from packed_rows import fetch_rows
 
 
 def load_daily_bars(stock_code: str, limit: int = 260) -> list[dict[str, Any]]:
@@ -15,7 +16,8 @@ def load_daily_bars(stock_code: str, limit: int = 260) -> list[dict[str, Any]]:
     code = str(stock_code).strip().upper()
     limit = max(1, min(int(limit), 2000))
     with get_connection() as connection:
-        rows = connection.execute(
+        rows = fetch_rows(
+            connection,
             """
             SELECT bar_time, open, high, low, close, volume
             FROM bars_1d
@@ -24,7 +26,7 @@ def load_daily_bars(stock_code: str, limit: int = 260) -> list[dict[str, Any]]:
             LIMIT ?
             """,
             (code, limit),
-        ).fetchall()
+        )
     rows = list(reversed(rows))
     return [{
         "ts": row["bar_time"],

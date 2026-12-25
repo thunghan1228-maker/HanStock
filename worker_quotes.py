@@ -2,7 +2,7 @@
 
 Railway 這台直接問證交所 MIS（mis.twse.com.tw）常常整批問不到（週轉率排行抓不到 300 檔就退回昨天的官方日K），
 Cloudflare Worker 那邊問得到：Worker 一次接 400 檔、自己問證交所，結果在 Cloudflare 邊緣快取 30 秒（批次切法固定就大家共用）。
-回的格式跟 grail_radar.fetch_live_bars 一樣：{代號: {date, time, open, high, low, close, volume(張), prevClose, via}}；
+回的格式跟 grail_radar.fetch_live_bars 一樣：{代號: {date, time, open, high, low, close, volume(張), prevClose, via}}，價格是委買委賣取中間的多一個 mid；
 今天還沒成交過（沒有開盤價）的不回。
 """
 
@@ -66,9 +66,11 @@ def fetch_live_bars(codes: Iterable[str], *, fetcher: Callable[[str], Any] | Non
                 opening, high, low, price = _pos(q.get("open")), _pos(q.get("high")), _pos(q.get("low")), _pos(q.get("price"))
                 if opening is None or high is None or low is None or price is None:
                     continue
+                mid = q.get("mid") if isinstance(q.get("mid"), list) and len(q["mid"]) == 2 else None
                 out[str(code).upper()] = {
                     "date": day, "time": at, "open": opening, "high": high, "low": low, "close": min(max(price, low), high),
                     "volume": float(_pos(q.get("volume")) or 0), "prevClose": _pos(q.get("prevClose")), "via": "worker",
+                    **({"mid": mid} if mid and all(map(_pos, mid)) else {}),
                 }
     if errors:
         logger.warning("Worker 即時報價 %d/%d 批抓不到", errors, len(batches))

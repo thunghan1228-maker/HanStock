@@ -21,6 +21,7 @@ from typing import Any, Callable
 import day_versions
 from chips_daily import _default_fetcher, _mirror_url
 from database import get_connection, initialize_database
+from packed_rows import fetch_rows
 from trading_days import is_trading_day, previous_trading_day
 
 logger = logging.getLogger("hanstock.margin_balance")
@@ -253,11 +254,13 @@ def history(codes: list[str], since: str, until: str) -> dict[str, dict[str, dic
         _schema(connection)
         for start in range(0, len(codes), 400):
             batch = codes[start:start + 400]
-            rows = connection.execute(
+            rows = fetch_rows(
+                connection,
                 f"SELECT stock_code, trade_date, margin_balance, margin_prev, margin_limit, margin_buy, margin_sell, margin_repay FROM margin_daily "
                 f"WHERE stock_code IN ({','.join('?' for _ in batch)}) AND trade_date >= ? AND trade_date <= ?",
                 (*batch, since, until),
-            ).fetchall()
+                by="stock_code",
+            )
             for row in rows:
                 out.setdefault(str(row["stock_code"]).upper(), {})[str(row["trade_date"])] = {
                     "balance": int(row["margin_balance"]), "prev": int(row["margin_prev"]), "limit": int(row["margin_limit"]),
@@ -276,10 +279,12 @@ def day_changes(day: str) -> dict[str, dict[str, int | None]]:
         before_day = ""
     with get_connection() as connection:
         _schema(connection)
-        today = connection.execute(
-            "SELECT stock_code, margin_balance, margin_prev, short_balance FROM margin_daily WHERE trade_date = ?", (day,)).fetchall()
-        before = connection.execute(
-            "SELECT stock_code, margin_balance, short_balance FROM margin_daily WHERE trade_date = ?", (before_day,)).fetchall() if before_day else []
+        today = fetch_rows(
+            connection,
+            "SELECT stock_code, margin_balance, margin_prev, short_balance FROM margin_daily WHERE trade_date = ?", (day,))
+        before = fetch_rows(
+            connection,
+            "SELECT stock_code, margin_balance, short_balance FROM margin_daily WHERE trade_date = ?", (before_day,)) if before_day else []
     old = {str(r["stock_code"]).upper(): r for r in before}
     out: dict[str, dict[str, int | None]] = {}
     for row in today:

@@ -19,6 +19,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from database import get_connection, initialize_database
+from packed_rows import fetch_rows
 from stock_groups import STOCK_GROUPS
 from trading_days import is_trading_day
 
@@ -76,13 +77,15 @@ def _load_recent_bars(codes: list[str], *, today: str) -> dict[str, dict[str, tu
         for start in range(0, len(codes), 400):
             batch = codes[start:start + 400]
             placeholders = ",".join("?" for _ in batch)
-            rows = connection.execute(
+            rows = fetch_rows(
+                connection,
                 f"""
                 SELECT stock_code, substr(bar_time, 1, 10) AS d, close, volume FROM bars_1d
                 WHERE stock_code IN ({placeholders}) AND bar_time < ? AND bar_time >= ?
                 """,
                 (*batch, today, since),
-            ).fetchall()
+                by="stock_code",
+            )
             for row in rows:
                 close = float(row["close"])
                 if close > 0:

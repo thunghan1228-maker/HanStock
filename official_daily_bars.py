@@ -13,6 +13,7 @@ from urllib.request import Request, urlopen
 
 import day_versions
 from database import get_connection, initialize_database
+from packed_rows import fetch_rows
 
 TWSE_DAILY_URL = "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX"
 TPEX_DAILY_URL = "https://www.tpex.org.tw/www/zh-tw/afterTrading/dailyQuotes"
@@ -581,13 +582,14 @@ def _suspect_volume_days(start: date, end: date) -> set[date]:
     正常日子這個占比中位數是 0、90% 的日子 < 2.6%、最高 ~12%。）每天要有 100 檔以上能比較才判斷。"""
     try:
         with get_connection() as connection:
-            rows = connection.execute(
+            rows = fetch_rows(
+                connection,
                 """
                 SELECT stock_code, substr(bar_time, 1, 10) AS d, volume FROM bars_1d
                 WHERE bar_time >= ? AND bar_time < ? || 'z' ORDER BY stock_code, d
                 """,
-                ((start - timedelta(days=21)).isoformat(), end.isoformat()),
-            ).fetchall()
+                ((start - timedelta(days=21)).isoformat(), end.isoformat()), by="stock_code",
+            )
     except Exception:  # noqa: BLE001
         return set()
     tested: dict[str, int] = {}

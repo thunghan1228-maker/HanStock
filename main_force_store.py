@@ -7,6 +7,7 @@ import threading
 from typing import Any, Iterable
 
 import database
+from packed_rows import fetch_rows
 from otc_index import is_regular_otc_session, taipei_trade_date
 
 _table_lock = threading.Lock()
@@ -273,7 +274,8 @@ def load_main_force_bars(
             params = [code, interval, recent_dates[-1]["trade_date"]]
         row_limit = max(1, min(limit, 100000))
         params.append(row_limit)
-        rows = connection.execute(
+        rows = fetch_rows(
+            connection,
             f"""
             SELECT trade_date, bar_ts, main_buy_volume, main_sell_volume,
                    main_net_volume, main_buy_amount, main_sell_amount,
@@ -285,7 +287,7 @@ def load_main_force_bars(
             ORDER BY bar_ts DESC LIMIT ?
             """,
             params,
-        ).fetchall()
+        )
     rows = list(reversed(rows))
     return [_load_row(row) for row in rows]
 
@@ -524,7 +526,8 @@ def load_holder_timeline(
             return {}
         code_clause = f" AND stock_code IN ({', '.join('?' for _ in code_params)})"
     with database.get_connection() as connection:
-        rows = connection.execute(
+        rows = fetch_rows(
+            connection,
             f"""
             SELECT stock_code, bar_ts, main_net_volume, main_buy_amount, main_sell_amount, total_amount,
                    big_buy_amount, big_sell_amount, big_available
@@ -533,7 +536,8 @@ def load_holder_timeline(
             ORDER BY stock_code, bar_ts
             """,
             (trade_date, interval, *code_params),
-        ).fetchall()
+            by="stock_code",
+        )
     from big_holder import avg_turnover
 
     out: dict[str, dict[str, Any]] = {}

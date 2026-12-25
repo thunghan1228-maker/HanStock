@@ -186,9 +186,11 @@ class LiveQuoteTests(unittest.TestCase):
         import turnover_rank
 
         mis = {c: {"close": 91.0, "prevClose": 100.0, "volume": v, "time": "13:10:00"} for c, v in (("9101", 25000), ("9102", 1005), ("9103", 5))}
+        mis["9101"]["mid"] = [90.5, 91.5]
         ticks = {c: {"price": 100.0, "ref": None, "volume": v, "src": "t"} for c, v in (("9101", 20.0), ("9102", 1000.0), ("9104", 7.0))}
         with patch.object(turnover_rank, "_live_memo", {"date": DAY, "quotes": mis}), patch.object(tick_runs, "quotes", lambda day: ticks):
             got = bb.live_quotes(DAY)
+        self.assertEqual((got["9101"]["mid"], "mid" in got["9103"]), ([90.5, 91.5], False))
         self.assertEqual({c: (q["src"], q["ref"]) for c, q in got.items()}, {"9101": ("m", 100.0), "9102": ("t", 100.0), "9103": ("m", 100.0), "9104": ("t", None)})
 
     def test_market_refresh_asks_often_and_leaves_the_interval_to_turnover_rank(self):
@@ -312,6 +314,28 @@ class BandBoardPayloadTests(unittest.TestCase):
         self.assertIsNone(self._get(_at(14, 30))[1]["9104"]["brk"])
         self.quotes["9104"]["ref"] = 100.0                                               # 昨天沒成交
         self.assertEqual(self._get(_at(14, 30))[1]["9104"]["brk"][0], -1)
+
+    def test_a_missing_bar_still_does_not_count_once_that_day_quotes_are_gone(self):
+        self._box_stock(end="2026-12-10")                                                # 前一天那根沒到；隔天、重新啟動以後手上沒有那天的報價可以對
+        _insert([("9104", DAY + "T00:00:00+00:00", 93, 93, 91, 92.0, 900)])
+        _insert([(c, DAY + "T00:00:00+00:00", 50, 51, 49, 50.0, 900) for c in ("9101", "9102", "9103")])
+        fv.rebuild("test")
+        self.quotes = {}
+        row = self._get(_at(14, 30))[1]["9104"]
+        self.assertEqual((row["src"], row["brk"]), ("k", None))
+        _insert([("9104", PREV + "T00:00:00+00:00", 100, 101, 99, 100.0, 900)])           # 那根補進來了：真的是今天才跌破
+        fv.rebuild("test")
+        self.assertEqual(self._get(_at(14, 30))[1]["9104"]["brk"][0], -1)
+
+    def test_a_price_between_bid_and_ask_needs_that_side_past_the_edge_too(self):
+        self._box_stock()
+        last = fv._book["entries"]["9104"].raw_last
+        for mid, want in (([105.0, 105.5], None), ([105.5, 106.0], 1), ([94.5, 95.0], None), ([94.0, 94.5], -1)):
+            self.quotes["9104"] = {"price": sum(mid) / 2, "ref": last, "volume": 900.0, "src": "m", "mid": mid}
+            brk = self._get(_at(10, 0))[1]["9104"]["brk"]
+            self.assertEqual(brk and brk[0], want, mid)
+        self.quotes["9104"] = {"price": 105.25, "ref": last, "volume": 900.0, "src": "m"}     # 真的成交在 105.25：照算
+        self.assertEqual(self._get(_at(10, 0))[1]["9104"]["brk"][0], 1)
 
     def test_an_ex_dividend_day_without_a_reference_price_uses_the_event(self):
         _dividend("9104", DAY, 0.96)

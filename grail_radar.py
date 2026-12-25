@@ -39,6 +39,7 @@ from typing import Any, Callable, Sequence
 
 import ma20_retest
 from database import get_connection, initialize_database
+from packed_rows import fetch_rows
 from stock_groups import SPECIAL_GROUP_NAMES, STOCK_GROUPS
 from trading_days import is_trading_day, previous_trading_day
 
@@ -599,31 +600,33 @@ def _load_bars(codes: list[str], *, until: str, include_until: bool) -> dict[str
     全市場一年多的日K放在 array('d')（一個數 8 bytes），盤中整天留在記憶體裡也只要三十 MB 上下。"""
     since = (date.fromisoformat(until) - timedelta(days=HISTORY_CALENDAR_DAYS)).isoformat()
     upper = f"{until}z" if include_until else until   # bar_time 以日期開頭：< 'Dz' 就是 <= D 那天
-    wanted = set(codes)
+    wanted = sorted(set(codes))
     out: dict[str, dict[str, Any]] = {}
     with get_connection() as connection:
-        rows = connection.execute(
-            f"""SELECT stock_code, substr(bar_time, 1, 10) AS d, open, high, low, close, volume FROM bars_1d
-                WHERE bar_time >= ? AND bar_time < ?
-                ORDER BY stock_code, bar_time""",
-            (since, upper),
-        )
-        for row in rows:
-            code = str(row["stock_code"]).strip().upper()
-            if code not in wanted:
-                continue
-            series = out.get(code)
-            if series is None:
-                series = out[code] = {"last": None, "o": array("d"), "h": array("d"), "l": array("d"), "c": array("d"), "v": array("d")}
-            day = str(row["d"])
-            if series["last"] == day:
-                continue
-            series["last"] = day
-            series["o"].append(float(row["open"]))
-            series["h"].append(float(row["high"]))
-            series["l"].append(float(row["low"]))
-            series["c"].append(float(row["close"]))
-            series["v"].append(float(row["volume"] or 0))
+        for start in range(0, len(wanted), 200):
+            batch = wanted[start:start + 200]
+            rows = fetch_rows(
+                connection,
+                f"""SELECT stock_code, substr(bar_time, 1, 10) AS d, open, high, low, close, volume FROM bars_1d
+                    WHERE stock_code IN ({','.join('?' for _ in batch)}) AND bar_time >= ? AND bar_time < ?
+                    ORDER BY stock_code, bar_time""",
+                (*batch, since, upper),
+                by="stock_code",
+            )
+            for row in rows:
+                code = str(row["stock_code"])
+                series = out.get(code)
+                if series is None:
+                    series = out[code] = {"last": None, "o": array("d"), "h": array("d"), "l": array("d"), "c": array("d"), "v": array("d")}
+                day = str(row["d"])
+                if series["last"] == day:
+                    continue
+                series["last"] = day
+                series["o"].append(float(row["open"]))
+                series["h"].append(float(row["high"]))
+                series["l"].append(float(row["low"]))
+                series["c"].append(float(row["close"]))
+                series["v"].append(float(row["volume"] or 0))
     return out
 
 
@@ -697,7 +700,8 @@ _mis_down_until = 0.0
 def fetch_live_bars(universe: dict[str, dict[str, str]], *, fetcher: Callable[[str], Any] | None = None,
                     worker_fetcher: Callable[[str], Any] | None = None) -> dict[str, dict[str, Any]]:
     """{代號: {date, time, open, high, low, close, volume(張), prevClose}}：今天到現在的K棒。
-    沒成交過（沒有開盤價）的不回；現價沒有（z 是 "-"，例如漲停鎖死）用委買／委賣補，再不行用最高或最低。
+    沒成交過（沒有開盤價）的不回；這一盤沒成交（z 是 "-"）用委買／委賣補：兩邊都有取中間，這時多一個 mid=[委買, 委賣]（是估的，不是成交價）；
+    兩邊都沒有、今天最低就是跌停價（或最高就是漲停價）＝鎖死了，用跌停／漲停價（Worker 的 lockedPrice 同一套）。
     正式環境（沒給 fetcher）或給了 worker_fetcher 時，MIS 抓不到八成就用 Worker 補（那幾檔多一個 via='worker'）。"""
     global _mis_down_until
     call = fetcher or _default_fetcher
@@ -743,10 +747,14 @@ def fetch_live_bars(universe: dict[str, dict[str, str]], *, fetcher: Callable[[s
                 high, low = _num(item.get("h")), _num(item.get("l"))
                 if not code or opening is None or high is None or low is None:
                     continue
-                price = _num(item.get("z"))
+                price, mid = _num(item.get("z")), None
                 if price is None:
                     bid, ask = _book(item.get("b")), _book(item.get("a"))
-                    price = bid if bid and not ask else ask if ask and not bid else round((bid + ask) / 2, 4) if bid and ask else None
+                    if bid and ask:
+                        price, mid = round((bid + ask) / 2, 4), [bid, ask]
+                    else:
+                        price = bid or ask or next((limit for limit, reached in ((_num(item.get("w")), low), (_num(item.get("u")), high))
+                                                    if limit and abs(limit - reached) < 1e-6), None)
                 if price is None:
                     continue
                 price = min(max(price, low), high)
@@ -756,6 +764,7 @@ def fetch_live_bars(universe: dict[str, dict[str, str]], *, fetcher: Callable[[s
                     "time": str(item.get("t") or "") or None,
                     "open": opening, "high": high, "low": low, "close": price,
                     "volume": float(_num(item.get("v")) or 0), "prevClose": _num(item.get("y")),
+                    **({"mid": mid} if mid else {}),
                 }
     if errors:
         logger.warning("飆股雷達 MIS 報價 %d/%d 段抓不到", errors, len(chunks))

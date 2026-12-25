@@ -19,6 +19,7 @@ from datetime import datetime, time as dt_time, timedelta, timezone
 from typing import Any, Callable
 
 from database import get_connection, initialize_database
+from packed_rows import fetch_rows
 from fundamentals_daily import shares_map
 from grail_radar import _universe, fetch_live_bars
 from trading_days import is_trading_day
@@ -75,9 +76,11 @@ def _latest_bars(codes: set[str]) -> tuple[str | None, dict[str, dict[str, Any]]
     since = (_now().date() - timedelta(days=20)).isoformat()
     series: dict[str, list[tuple[str, float, float, float, float]]] = {}
     with get_connection() as connection:
-        rows = connection.execute(
+        rows = fetch_rows(
+            connection,
             "SELECT stock_code, substr(bar_time, 1, 10) AS d, high, low, close, volume FROM bars_1d WHERE bar_time >= ? ORDER BY stock_code, bar_time",
             (since,),
+            by="stock_code",
         )
         for row in rows:
             code = str(row["stock_code"]).strip().upper()

@@ -44,6 +44,13 @@ class FrozenTests(unittest.TestCase):
     def test_next_weekday_0830_is_frozen(self) -> None:
         self.assertTrue(pl.frozen("2026-12-04", datetime(2026, 12, 7, 8, 30)))
 
+    def test_market_holiday_is_not_frozen(self) -> None:
+        # 2026-12-25（五）休市：12/24 的名單到 12/28（一）開盤前才定案；元旦、農曆年連假也一樣
+        self.assertFalse(pl.frozen("2026-12-24", datetime(2026, 12, 25, 9, 0)))
+        self.assertFalse(pl.frozen("2026-12-24", datetime(2026, 12, 28, 8, 29)))
+        self.assertTrue(pl.frozen("2026-12-24", datetime(2026, 12, 28, 8, 30)))
+        self.assertEqual(pl.freeze_time("2026-12-31"), datetime(2027, 1, 4, 8, 30))
+
     def test_later_days_are_frozen(self) -> None:
         self.assertTrue(pl.frozen("2026-12-04", datetime(2026, 12, 9, 7, 0)))
 

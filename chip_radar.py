@@ -49,6 +49,7 @@ from datetime import date, datetime, timedelta
 from typing import Any, Callable
 
 from database import get_connection, initialize_database
+from packed_rows import fetch_rows
 from fundamentals_daily import _schema as _fundamentals_schema, tdcc_dates
 from stock_groups import SPECIAL_GROUP_NAMES, STOCK_GROUPS
 
@@ -160,11 +161,13 @@ def _load_tdcc(weeks: int) -> tuple[list[str], dict[str, dict[str, list[int]]]]:
     with get_connection() as connection:
         _fundamentals_schema(connection)
         # +level：按日期走主鍵（只讀這幾週）；不加的話會改走 (級距, 代號, 日期) 索引、把 60 週都掃過
-        rows = connection.execute(
+        rows = fetch_rows(
+            connection,
             f"""SELECT data_date, stock_code, level, holders, shares, pct FROM tdcc_weekly
                 WHERE data_date IN ({','.join('?' for _ in dates)}) AND +level IN ({levels})""",
             tuple(dates),
-        ).fetchall()
+            by="data_date",
+        )
     for r in rows:
         code = str(r["stock_code"]).strip().upper()
         if not _eligible(code):
@@ -207,10 +210,11 @@ def _ma_scores() -> tuple[str | None, dict[str, int]]:
             if not day:
                 return None, {}
             floor = (datetime.strptime(str(day), "%Y-%m-%d") - timedelta(days=SCORE_FALLBACK_DAYS)).strftime("%Y-%m-%d")
-            rows = connection.execute(
+            rows = fetch_rows(
+                connection,
                 "SELECT stock_code, score2 FROM heilong_daily WHERE trade_date >= ? AND trade_date <= ? AND score2 IS NOT NULL ORDER BY trade_date",
                 (floor, day),
-            ).fetchall()
+            )
     except Exception:  # noqa: BLE001  （黑龍表不存在）
         return None, {}
     return str(day), {str(r["stock_code"]).upper(): int(r["score2"]) for r in rows}   # 日期舊到新排，後面的蓋掉前面的
@@ -723,11 +727,12 @@ def _closes(codes: list[str], since: str) -> dict[str, list[tuple[str, float]]]:
     with get_connection() as connection:
         for start in range(0, len(codes), 400):
             batch = codes[start:start + 400]
-            rows = connection.execute(
+            rows = fetch_rows(
+                connection,
                 f"""SELECT stock_code, substr(bar_time, 1, 10) AS d, close FROM bars_1d
                     WHERE bar_time >= ? AND stock_code IN ({','.join('?' for _ in batch)}) ORDER BY bar_time""",
                 (since, *batch),
-            ).fetchall()
+            )
             for r in rows:
                 if r["close"]:
                     out.setdefault(str(r["stock_code"]).upper(), []).append((str(r["d"]), float(r["close"])))

@@ -16,6 +16,7 @@ from datetime import date, datetime, timedelta
 from typing import Any
 
 from database import get_connection, initialize_database, save_bars
+from packed_rows import fetch_rows
 from otc_index import OTC_INDEX_HUB_CODE, TW_TZ, is_regular_otc_session
 
 # 只留最近幾個日曆天：660 檔 × 每天 54 根，留太久資料庫會一直長；種子只要昨天那幾根。
@@ -95,14 +96,15 @@ def load_stock_bars_5m_before(code: str, trade_date: str, limit: int) -> list[di
         return []
     initialize_database()
     with get_connection() as connection:
-        rows = connection.execute(
+        rows = fetch_rows(
+            connection,
             """SELECT bar_time, open, high, low, close, volume
                FROM bars_5m
                WHERE stock_code = ? AND bar_time < ?
                ORDER BY bar_time DESC
                LIMIT ?""",
             (code, str(trade_date)[:10], int(limit)),
-        ).fetchall()
+        )
     bars: list[dict[str, Any]] = []
     for row in rows:
         try:
@@ -131,13 +133,14 @@ def load_stock_bars_5m_on(code: str, trade_date: str) -> list[dict[str, Any]]:
         return []
     initialize_database()
     with get_connection() as connection:
-        rows = connection.execute(
+        rows = fetch_rows(
+            connection,
             """SELECT bar_time, open, high, low, close, volume
                FROM bars_5m
                WHERE stock_code = ? AND bar_time >= ? AND bar_time < ? || 'z'
                ORDER BY bar_time""",
             (code, str(trade_date)[:10], str(trade_date)[:10]),
-        ).fetchall()
+        )
     bars: list[dict[str, Any]] = []
     for row in rows:
         try:
