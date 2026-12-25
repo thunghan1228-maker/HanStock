@@ -419,7 +419,8 @@ class GroupPullbackOptionTests(unittest.TestCase):
         self.assertEqual(why["buyAbove"], round(81.5 * 1.01, 2))
         self.assertIsNone(sm.group_pullback_signal(s, 69, pure=True))    # 還沒拉回
         s.market_up = {d: False for d in s.dates}
-        self.assertIsNone(sm.group_pullback_signal(s, 70, pure=True))    # 大盤在月線下
+        self.assertIsNotNone(sm.group_pullback_signal(s, 70, pure=True))   # 跟正式版一樣不看大盤
+        self.assertIsNone(sm.group_pullback_signal(s, 70, pure=True, market=True))
         s.market_up = None
         down = pullback_series()
         down.ma20[70] = down.ma5[70] + 1                                # 5 日線沒在 20 日線上
@@ -447,7 +448,7 @@ class GroupPullbackOptionTests(unittest.TestCase):
 
 # ------------------------------------------------------------------ 回測比較：新的拉回比較、量價風險
 
-ORIGINAL_PULLBACK = ["base", "wide", "groups8", "cap100", "noMarket", "breakout", "hold3", "noGroup"]
+ORIGINAL_PULLBACK = ["base", "wide", "groups8", "cap100", "market", "breakout", "hold3", "noGroup"]
 NEW_PULLBACK = ["warm", "warmShrink", "noSpike", "pure", "pureWarm", "pureWarmShrink"]
 RISK_KEYS = ["base", "noClimax", "noClimaxBad", "noDivergence", "noEither"]
 
@@ -540,7 +541,7 @@ class TuningTests(unittest.TestCase):
         real = sm.group_pullback_signal
         seen = set()
 
-        def spy(s, i, *, setup="pullback", need_group=True, market=True, group_top=sm.HOT_GROUP_TOP,
+        def spy(s, i, *, setup="pullback", need_group=True, market=False, group_top=sm.HOT_GROUP_TOP,
                 max_shares=sm.SMALL_MID_MAX_SHARES, vol_rule=None, pure=False):
             seen.add((setup, need_group, market, group_top, max_shares, vol_rule, pure))
             return real(s, i, setup=setup, need_group=need_group, market=market, group_top=group_top, max_shares=max_shares,
@@ -551,7 +552,7 @@ class TuningTests(unittest.TestCase):
 
         with patch.object(sm, "group_pullback_signal", spy), patch.dict(sm.CONDITIONS, {"instFirst": fake}):
             out = tuning.compute_tuning(ctx)
-        combos = [(v["setup"], v["group"], v.get("market", True), v.get("top", sm.HOT_GROUP_TOP), v.get("shares", sm.SMALL_MID_MAX_SHARES),
+        combos = [(v["setup"], v["group"], v.get("market", False), v.get("top", sm.HOT_GROUP_TOP), v.get("shares", sm.SMALL_MID_MAX_SHARES),
                    v.get("vol"), v.get("pure", False)) for v in tuning.PULLBACK_VARIANTS]
         for combo in combos[len(ORIGINAL_PULLBACK):]:
             self.assertEqual(combos.count(combo), 1, combo)              # 新的六種跟其他寫法的選股條件都不一樣（hold3 只差出場）

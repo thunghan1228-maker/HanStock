@@ -40,23 +40,26 @@ class MarketFilterTests(unittest.TestCase):
         self.assertFalse(down[days[-1]])
         self.assertIsNone(sm.market_up_map({}))
 
-    def test_chip_models_need_market_above_ma20(self) -> None:
+    def test_models_pick_even_when_market_below_ma20(self) -> None:
+        """2026-12-25 使用者：「大盤在月線下不選，把它解除掉」——正式模型都不看大盤，規則裡也不能再寫。"""
         n = 40
         days = weekdays(date(2026, 1, 5), n)
         s = make("1111", [100 + k * 0.5 for k in range(n)], daytrade={d: 8000 for d in days}, daytrade_days=set(days))
         i = n - 1
-        self.assertIsNotNone(sm.cond_big_inst(s, i))          # 沒給大盤資料：不判斷
-        self.assertIsNotNone(sm.cond_whale_hot(s, i))
-        s.market_up = {d: True for d in days}
-        self.assertIsNotNone(sm.cond_big_inst(s, i))
-        s.market_up = {d: d != days[-1] for d in days}         # 最後一天大盤跌破月線
-        self.assertIsNone(sm.cond_big_inst(s, i))
-        self.assertIsNone(sm.cond_whale_hot(s, i))
-        s.market_up = {}                                       # 有給但那天沒有指數資料：不進場
-        self.assertIsNone(sm.cond_big_inst(s, i))
-        rules = next(m for m in sm.MODELS if m["key"] == "kiloBull")["rules"]
-        self.assertTrue(any("加權指數" in r for r in rules))
-        self.assertFalse(any("加權指數" in r for r in next(m for m in sm.MODELS if m["key"] == "instFirst")["rules"]))   # 比完沒效果的不加
+        for up in (None, {d: True for d in days}, {d: False for d in days}, {}):
+            s.market_up = up
+            self.assertIsNotNone(sm.cond_big_inst(s, i), up)
+            self.assertIsNotNone(sm.cond_whale_hot(s, i), up)
+        self.assertEqual([m["key"] for m in sm.MODELS if any("加權指數" in r or "大盤濾網" in r for r in m["rules"])], [])
+
+    def test_no_model_condition_reads_market(self) -> None:
+        """每一個正式模型的條件都不准再去問大盤（問了就丟錯）。"""
+        n = 90
+        s = make("1111", [100 + k * 0.5 for k in range(n)], daytrade={d: 8000 for d in weekdays(date(2026, 1, 5), n)})
+        with patch.object(sm.StockSeries, "market_ok", side_effect=AssertionError("正式模型不看大盤")):
+            for key, cond in sm.CONDITIONS.items():
+                for i in (n - 2, n - 1):
+                    cond(s, i)
 
 
 class ExitRuleTests(unittest.TestCase):
@@ -79,7 +82,7 @@ class ExitRuleTests(unittest.TestCase):
 
 
 class MarketComparisonTests(unittest.TestCase):
-    def test_rev_boom_has_market_filter_and_comparison_toggles_it(self) -> None:
+    def test_rev_boom_comparison_toggles_market_filter(self) -> None:
         n = 40
         closes = [100.0] * (n - 1) + [104.0]
         vols = [1000.0] * (n - 1) + [3000.0]
@@ -90,13 +93,11 @@ class MarketComparisonTests(unittest.TestCase):
         i = n - 1
         self.assertIsNotNone(sm.cond_rev_boom(s, i))           # 沒給大盤資料：不判斷
         s.market_up = {d: False for d in days}
-        self.assertIsNone(sm.cond_rev_boom(s, i))              # 正式版：大盤在月線下不進場
-        self.assertIsNotNone(sm.rev_boom_core(s, i))
+        self.assertIsNotNone(sm.cond_rev_boom(s, i))           # 正式版：大盤在月線下照樣選
         self.assertIsNotNone(tuning.market_condition("revBoom", False)(s, i))
         self.assertIsNone(tuning.market_condition("revBoom", True)(s, i))
         s.market_up = {d: True for d in days}
         self.assertIsNotNone(tuning.market_condition("revBoom", True)(s, i))
-        self.assertTrue(any("加權指數" in r for r in next(m for m in sm.MODELS if m["key"] == "revBoom")["rules"]))
 
     def test_other_models_toggle(self) -> None:
         calls = []
@@ -115,20 +116,6 @@ class MarketComparisonTests(unittest.TestCase):
             self.assertIsNotNone(off(s, 1))
             self.assertIsNone(on(s, 1))                        # 那天大盤在月線下
             self.assertIsNotNone(on(s, 2))
-
-    def test_trust_growth_and_inst_then_retail_filtered(self) -> None:
-        self.assertEqual(set(sm.CORE_CONDITIONS), {"revBoom", "trustGrowth", "instThenRetail"})
-        n = 30
-        days = weekdays(date(2026, 1, 5), n)
-        s = make("1111", [100.0] * n)
-        for key, core in (("trustGrowth", "trust_growth_core"), ("instThenRetail", "inst_then_retail_core")):
-            with patch.object(sm, core, lambda ss, i: {"x": 1}):
-                s.market_up = {d: True for d in days}
-                self.assertIsNotNone(sm.CONDITIONS[key](s, 5))
-                s.market_up = {d: False for d in days}
-                self.assertIsNone(sm.CONDITIONS[key](s, 5))     # 正式版：大盤在月線下不進場
-            rules = next(m for m in sm.MODELS if m["key"] == key)["rules"]
-            self.assertTrue(any("加權指數" in r for r in rules))
 
 
 class ComputeTuningTests(unittest.TestCase):
@@ -194,7 +181,7 @@ class ComputeTuningTests(unittest.TestCase):
         self.assertEqual([m["key"] for m in out["market"]], tuning.MARKET_KEYS)
         rev = out["market"][0]
         self.assertEqual({m["key"]: m["current"] for m in out["market"]},
-                         {"revBoom": "on", "trustGrowth": "on", "instThenRetail": "on", "instFirst": "off", "multiCombo": "off"})
+                         {k: "off" for k in tuning.MARKET_KEYS})
         self.assertEqual([v["key"] for v in rev["variants"]], ["off", "on"])
         self.assertEqual(rev["window"]["from"], ctx["bt_days"][0])    # 整年
         for m in out["market"]:
