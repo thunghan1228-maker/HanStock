@@ -24,6 +24,9 @@
 1. 強勢族群拉回加「上漲段溫和放量」（三種寫法），和影片版「量價回踩」（不看族群／營收／法人）跟正式版並排比（PULLBACK_VARIANTS 後面六個）。
 2. 量價風險（volumeRisk）：天量、頂背離當排除條件，套在現有的做多模型（一般出場的那十個＋強勢族群拉回），看拿掉這些訊號會不會比較好。
 定義在 stock_models 的 warm_volume／volume_risk_flags；只改比較，正式模型不受影響。
+
+2026-12-25 使用者：「大盤在月線下不選，把它解除掉，這樣就可以多一些篩選的條件」——正式模型全部拿掉大盤濾網（上面幾輪加的都拿掉），
+這裡繼續比「加／不加」給人參考；強勢族群拉回的「不看大盤」變成正式版，改比「加大盤濾網」。
 """
 
 from __future__ import annotations
@@ -46,7 +49,7 @@ EXIT_RULES: list[dict[str, Any]] = [
      "hold": 20, "ma20": False, "stop": STOP_PCT},
 ]
 
-MARKET_KEYS = ["revBoom", "trustGrowth", "instThenRetail", "instFirst", "multiCombo"]   # 不靠集保的五個（營收起飛爆量已經加了）
+MARKET_KEYS = ["revBoom", "trustGrowth", "instThenRetail", "instFirst", "multiCombo"]   # 不靠集保的五個
 MARKET_VARIANTS = [("off", "不加大盤濾網"), ("on", "加大盤濾網（加權指數在月線上）")]
 
 # 強勢族群拉回（第 11 個模型）：拉回買 vs 突破就追、停損方式、抱幾天、族群那一層有沒有用
@@ -59,8 +62,8 @@ PULLBACK_VARIANTS: list[dict[str, Any]] = [
      "setup": "pullback", "group": True, "entry": "trigger", "stop": "near", "hold": 5, "top": 8, "shares": 500_000_000},
     {"key": "cap100", "label": "只放寬股本（5 族群・100 億）", "desc": "最強 5 個族群、股本 ≤ 100 億",
      "setup": "pullback", "group": True, "entry": "trigger", "stop": "near", "hold": 5, "top": 5, "shares": 1_000_000_000},
-    {"key": "noMarket", "label": "不看大盤", "desc": "2026-11-28 使用者問：拿掉「加權指數在月線上」這條，其他一樣",
-     "setup": "pullback", "group": True, "entry": "trigger", "stop": "near", "hold": 5, "market": False},
+    {"key": "market", "label": "加大盤濾網", "desc": "再加「加權指數在月線上」這條，其他一樣（2026-12-25 以前的正式版）",
+     "setup": "pullback", "group": True, "entry": "trigger", "stop": "near", "hold": 5, "market": True},
     {"key": "breakout", "label": "突破就追", "desc": "同樣的選股條件，帶量創 20 日新高（漲 ≥ 2%、量 ≥ 1.5 倍）隔天開盤就買",
      "setup": "breakout", "group": True, "entry": "open", "stop": "near", "hold": 5},
     {"key": "hold3", "label": "最多抱 3 天", "desc": "其他一樣，最多抱 3 個交易日",
@@ -73,8 +76,8 @@ _RUNUP = "拉回前那段上漲（從高點前 20 根裡的最低點，漲到近
 _WARM = (f"{_RUNUP}：平均量 ≥ 起漲那天 20 日均量 1.2 倍（放量）、沒有一天量 ≥ 前一天 20 日均量 3 倍（不是爆量）、"
          "上漲日的平均量比下跌日大（量價配合）")
 _SHRINK = "從高點拉回這幾天的平均量 ≤ 上漲段平均量的 7 成（量縮更明顯）"
-_PURE = ("影片版：不看族群、股本、營收、法人；只看 20 日均成交值 ≥ 5000 萬、5 日 > 20 日 > 60 日均線、近 20 天內創過 60 日新高、"
-         "大盤在月線上，拉回條件和出場跟正式版一樣")
+_PURE = ("影片版：不看族群、股本、營收、法人；只看 20 日均成交值 ≥ 5000 萬、5 日 > 20 日 > 60 日均線、近 20 天內創過 60 日新高，"
+         "拉回條件和出場跟正式版一樣")
 PULLBACK_VARIANTS += [
     {"key": "warm", "label": "加上漲段溫和放量", "desc": f"正式版再加：{_WARM}",
      "setup": "pullback", "group": True, "entry": "trigger", "stop": "near", "hold": 5, "vol": "warm"},
@@ -117,8 +120,8 @@ STAT_KEYS = ("trades", "open", "winRate", "avgRet", "avgWin", "avgLoss", "profit
 
 
 def market_condition(key: str, with_market: bool) -> Callable[[sm.StockSeries, int], dict[str, Any] | None]:
-    """這個模型加／不加大盤濾網。正式版已經有濾網的（sm.CORE_CONDITIONS）：不加＝只用加之前的原條件。"""
-    base = sm.CORE_CONDITIONS.get(key) or sm.CONDITIONS[key]
+    """這個模型加／不加大盤濾網（正式版都不加）。"""
+    base = sm.CONDITIONS[key]
     if not with_market:
         return base
 
@@ -245,14 +248,14 @@ def compute_tuning(ctx: dict[str, Any]) -> dict[str, Any]:
         for vkey, label in MARKET_VARIANTS:
             trades = select_trades(series, _signals(series, market_condition(key, vkey == "on"), full))
             variants.append({"key": vkey, "label": label, **_halves(trades, series, full)})
-        market.append({"key": key, "name": spec["name"], "current": "on" if key in sm.CORE_CONDITIONS else "off",
+        market.append({"key": key, "name": spec["name"], "current": "off",
                        "window": _window_info(full), "variants": variants})
 
     # 3. 強勢族群拉回：整年
     pullback = []
     for v in PULLBACK_VARIANTS:
         def cond(s: sm.StockSeries, i: int, v: dict[str, Any] = v) -> dict[str, Any] | None:
-            return sm.group_pullback_signal(s, i, setup=v["setup"], need_group=v["group"], market=v.get("market", True),
+            return sm.group_pullback_signal(s, i, setup=v["setup"], need_group=v["group"], market=v.get("market", False),
                                             group_top=v.get("top", sm.HOT_GROUP_TOP), max_shares=v.get("shares", sm.SMALL_MID_MAX_SHARES),
                                             vol_rule=v.get("vol"), pure=v.get("pure", False))
 
@@ -321,7 +324,7 @@ def compute_tuning(ctx: dict[str, Any]) -> dict[str, Any]:
         "notes": [
             "進場規則跟原本一樣（訊號隔天開盤買，開盤就漲停買不到的跳過）；每筆 10 萬，已扣手續費和稅",
             "用到集保的模型只比有集保的那段（約半年），其他比整年；都切成前後兩半，兩半都變好的才值得採用",
-            "已經加上大盤濾網（加權指數在月線上）的：五個籌碼模型、營收起飛爆量、投信卡位營收成長、法人先買散戶跟進；current＝正式版現在用哪一個",
+            "2026-12-25 起正式模型都不看大盤（使用者決定）；「加大盤濾網」（加權指數在月線上）留著比較，current＝正式版現在用哪一個",
             ("2026-12-12 使用者：影片量價——強勢族群拉回多比「上漲段溫和放量」三種寫法和影片版「量價回踩」（不看族群／營收／法人）；"
              "量價風險（volumeRisk）比的是把天量、頂背離那幾個訊號拿掉（removed＝拿掉幾個），出場照各模型原本的。"
              "要前後兩半都變好、而且筆數夠多才值得採用；筆數很少的差異可能只是運氣。正式模型這一輪沒有改"),

@@ -77,7 +77,6 @@ MODELS: list[dict[str, Any]] = [
             "集保 400 張以上大戶持股比，這週比上週多 ≥ 0.5 個百分點",
             "近 5 個交易日外資＋投信合計買超，至少 3 天是買超",
             "收盤站上月線（20 日均線）",
-            "加權指數收盤在月線（20 日均線）之上（大盤濾網）",
         ],
     },
     {
@@ -88,7 +87,6 @@ MODELS: list[dict[str, Any]] = [
             "5 日均量 ≥ 20 日均量 1.3 倍",
             "收盤 > 5 日 > 20 日 > 60 日均線，20 日均線比 5 天前高",
             "收盤創 20 日新高",
-            "加權指數收盤在月線（20 日均線）之上（大盤濾網）",
         ],
     },
     {
@@ -99,7 +97,6 @@ MODELS: list[dict[str, Any]] = [
             "集保總股東人數這週比上週少 ≥ 1%",
             "最新公布的月營收年增 > 0，而且比上個月的年增高",
             "收盤站上月線",
-            "加權指數收盤在月線（20 日均線）之上（大盤濾網）",
         ],
     },
     {
@@ -109,7 +106,6 @@ MODELS: list[dict[str, Any]] = [
             "集保 1000 張以上大戶持股比這週比上週多 ≥ 0.5 個百分點",
             "近 5 個交易日平均當沖比（現股當沖量 ÷ 成交量）≥ 30%",
             "收盤站上月線",
-            "加權指數收盤在月線（20 日均線）之上（大盤濾網）",
         ],
     },
     {
@@ -120,7 +116,6 @@ MODELS: list[dict[str, Any]] = [
             "5 日均量 ≥ 20 日均量 1.2 倍",
             "最新公布的月營收年增 ≥ 10%，而且比上個月的年增高",
             "收盤站上月線（20 日均線）",
-            "加權指數收盤在月線（20 日均線）之上（大盤濾網）",
         ],
     },
     {
@@ -131,7 +126,6 @@ MODELS: list[dict[str, Any]] = [
             "當天外資、投信同時買超",
             "當天漲幅 ≥ 2%，成交量 ≥ 20 日均量 1.5 倍",
             "收盤站上月線",
-            "加權指數收盤在月線（20 日均線）之上（大盤濾網）",
         ],
     },
     {
@@ -141,7 +135,6 @@ MODELS: list[dict[str, Any]] = [
             "10～6 個交易日前這 5 天，外資＋投信至少 4 天買超",
             "近 5 個交易日融資餘額增加 ≥ 5%（5 天前融資 ≥ 100 張）",
             "近 5 個交易日股價上漲，收盤站上月線",
-            "加權指數收盤在月線（20 日均線）之上（大盤濾網）",
         ],
     },
     {
@@ -161,7 +154,6 @@ MODELS: list[dict[str, Any]] = [
             "最新公布的月營收年增 ≥ 20%，而且是近 12 個月最高",
             "當天成交量 ≥ 20 日均量 2 倍，漲幅 ≥ 3%",
             "收盤創 20 日新高",
-            "加權指數收盤在月線（20 日均線）之上（大盤濾網）",
         ],
     },
     {
@@ -174,10 +166,9 @@ MODELS: list[dict[str, Any]] = [
     },
     {
         "key": "groupPullback", "cat": "short", "name": "強勢族群拉回", "ref": 11,
-        "idea": "2026-11-28 使用者的操作方式：短打幾天、停損 8～10%、中小型強勢股、等拉回再買、大盤弱就空手。"
-                "大盤站上月線時，挑最強族群裡營收成長、法人在買、多頭排列的中小型股，等它拉回到 5 日線附近、量縮，隔天突破拉回那天的高點才買。",
+        "idea": "2026-11-28 使用者的操作方式：短打幾天、停損 8～10%、中小型強勢股、等拉回再買。"
+                "挑最強族群裡營收成長、法人在買、多頭排列的中小型股，等它拉回到 5 日線附近、量縮，隔天突破拉回那天的高點才買。",
         "rules": [
-            "加權指數收盤在月線（20 日均線）之上（大盤濾網）",
             "屬於當天最強的 5 個族群（近 5 日、近 20 日平均漲幅都排前面）",
             "中小型：股本 ≤ 50 億；20 日平均成交值 ≥ 5000 萬",
             "最新公布的月營收年增 ≥ 20%，或創 12 個月新高",
@@ -1080,7 +1071,9 @@ class StockSeries:
         return sh / m * 100
 
     def market_ok(self, i: int) -> bool:
-        """大盤濾網（2026-11-27 使用者看完調整比較後選的）：加權指數那天收盤在月線之上。沒給大盤資料（單元測試）就不判斷。"""
+        """加權指數那天收盤在月線之上。沒給大盤資料（單元測試）就不判斷。
+        2026-11-27～12-25 是九個做多模型的必要條件；2026-12-25 使用者：「把它解除掉，這樣就可以多一些篩選的條件」，
+        正式模型都不看大盤了，只留給回測比較（stock_models_tuning：加／不加大盤濾網）。"""
         return True if self.market_up is None else self.market_up.get(self.dates[i], False)
 
     def dt_ratio(self, i: int, n: int) -> float | None:
@@ -1149,7 +1142,7 @@ class StockSeries:
 
 
 def cond_big_inst(s: StockSeries, i: int) -> dict[str, Any] | None:
-    if not s.basic_ok(i) or s.close[i] <= s.ma20[i] or not s.market_ok(i):
+    if not s.basic_ok(i) or s.close[i] <= s.ma20[i]:
         return None
     weeks = s.weeks_before(i, 2)
     if not weeks:
@@ -1167,7 +1160,7 @@ def cond_big_inst(s: StockSeries, i: int) -> dict[str, Any] | None:
 
 
 def cond_kilo_bull(s: StockSeries, i: int) -> dict[str, Any] | None:
-    if not s.basic_ok(i) or i < 25 or not s.market_ok(i):
+    if not s.basic_ok(i) or i < 25:
         return None
     ma5, ma20, ma60 = s.ma5[i], s.ma20[i], s.ma60[i]
     if ma60 is None or not (s.close[i] > ma5 > ma20 > ma60) or s.ma20[i - 5] is None or ma20 <= s.ma20[i - 5]:
@@ -1185,8 +1178,7 @@ def cond_kilo_bull(s: StockSeries, i: int) -> dict[str, Any] | None:
     return {"kiloUp": round(d1 + d2, 2), "week": weeks[2][0], "volX": round(s.v5[i] / s.v20[i], 2)}
 
 
-def trust_growth_core(s: StockSeries, i: int) -> dict[str, Any] | None:
-    """投信卡位營收成長不含大盤濾網的部分（回測比較用）。"""
+def cond_trust_growth(s: StockSeries, i: int) -> dict[str, Any] | None:
     if not s.basic_ok(i) or s.close[i] <= s.ma20[i]:
         return None
     if s.v5[i] is None or s.v20[i] is None or s.v20[i] <= 0 or s.v5[i] < 1.2 * s.v20[i]:
@@ -1206,7 +1198,7 @@ def trust_growth_core(s: StockSeries, i: int) -> dict[str, Any] | None:
 
 
 def cond_main_vs_retail(s: StockSeries, i: int) -> dict[str, Any] | None:
-    if not s.basic_ok(i) or s.close[i] <= s.ma20[i] or not s.market_ok(i):
+    if not s.basic_ok(i) or s.close[i] <= s.ma20[i]:
         return None
     weeks = s.weeks_before(i, 2)
     if not weeks or weeks[0][3] <= 0 or weeks[1][3] <= 0:
@@ -1222,7 +1214,7 @@ def cond_main_vs_retail(s: StockSeries, i: int) -> dict[str, Any] | None:
 
 
 def cond_whale_hot(s: StockSeries, i: int) -> dict[str, Any] | None:
-    if not s.basic_ok(i) or s.close[i] <= s.ma20[i] or not s.market_ok(i):
+    if not s.basic_ok(i) or s.close[i] <= s.ma20[i]:
         return None
     weeks = s.weeks_before(i, 2)
     if not weeks:
@@ -1237,7 +1229,7 @@ def cond_whale_hot(s: StockSeries, i: int) -> dict[str, Any] | None:
 
 
 def cond_big_inst_fire(s: StockSeries, i: int) -> dict[str, Any] | None:
-    if not s.basic_ok(i) or s.close[i] <= s.ma20[i] or i < 1 or not s.market_ok(i):
+    if not s.basic_ok(i) or s.close[i] <= s.ma20[i] or i < 1:
         return None
     pct = (s.close[i] / s.close[i - 1] - 1) * 100 if s.close[i - 1] else 0
     if pct < 2 or s.v20[i] is None or s.v20[i] <= 0 or s.vol[i] < 1.5 * s.v20[i]:
@@ -1254,8 +1246,7 @@ def cond_big_inst_fire(s: StockSeries, i: int) -> dict[str, Any] | None:
     return {"bigUp": round(big_up, 2), "week": weeks[1][0], "foreign": round(win[0][0] / 1000), "trust": round(win[0][1] / 1000), "volX": round(s.vol[i] / s.v20[i], 2)}
 
 
-def inst_then_retail_core(s: StockSeries, i: int) -> dict[str, Any] | None:
-    """法人先買散戶跟進不含大盤濾網的部分（回測比較用）。"""
+def cond_inst_then_retail(s: StockSeries, i: int) -> dict[str, Any] | None:
     if not s.basic_ok(i) or s.close[i] <= s.ma20[i] or i < 10:
         return None
     if s.close[i] <= s.close[i - 5]:
@@ -1291,8 +1282,7 @@ def cond_inst_first(s: StockSeries, i: int) -> dict[str, Any] | None:
     return {"who": who[1], "lots": round(today[who[0]] / 1000), "pctOfVol": round(today[who[0]] / 1000 / s.vol[i] * 100, 1), "dayTrade": round(dt, 1)}
 
 
-def rev_boom_core(s: StockSeries, i: int) -> dict[str, Any] | None:
-    """營收起飛爆量不含大盤濾網的部分（回測比較用，見 stock_models_tuning）。"""
+def cond_rev_boom(s: StockSeries, i: int) -> dict[str, Any] | None:
     if not s.basic_ok(i) or i < 21:
         return None
     pct = (s.close[i] / s.close[i - 1] - 1) * 100 if s.close[i - 1] else 0
@@ -1302,34 +1292,6 @@ def rev_boom_core(s: StockSeries, i: int) -> dict[str, Any] | None:
     if not rev or rev[1] < 20 or not s.revenue_high12(rev[0]):
         return None
     return {"revMonth": rev[0], "yoy": round(rev[1], 1), "pct": round(pct, 2), "volX": round(s.vol[i] / s.v20[i], 2)}
-
-
-def cond_rev_boom(s: StockSeries, i: int) -> dict[str, Any] | None:
-    """2026-11-27 使用者看完「營收起飛爆量＋籌碼」比較後選的：加上大盤濾網（每筆 −1.93% → −0.07%，前後兩半都變好）。
-    整年再比一次：每筆 +1.33% → +2.27%、整年報酬 16.9% → 24.2%、最大回檔 8.6% → 5.4%。"""
-    if not s.market_ok(i):
-        return None
-    return rev_boom_core(s, i)
-
-
-def cond_trust_growth(s: StockSeries, i: int) -> dict[str, Any] | None:
-    """2026-11-27 使用者選的：加上大盤濾網（整年比較每筆 +0.38% → +1.22%，前後兩半都變好；整年報酬 5.4% → 14.1%）。"""
-    if not s.market_ok(i):
-        return None
-    return trust_growth_core(s, i)
-
-
-def cond_inst_then_retail(s: StockSeries, i: int) -> dict[str, Any] | None:
-    """2026-11-27 使用者選的：加上大盤濾網（整年比較每筆 +0.40% → +0.75%，前半幾乎一樣、後半少賠；整年報酬 6.5% → 9.9%）。"""
-    if not s.market_ok(i):
-        return None
-    return inst_then_retail_core(s, i)
-
-
-# 加了大盤濾網的模型，加之前的原條件（回測比較用，見 stock_models_tuning）
-CORE_CONDITIONS: dict[str, Callable[[StockSeries, int], dict[str, Any] | None]] = {
-    "revBoom": rev_boom_core, "trustGrowth": trust_growth_core, "instThenRetail": inst_then_retail_core,
-}
 
 
 def cond_multi_combo(s: StockSeries, i: int) -> dict[str, Any] | None:
@@ -1401,7 +1363,7 @@ def attach_hot_groups(series: dict[str, StockSeries], groups: dict[str, list[str
 
 def pullback_base(s: StockSeries, i: int, *, need_group: bool = True, group_top: int = HOT_GROUP_TOP,
                   max_shares: int = SMALL_MID_MAX_SHARES, pure: bool = False) -> dict[str, Any] | None:
-    """強勢族群拉回的選股條件（不含大盤濾網、不含拉回／突破那一天的型態）。
+    """強勢族群拉回的選股條件（不含拉回／突破那一天的型態）。
     pure＝True（2026-12-12 使用者：影片量價，影片版「量價回踩」比較用）：不看族群、股本、營收、法人，只留價量那幾條。
     影片版從第 59 根起就能算（60 日最高收盤用 close[i-59..i]，60 日線第 59 根就有）；跟本機三年回測同一個定義，所以不套正式版的 i < 60。"""
     if pure:
@@ -1611,11 +1573,12 @@ def divergence_flag(s: StockSeries, i: int) -> bool:
     return _risk_flag(s, i, "divergence")
 
 
-def group_pullback_signal(s: StockSeries, i: int, *, setup: str = "pullback", need_group: bool = True, market: bool = True,
+def group_pullback_signal(s: StockSeries, i: int, *, setup: str = "pullback", need_group: bool = True, market: bool = False,
                           group_top: int = HOT_GROUP_TOP, max_shares: int = SMALL_MID_MAX_SHARES,
                           vol_rule: str | None = None, pure: bool = False) -> dict[str, Any] | None:
     """強勢族群拉回的訊號。vol_rule／pure 是回測比較用的（2026-12-12 使用者：影片量價；預設跟正式版一模一樣）：
-    vol_rule＝"warm" 上漲段溫和放量、"warmShrink" 溫和放量＋縮量更明顯、"noSpike" 只排除上漲段爆量；pure＝不看族群／股本／營收／法人。"""
+    vol_rule＝"warm" 上漲段溫和放量、"warmShrink" 溫和放量＋縮量更明顯、"noSpike" 只排除上漲段爆量；pure＝不看族群／股本／營收／法人。
+    market＝True 也是比較用的：加權指數在月線上才算（2026-12-25 使用者：正式版不看大盤了）。"""
     if vol_rule not in VOL_RULES:
         raise ValueError(f"vol_rule 不認得：{vol_rule!r}")
     if market and not s.market_ok(i):
@@ -2572,7 +2535,7 @@ def prepare_inputs() -> dict[str, Any]:
     inst_days = _inst_dates(since, until)
     tdcc = _load_tdcc(codes)
     revenue = _load_revenue()
-    index = _load_index(since)   # 從暖身期開始讀：大盤月線（調整比較的大盤濾網）要前 20 天；報酬照樣從回測第一天算
+    index = _load_index(since)   # 從暖身期開始讀：大盤月線（調整比較的「加大盤濾網」）要前 20 天；報酬照樣從回測第一天算
     margin, margin_days = _load_daily_map("model_margin_daily", "balance", since, until, ("margin_daily", "margin_balance", 1.0))
     daytrade, daytrade_days = _load_daily_map("model_daytrade_daily", "lots", since, until, ("daytrade_daily", "dt_shares", 0.001))
     short, short_days = _load_daily_map("model_short_daily", "balance", since, until, ("margin_daily", "short_balance", 1.0))
@@ -2682,16 +2645,15 @@ def compute(now: datetime | None = None, ctx: dict[str, Any] | None = None) -> d
         if spec["key"] in ALL_TRADES_KEYS:
             # 2026-11-28 使用者：「九月底往前算半年，那時候選到哪些股票？」短線模型一年才一兩百筆，整年的交易都給
             by_key[spec["key"]]["trades"] = [clean(t) for t in sorted(trades, key=lambda t: (t["signal"], t["code"]))]
-    # 強勢族群拉回：大盤在月線下時也列出今天已經拉回好的（觀察名單：大盤站回月線、隔天突破高點才買）
+    # 強勢族群拉回：今天拉回還在位的全部列出來。選股結果（picks）只有今天剛成立的，前幾天就拉回到位、還沒突破的看這份
     watch = []
     for code, s in series.items():
         i = len(s.dates) - 1
         if s.dates[i] != until:
             continue
-        why = group_pullback_signal(s, i, market=False)
+        why = group_pullback_signal(s, i)
         if why:
-            watch.append({"code": code, "name": names.get(code, ""), "close": round(s.close[i], 2), "why": why,
-                          "marketOk": s.market_ok(i)})
+            watch.append({"code": code, "name": names.get(code, ""), "close": round(s.close[i], 2), "why": why})
     by_key["groupPullback"]["watch"] = sorted(watch, key=lambda w: (w["why"]["group"], w["code"]))
     # 等拉回名單（2026-11-28 使用者）：其他條件都符合、只差還沒拉回的，先放自選盯著；拉回到 5 日線附近、量縮，隔天突破當天高點才買
     in_watch = {w["code"] for w in watch}
@@ -2703,7 +2665,7 @@ def compute(now: datetime | None = None, ctx: dict[str, Any] | None = None) -> d
         base = pullback_base(s, i)
         if not base or not s.ma5[i]:
             continue
-        candidates.append({"code": code, "name": names.get(code, ""), "close": round(s.close[i], 2), "marketOk": s.market_ok(i),
+        candidates.append({"code": code, "name": names.get(code, ""), "close": round(s.close[i], 2),
                            "why": {**base, "ma5": round(s.ma5[i], 2), "gapMa5": round((s.close[i] / s.ma5[i] - 1) * 100, 1),
                                    "waitAt": round(s.ma5[i] * 1.02, 2)}})
     by_key["groupPullback"]["candidates"] = sorted(candidates, key=lambda c: (c["why"]["group"], c["why"]["gapMa5"], c["code"]))

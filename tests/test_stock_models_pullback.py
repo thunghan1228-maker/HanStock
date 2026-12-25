@@ -95,8 +95,8 @@ class SetupTests(unittest.TestCase):
         s = setup_series()
         i = 70
         s.market_up = {d: False for d in s.dates}
-        self.assertIsNone(sm.cond_group_pullback(s, i))          # 大盤在月線下
-        self.assertIsNotNone(sm.group_pullback_signal(s, i, market=False))
+        self.assertIsNotNone(sm.cond_group_pullback(s, i))       # 2026-12-25 使用者：大盤在月線下照樣選
+        self.assertIsNone(sm.group_pullback_signal(s, i, market=True))   # 比較用的「加大盤濾網」
         s.market_up = None
         s.shares = 600_000_000                                    # 股本 60 億：不是中小型（≤ 50 億）
         self.assertIsNone(sm.cond_group_pullback(s, i))
@@ -214,7 +214,7 @@ class ComputeTests(unittest.TestCase):
         self.assertIn("watch", model)
         self.assertEqual(len(model["trades"]), model["stats"]["trades"] + model["stats"]["open"])   # 整年每一筆都給
         self.assertTrue(all(t["group"] == "測試族群" and t["name"] and "entryIdx" not in t for t in model["trades"]))
-        # 三檔一模一樣：今天剛好拉回到位就在觀察名單，不然就在等拉回名單
+        # 三檔一模一樣：今天拉回到位就在觀察名單，不然就在等拉回名單
         self.assertEqual(len(model["watch"]) + len(model["candidates"]), 3)
         for c in model["candidates"]:
             self.assertEqual(c["why"]["group"], "測試族群")
