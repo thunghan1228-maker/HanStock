@@ -241,6 +241,59 @@ class StockFlagsEndpointTests(unittest.TestCase):
         self.assertEqual(data["dispositionLevelCodes"], [])
         self.assertIn("sources", data["disposition"])
 
+    def test_market_flags_cover_stocks_outside_the_groups_in_compact_rows(self) -> None:
+        """2026-12-26：選股頁的 K 線圖要標全市場每一檔的可交易條件（族群以外的也要）。"""
+        import stock_trading_eligibility as eligibility_module
+        from types import SimpleNamespace
+
+        module._map = {"9903": {"code": "9903", "name": "測試三", "start": "2026-12-20", "end": "2026-12-31", "reason": "連續三次", "source": "twse"},
+                       "9905": {"code": "9905", "name": "測試五", "start": "2026-12-20", "end": "2026-12-30", "reason": "連續三次", "source": "twse"}}
+
+        class Contracts:
+            def get(self, code):
+                return SimpleNamespace(code=code)
+
+            def info(self, base):
+                if base.code == "9903":
+                    return SimpleNamespace(day_trade="OnlyBuy", margin_loan_ratio=0, short_margin_ratio=0.9, short_selling_suspended=True,
+                                           attention_flag=True, update_date="2026/12/24")
+                if base.code == "9902":
+                    return SimpleNamespace(day_trade="No", margin_loan_ratio=0.6, short_margin_ratio=0, update_date="2026/12/24")
+                return SimpleNamespace(day_trade="Yes", margin_loan_ratio=0.6, short_margin_ratio=0.9, update_date="2026/12/24")
+
+        service = SimpleNamespace(api=SimpleNamespace(contracts=Contracts()))
+        eligibility_module.clear_trading_eligibility_cache()
+        with patch.object(persistent_app, "start_trading_eligibility_warmer", lambda *a, **k: False), \
+                patch.object(persistent_app, "_market_stock_codes", lambda: ["9901", "9902", "9903", "9904", "9905"]), \
+                patch.object(persistent_app, "_group_stock_codes", lambda: ["2317"]):
+            eligibility_module.warm_market_eligibility(["9901", "9902", "9903"], service=service)
+            resp = self.client.get("/api/hub/stock-flags/market")
+        eligibility_module.clear_trading_eligibility_cache()
+        data = resp.json()
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(data["fields"], ["marginable", "shortable", "dayTrade", "disposition", "attention", "suspended", "dispositionUntil"])
+        self.assertEqual(data["rows"]["9901"], [1, 1, "yes", 0, 0, 0, None])
+        self.assertEqual(data["rows"]["9902"], [1, 0, "no", 0, 0, 0, None])               # 停券、不能現股當沖
+        self.assertEqual(data["rows"]["9903"], [0, 0, "onlybuy", 1, 1, 0, "2026-12-31"])  # 停資、停券、只能先買後賣、處置、注意
+        self.assertNotIn("9904", data["rows"])                                            # 還不知道、也不是處置股：不列
+        self.assertEqual(data["rows"]["9905"], [None, None, None, 1, 0, 0, "2026-12-30"])  # 還不知道，但公告說是處置股：照列
+        self.assertNotIn("2317", data["rows"])                                            # 族群的也在範圍內，沒暖到一樣不列
+        self.assertEqual((data["total"], data["count"], data["unknown"]), (6, 4, 3))
+        self.assertEqual(data["infoDate"], "2026-12-24")
+        self.assertEqual(data["warmer"]["resolved"], 3)
+
+    def test_market_codes_list_is_cached_and_survives_a_read_failure(self) -> None:
+        import grail_radar
+
+        persistent_app._market_codes_cache.update({"at": float("-inf"), "codes": []})
+        with patch.object(grail_radar, "_universe", lambda: {"9902": {}, "9901": {}}):
+            self.assertEqual(persistent_app._market_stock_codes(), ["9901", "9902"])
+        with patch.object(grail_radar, "_universe", side_effect=RuntimeError("不該再讀")):
+            self.assertEqual(persistent_app._market_stock_codes(), ["9901", "9902"])       # 10 分鐘內不重讀
+            persistent_app._market_codes_cache["at"] = float("-inf")
+            self.assertEqual(persistent_app._market_stock_codes(), ["9901", "9902"])       # 讀不到：沿用上一份
+        persistent_app._market_codes_cache.update({"at": float("-inf"), "codes": []})
+
     def test_disposition_level_from_contract_info_counts_as_disposition(self) -> None:
         import stock_trading_eligibility as eligibility_module
         from types import SimpleNamespace

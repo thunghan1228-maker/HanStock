@@ -229,7 +229,7 @@ async def _persistent_lifespan(fastapi_app):
             start_disposition_collector()
             # 冷門股整根 5 分 K 沒成交就等不到下一筆 tick 收尾：時間到了由背景執行緒收掉（123 才抓得到燁興這種）
             get_market_data_hub().start_bar_flusher()
-            start_trading_eligibility_warmer(_eligibility_codes)
+            start_trading_eligibility_warmer(_eligibility_codes, _market_stock_codes)
             # 排全族群股票的主力副圖回補，不用等使用者自己點開每一支才觸發；
             # 純SQLite寫入(無Shioaji連線)但幾百檔股票還是有感時間，丟背景
             # 執行緒避免拖慢啟動就緒。只排最近3個平日（使用者明確說主力副圖
@@ -401,6 +401,83 @@ def _eligibility_codes() -> list[str]:
     except Exception:  # noqa: BLE001
         pass
     return sorted(codes)
+
+
+_market_codes_cache: dict[str, Any] = {"at": float("-inf"), "codes": []}
+MARKET_CODES_TTL_SECONDS = 600
+
+
+def _market_stock_codes() -> list[str]:
+    """全市場個股（4 位數代號、不含 00 開頭的 ETF；跟選股頁、聖杯雷達同一份 stocks 表），10 分鐘讀一次。
+    讀不到就回上一份（空的也行），不能讓背景暖機停掉。"""
+    import time as _time
+
+    now = _time.monotonic()
+    if now - _market_codes_cache["at"] < MARKET_CODES_TTL_SECONDS:
+        return list(_market_codes_cache["codes"])
+    try:
+        from grail_radar import _universe
+
+        codes = sorted(_universe())
+    except Exception:  # noqa: BLE001
+        logging.getLogger("hanstock.persistent_app").exception("[Eligibility] 全市場代號清單讀不到")
+        codes = list(_market_codes_cache["codes"])
+    _market_codes_cache.update({"at": now, "codes": codes})
+    return list(codes)
+
+
+@app.get("/api/hub/stock-flags/market")
+def get_stock_flags_market() -> dict[str, Any]:
+    """全市場每一檔的可交易條件，精簡版（2026-12-26 使用者：選股頁的 K 線圖要標融資融券、停資停券、能不能現股當沖；
+    選股是全市場選的，/api/hub/stock-flags 只有 67 個族群那五百多檔）。
+
+    rows[代號] = [可融資, 可融券, 現股當沖, 處置, 注意, 暫停交易, 處置到哪一天]：
+      可融資／可融券 1＝可、0＝停資／停券、null＝還不知道；現股當沖 "yes"（可先買也可先賣）、"onlybuy"（只能先買後賣）、"no"、null；
+      其餘 1／0，處置到期日沒有就是 null。還不知道、也不是處置股的不列。
+    只讀背景查好的快取（族群那些有信用額度查詢，其餘只讀登入時下載好的合約資訊），請求路徑不碰永豐。"""
+    from stock_trading_eligibility import market_eligibility_status
+
+    disposition = get_disposition_map()
+    sources = disposition_status().get("sources") or {}
+    official_ok = bool((sources.get("shioaji") or {}).get("ok")) or all((sources.get(k) or {}).get("ok") for k in ("twse", "tpex"))
+    start_trading_eligibility_warmer(_eligibility_codes, _market_stock_codes)
+    codes = sorted(set(_market_stock_codes()) | set(_group_stock_codes()))
+    rows: dict[str, list[Any]] = {}
+    unknown = 0
+    info_dates: dict[str, int] = {}
+    for code in codes:
+        info = peek_trading_eligibility(code)
+        item = disposition.get(code)
+        if info is None:
+            unknown += 1
+            if not item:
+                continue
+            info = {}
+        marginable, shortable = info.get("marginable"), info.get("shortable")
+        level = int(info.get("dispositionLevel") or 0) if not official_ok else 0   # 公告清單抓不到時才看永豐的處置等級（跟上面那支同一套）
+        info_date = info.get("infoDate")
+        if info_date:
+            info_dates[info_date] = info_dates.get(info_date, 0) + 1
+        rows[code] = [
+            None if marginable is None else int(bool(marginable)),
+            None if shortable is None else int(bool(shortable)),
+            info.get("dayTrade") if info.get("dayTrade") in ("yes", "onlybuy", "no") else None,
+            int(bool(item) or level > 0),
+            int(bool(info.get("attention"))),
+            int(bool(info.get("tradingSuspended"))),
+            (item.get("end") if item else None) or None,
+        ]
+    return {
+        "status": "ok",
+        "updatedAt": datetime.now(TW_TZ).isoformat(timespec="seconds"),
+        "fields": ["marginable", "shortable", "dayTrade", "disposition", "attention", "suspended", "dispositionUntil"],
+        "infoDate": max(info_dates, key=lambda d: (info_dates[d], d)) if info_dates else None,   # 券商這份資料大多是哪一天的
+        "count": len(rows),
+        "total": len(codes),
+        "unknown": unknown,
+        "rows": rows,
+        "warmer": market_eligibility_status(),
+    }
 
 
 @app.get("/api/hub/stock-flags")

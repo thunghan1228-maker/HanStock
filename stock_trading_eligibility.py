@@ -706,16 +706,65 @@ def warm_trading_eligibility(codes: Iterable[str], *, service: Any = None) -> di
     return status
 
 
+# 2026-12-26 使用者：選股頁的 K 線圖也要標這一檔能不能融資、融券、現股當沖（選股是全市場選的，大多數不在 67 個族群裡，
+# 原本只有族群那五百多檔查得到）。全市場剩下的那一千多檔只讀登入時下載好的個股資訊（contracts.info，正式環境計時 0 毫秒），
+# **不查信用額度**（credit_enquires 是要問券商的，不為了這個多問）；一輪最多查 MARKET_BATCH 檔，沒查完的下一輪接著查，
+# 查到的跟族群那些放同一份快取（一天一份）。
+MARKET_BATCH = max(50, int(os.getenv("HANSTOCK_ELIGIBILITY_MARKET_BATCH", "400")))
+_market_status: dict[str, Any] = {"lastRunAt": None, "total": 0, "known": 0, "tried": 0, "resolved": 0, "error": None}
+_market_provider: Optional[Callable[[], Iterable[str]]] = None
+
+
+def warm_market_eligibility(codes: Iterable[str], *, service: Any = None, limit: Optional[int] = None) -> dict[str, Any]:
+    """全市場（族群以外）的可交易條件：今天還沒查到的，一輪最多查 limit 檔；已經查到的不重查。"""
+    wanted = sorted({str(code).strip().upper() for code in codes if str(code).strip()})
+    cap = MARKET_BATCH if limit is None else max(0, int(limit))
+    status: dict[str, Any] = {
+        "lastRunAt": datetime.now(TW_TZ).isoformat(timespec="seconds"), "total": len(wanted), "known": 0, "tried": 0,
+        "resolved": 0, "error": None,
+    }
+    try:
+        pending = [code for code in wanted if peek_trading_eligibility(code) is None]
+        status["known"] = len(wanted) - len(pending)
+        for code in pending[:cap]:
+            if not _path("info").get("enabled", True) and not _path("stocks").get("enabled", True):
+                status["error"] = "合約資訊這一輪被停用（太慢或連續出錯），下一輪再查"
+                break
+            status["tried"] += 1
+            try:
+                info = get_trading_eligibility(code, service=service, deep=True)
+            except Exception:  # noqa: BLE001
+                continue
+            if info.get("marginable") is not None or info.get("dayTradeEligible") is not None:
+                status["resolved"] += 1
+        status["known"] += status["resolved"]
+    except Exception as exc:  # noqa: BLE001
+        status["error"] = f"{type(exc).__name__}: {exc}"[:200]
+        logger.warning("[Eligibility] 全市場可交易條件查詢失敗: %s", exc)
+    with _cache_lock:
+        _market_status.update(status)
+        return dict(_market_status)
+
+
+def market_eligibility_status() -> dict[str, Any]:
+    with _cache_lock:
+        return dict(_market_status)
+
+
 def trading_eligibility_warmer_status() -> dict[str, Any]:
     with _cache_lock:
         return dict(_warmer_status)
 
 
-def start_trading_eligibility_warmer(codes_provider: Callable[[], Iterable[str]]) -> bool:
+def start_trading_eligibility_warmer(codes_provider: Callable[[], Iterable[str]],
+                                     market_provider: Optional[Callable[[], Iterable[str]]] = None) -> bool:
     """背景每分鐘把全部族群代號查一輪：登入後合約清單下載完成前查到的是空白（不快取），
-    之後幾輪內就會填滿；端點只讀快取，不會因為合約清單還在下載而卡住回 502。"""
-    global _warmer_started
+    之後幾輪內就會填滿；端點只讀快取，不會因為合約清單還在下載而卡住回 502。
+    market_provider 有給的話，族群那一輪查完接著補全市場其他股票（只讀合約資訊、不查信用額度，見 warm_market_eligibility）。"""
+    global _warmer_started, _market_provider
     with _cache_lock:
+        if market_provider is not None:
+            _market_provider = market_provider   # 背景已經在跑也照樣記下來（先被只給族群的那個呼叫啟動時，全市場才補得上）
         if _warmer_started:
             return False
         _warmer_started = True
@@ -726,6 +775,12 @@ def start_trading_eligibility_warmer(codes_provider: Callable[[], Iterable[str]]
                 warm_trading_eligibility(list(codes_provider()))
             except Exception:  # noqa: BLE001
                 logger.exception("[Eligibility] 背景更新失敗")
+            provider = _market_provider
+            if provider is not None:
+                try:
+                    warm_market_eligibility(list(provider()))
+                except Exception:  # noqa: BLE001
+                    logger.exception("[Eligibility] 全市場背景更新失敗")
             time.sleep(WARM_INTERVAL_SECONDS)
 
     threading.Thread(target=_loop, name="hanstock-eligibility-warmer", daemon=True).start()
