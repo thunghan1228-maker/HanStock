@@ -21,6 +21,7 @@ from brew_launch import group_codes
 from daily_bars_store import bar_codes
 from chips_daily import _default_fetcher, _mirror_url
 from database import get_connection, initialize_database
+from packed_rows import fetch_rows
 from trading_days import is_trading_day, previous_trading_day
 
 logger = logging.getLogger(__name__)
@@ -395,12 +396,14 @@ def tdcc_summary(codes: list[str], weeks: int = 6) -> dict[str, dict[str, Any]]:
         _schema(connection)
         for start in range(0, len(codes), 300):
             batch = codes[start:start + 300]
-            rows = connection.execute(
+            rows = fetch_rows(
+                connection,
                 f"""SELECT data_date, stock_code, level, shares, pct FROM tdcc_weekly
                     WHERE data_date IN ({','.join('?' for _ in dates)}) AND stock_code IN ({','.join('?' for _ in batch)})
                       AND level IN ({','.join(str(x) for x in BIG_HOLDER_LEVELS)})""",
                 (*dates, *batch),
-            ).fetchall()
+                by="stock_code",
+            )
             for r in rows:
                 entry = by_code.setdefault(str(r["stock_code"]).upper(), {}).setdefault(str(r["data_date"]), {"shares": 0.0, "pct": 0.0, "thousand": 0.0})
                 entry["shares"] += float(r["shares"])

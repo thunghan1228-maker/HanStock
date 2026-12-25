@@ -7,6 +7,7 @@ from datetime import datetime
 from typing import Any, Iterable
 
 from database import get_connection
+from packed_rows import fetch_rows
 
 ONCE_PER_DAY_KINDS = {
     "break905d",
@@ -288,7 +289,8 @@ def load_latest_signals(
             where += f" AND kind NOT IN ({', '.join('?' for _ in chart_only)})"
             params.extend(chart_only)
     with get_connection() as connection:
-        rows = connection.execute(
+        rows = fetch_rows(
+            connection,
             f"""
             SELECT * FROM intraday_signals
             WHERE {where}
@@ -296,7 +298,7 @@ def load_latest_signals(
             LIMIT ?
             """,
             (*params, limit),
-        ).fetchall()
+        )
     return [_to_api(row) for row in rows]
 
 

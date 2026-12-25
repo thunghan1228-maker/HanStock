@@ -32,6 +32,7 @@ from typing import Any
 import heilong_picker
 from chips_daily import _COMMON_STOCK, _lots, _schema as _chips_schema, _streak
 from database import get_connection, initialize_database
+from packed_rows import fetch_rows
 from single_flight import single_flight
 from trend_high import div_factor, load_dividends
 
@@ -94,9 +95,11 @@ def _inst_window(day: str) -> tuple[str | None, dict[str, dict[str, list[int]]]]
             "SELECT DISTINCT trade_date FROM institutional_daily WHERE trade_date <= ? ORDER BY trade_date DESC LIMIT ?", (day, INST_DAYS))]
         if not dates:
             return None, {}
-        rows = connection.execute(
+        rows = fetch_rows(
+            connection,
             f"SELECT trade_date, stock_code, foreign_net, trust_net FROM institutional_daily WHERE trade_date IN ({','.join('?' for _ in dates)})",
-            tuple(dates)).fetchall()
+            tuple(dates),
+            by="trade_date",)
     index = {d: i for i, d in enumerate(dates)}
     out: dict[str, dict[str, list[int]]] = {}
     for r in rows:

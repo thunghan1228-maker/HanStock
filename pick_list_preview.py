@@ -476,7 +476,7 @@ def preview_view(payload: Any, preview: Any, now: datetime) -> dict[str, Any] | 
     """名單那包資料（payload）回應時要帶的預告；沒有要帶的回 None。
     - 預告那天的正式名單還沒出來（名單還是前一天的、或還在等加權指數）：整份預告（state="ahead"），外加這幾檔的注意／處置／當沖標示；
       做空和做空候選裡確定不能當沖的拿掉，放在 short.removed／short.altRemoved（2026-12-05 使用者）。
-      過了那份名單本來該定案的時間（下一個平日 08:30）就不再拿出來。
+      過了那份名單本來該定案的時間（下一個交易日 08:30）就不再拿出來。
     - 正式名單出來了（同一天）：只給對照（state="settled"）：預告的幾檔後來在不在正式名單上、大盤燈號有沒有翻邊。
     - 正式名單比預告新：不帶。"""
     if not _usable(preview):

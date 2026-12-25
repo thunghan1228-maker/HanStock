@@ -172,7 +172,7 @@ def _refresh_market(now: datetime) -> None:
 
 
 def live_quotes(day: str) -> dict[str, dict[str, Any]]:
-    """{代號: {price, ref, volume(張), src, time（證交所報價才有）}}：只收 day 那天的。
+    """{代號: {price, ref, volume(張), src, time（證交所報價才有）, mid（價格是估的才有：[委買, 委賣]）}}：只收 day 那天的。
     兩邊都有的用逐筆；證交所的當天總量明顯比較多＝這一檔的逐筆停了，用證交所的。"""
     out: dict[str, dict[str, Any]] = {}
     try:
@@ -182,7 +182,8 @@ def live_quotes(day: str) -> dict[str, dict[str, Any]]:
         if memo.get("date") == day:
             for code, q in dict(memo.get("quotes") or {}).items():
                 if q.get("close") and q.get("volume"):
-                    out[code] = {"price": float(q["close"]), "ref": q.get("prevClose"), "volume": float(q["volume"]), "src": "m", "time": q.get("time")}
+                    out[code] = {"price": float(q["close"]), "ref": q.get("prevClose"), "volume": float(q["volume"]), "src": "m", "time": q.get("time"),
+                                 **({"mid": q["mid"]} if q.get("mid") else {})}
     except Exception:  # noqa: BLE001
         logger.warning("位階：全市場報價讀不到", exc_info=True)
     try:
@@ -250,6 +251,7 @@ def _rows(book: dict[str, Any], day: str, quotes: dict[str, dict[str, Any]], mar
     events = lamp4.exchange_bases(book, day)
     skip, bases = lamp4._check_refs(flip_live, day, done, events)
     prev_day = previous_trading_day(day).isoformat()
+    prev_bar = next((d for d in lamp4._market_days(book) if d < day), prev_day)      # day 的前一個有日K的日子
     rows, bars, behind = [], 0, 0
     for code, e in stocks:
         x = done.get(code)
@@ -263,6 +265,8 @@ def _rows(book: dict[str, Any], day: str, quotes: dict[str, dict[str, Any]], mar
                 base, same = lamp4.base_of(events.get(code, ()), x.raw_prev, x.prev_date, day, factor)
                 if not flip_live.ref_ok(float(q_ref), x.raw_prev, factor) and not (same and flip_live.ref_ok(float(q_ref), base, 1.0)):
                     d = {**d, "brk": None}
+            elif d["brk"] and x.prev_date < prev_bar:          # 那天的報價已經不在手上（隔天、重新啟動）：前一天沒有日K就分不出是沒成交還是沒到，不說它突破
+                d = {**d, "brk": None}
             rows.append(_row(code, e.name or "", x.raw_last, ref, d, margin.get(code), "k"))
             bars += 1
             continue
@@ -276,8 +280,13 @@ def _rows(book: dict[str, Any], day: str, quotes: dict[str, dict[str, Any]], mar
         if e.last_date < prev_day and not (q.get("ref") and (known or flip_live.ref_ok(ref, e.raw_last, factor))):
             behind += 1                                    # 昨天有成交、日K沒到（只是昨天沒成交的，參考價會等於最後一根收盤）
             continue
-        rows.append(_row(code, e.name or "", q["price"], ref, live_day(e.band["seed"], e.raw_last, q["price"], e.raw_last * factor if known else ref, q["volume"]),
-                         margin.get(code), q["src"]))
+        start = e.raw_last * factor if known else ref
+        d = live_day(e.band["seed"], e.raw_last, q["price"], start, q["volume"])
+        if d["brk"] and q.get("mid"):                          # 價格是委買委賣取中間的：要買的（跌破看要賣的）那一邊也過了才算
+            sure = q["mid"][0 if d["brk"][0] > 0 else 1]
+            if not live_day(e.band["seed"], e.raw_last, sure, start, q["volume"])["brk"]:
+                d["brk"] = None
+        rows.append(_row(code, e.name or "", q["price"], ref, d, margin.get(code), q["src"]))
     return rows, bars, len(skip), behind
 
 

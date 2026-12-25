@@ -18,12 +18,13 @@ import json
 import logging
 from bisect import bisect_left
 from contextlib import contextmanager
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time
 from time import monotonic
 from typing import Any, Callable
 
 from database import get_connection
 from stock_models import COST_PCT, DAYTRADE_COST_PCT, LIMIT_UP_GAP_PCT, TW_TZ, StockSeries
+from trading_days import next_trading_day
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +50,7 @@ TENKAN_DAYS = 9            # 轉換線
 KIJUN_DAYS = 26            # 樞紐線
 MA_DAYS = 20               # 月線
 # ── 實盤紀錄 ──
-FREEZE_AT = time(8, 30)    # 名單隔天（下一個平日）這個時間定案，之後不能改
+FREEZE_AT = time(8, 30)    # 名單下一個交易日這個時間定案，之後不能改
 GIVE_UP_DAYS = 5           # 選到之後這麼多個交易日都沒有日K（停牌）就當沒買到
 
 
@@ -401,15 +402,13 @@ def _taipei(now: datetime) -> datetime:
 
 
 def freeze_time(list_date: str) -> datetime:
-    """list_date 那天的名單什麼時候定案：下一個平日的 08:30（台北時間）。"""
-    day = date.fromisoformat(list_date) + timedelta(days=1)
-    while day.weekday() >= 5:
-        day += timedelta(days=1)
-    return datetime.combine(day, FREEZE_AT)
+    """list_date 那天的名單什麼時候定案：下一個交易日的 08:30（台北時間）。
+    2026-12-25 例行檢查：以前只跳過週末，遇到國定假日會在放假那天早上就定案，那幾天晚到、更正的資料進不去。"""
+    return datetime.combine(next_trading_day(list_date), FREEZE_AT)
 
 
 def frozen(list_date: str, now: datetime) -> bool:
-    """list_date 那天的名單定案了沒：下一個平日的 08:30（開盤前）以後就不能再改。
+    """list_date 那天的名單定案了沒：下一個交易日的 08:30（開盤前）以後就不能再改。
     收盤當晚到隔天早上之間還會重算（融券資料晚上才進來、族群表可能調整），那段時間以最後一次算的為準。"""
     return _taipei(now) >= freeze_time(list_date)
 

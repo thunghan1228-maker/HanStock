@@ -21,6 +21,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from database import get_connection, initialize_database
+from packed_rows import fetch_rows
 from heilong_backtest import _load_bars, _schema as _heilong_schema
 from ma_rank import HIDE_GROUPS, _stock_name, _universe
 from obs_teacher_lists import TEACHER_LISTS, seed_at
@@ -69,9 +70,11 @@ def _load_days(days: list[str], codes: list[str]) -> dict[str, dict[str, tuple]]
         return out
     want = set(codes)
     with get_connection() as connection:
-        rows = connection.execute(
+        rows = fetch_rows(
+            connection,
             f"SELECT trade_date, stock_code, open, high, low, close, change_pct, score2 FROM heilong_daily "
-            f"WHERE trade_date IN ({','.join('?' for _ in days)})", tuple(days)).fetchall()      # 新上市櫃還算不出均線分數的（漢達）分數是空的，也要讀進來（老師名單裡有）
+            f"WHERE trade_date IN ({','.join('?' for _ in days)})", tuple(days),
+            by="trade_date",)      # 新上市櫃還算不出均線分數的（漢達）分數是空的，也要讀進來（老師名單裡有）
     for r in rows:
         code = str(r["stock_code"]).strip().upper()
         if code in want:

@@ -36,6 +36,7 @@ import band_board
 import flip_line as fl
 import lamp4
 from database import get_connection, initialize_database
+from packed_rows import fetch_rows
 from trading_days import is_trading_day
 
 logger = logging.getLogger("hanstock.flip_live")
@@ -301,9 +302,10 @@ def build(*, codes: list[str] | None = None, before: str | None = None, pause: f
         for k, code in enumerate(codes):
             if pause and k and k % BUILD_CHUNK == 0:
                 time.sleep(pause)
-            rows = connection.execute(
+            rows = fetch_rows(
+                connection,
                 "SELECT bar_time, open, high, low, close, volume FROM bars_1d WHERE stock_code = ? AND bar_time < ? ORDER BY bar_time DESC LIMIT ?",
-                (code, upper, WINDOW)).fetchall()
+                (code, upper, WINDOW))
             try:
                 e = make_entry(code, _rows_to_bars(rows), events.get(code, []), name_of(code) or "")
             except Exception:  # noqa: BLE001
@@ -349,7 +351,7 @@ def refresh_changed(book: dict[str, Any] | None = None) -> list[str]:
     _d, final, ev_key = _key_parts(key)
     with get_connection() as connection:
         day_bars = {str(r["stock_code"]).strip().upper(): (float(r["open"]), float(r["high"]), float(r["low"]), float(r["close"]), int(r["volume"]))
-                    for r in connection.execute("SELECT stock_code, open, high, low, close, volume FROM bars_1d WHERE bar_time >= ? AND bar_time < ?",
+                    for r in fetch_rows(connection, "SELECT stock_code, open, high, low, close, volume FROM bars_1d WHERE bar_time >= ? AND bar_time < ?",
                                                 (as_of, as_of + "z"))}
     entries = dict(book["entries"])
     changed = {c for c, b in day_bars.items() if c not in entries or entries[c].last_date != as_of or entries[c].last_bar != b}
@@ -362,9 +364,10 @@ def refresh_changed(book: dict[str, Any] | None = None) -> list[str]:
         name_of = _names()
         with get_connection() as connection:
             for code in sorted(changed):
-                rows = connection.execute(
+                rows = fetch_rows(
+                    connection,
                     "SELECT bar_time, open, high, low, close, volume FROM bars_1d WHERE stock_code = ? AND bar_time < ? ORDER BY bar_time DESC LIMIT ?",
-                    (code, as_of + "z", WINDOW)).fetchall()
+                    (code, as_of + "z", WINDOW))
                 old = entries.get(code)
                 try:
                     e = make_entry(code, _rows_to_bars(rows), events.get(code, []), (old.name if old else "") or name_of(code) or "")

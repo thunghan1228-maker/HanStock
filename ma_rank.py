@@ -21,6 +21,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from database import get_connection, initialize_database
+from packed_rows import fetch_rows
 from dividend_adjust import adjust as adjust_dividends, score_events as load_dividend_events
 from heilong_backtest import (
     LOOKBACK_CALENDAR_DAYS, MA_PERIODS, OFFICIAL_HI_PERIODS, _load_bars, _schema as _heilong_schema, collector_status as _heilong_status, official_parts,
@@ -148,11 +149,13 @@ def _load_fresh(key: Any) -> dict[str, Any]:
         if dates:
             for start in range(0, len(codes), 400):
                 batch = codes[start:start + 400]
-                rows = connection.execute(
+                rows = fetch_rows(
+                    connection,
                     f"""SELECT trade_date, stock_code, close, change_pct, score2, ma_bits, hi_bits, align_n FROM heilong_daily
                         WHERE trade_date >= ? AND score2 IS NOT NULL AND stock_code IN ({','.join('?' for _ in batch)})""",
                     (dates[0], *batch),
-                ).fetchall()
+                    by="trade_date",
+                )
                 for r in rows:
                     d = str(r["trade_date"])
                     code = str(r["stock_code"]).strip().upper()

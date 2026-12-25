@@ -26,6 +26,7 @@ from typing import Any, Callable
 import day_versions
 from chips_daily import TPEX_MIRROR_BASE
 from database import get_connection, initialize_database
+from packed_rows import fetch_rows
 from official_daily_bars import TSE_DAY_COMPLETE_MIN, UTC, _save_day, _session_open, fetch_json, fetch_twse_day, shares_to_lots
 import dividend_adjust
 from price_adjust import detect_halt_jumps, load_events, market_days, parse_official_table, quote_ref_events, save_events
@@ -465,11 +466,13 @@ def infer_events(start: date) -> int:
         batch = codes[i:i + 300]
         placeholders = ",".join("?" for _ in batch)
         with get_connection() as connection:
-            rows = connection.execute(
+            rows = fetch_rows(
+                connection,
                 f"""SELECT stock_code, substr(bar_time, 1, 10) AS d, open, close FROM bars_1d
                     WHERE stock_code IN ({placeholders}) AND bar_time >= ? ORDER BY stock_code, bar_time""",
                 (*batch, start.isoformat()),
-            ).fetchall()
+                by="stock_code",
+            )
         by_code: dict[str, list[tuple]] = {}
         for r in rows:
             by_code.setdefault(str(r["stock_code"]), []).append((str(r["d"]), float(r["open"] or 0), 0.0, 0.0, float(r["close"]), 0))

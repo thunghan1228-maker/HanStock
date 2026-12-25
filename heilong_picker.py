@@ -35,6 +35,7 @@ from statistics import median
 from typing import Any
 
 from database import get_connection, initialize_database
+from packed_rows import fetch_rows
 from heilong_backtest import FEE_PCT, TAX_PCT, _schema as _heilong_schema
 from price_adjust import adjust_bars, load_events
 from single_flight import single_flight
@@ -308,14 +309,16 @@ def _build_panel(key: str) -> Panel:
         panel = Panel(key, dates)
         size = len(dates)
         index = panel.index
-        current: Series | None = None
-        for (d, code, o, h, l, c, v, chg, s2, val5, hl, disp, ing, grp, wk) in connection.execute(
+        rows = (row for day in dates for row in fetch_rows(          # 一天一包（舊到新），整張表不一次全拿
+            connection,
             """SELECT trade_date, stock_code, open, high, low, close, volume, change_pct, score2, val5, hi_len, disposed, in_group,
-                      group_name, week_pct FROM heilong_daily ORDER BY stock_code"""
-        ):
-            if current is None or current.code != code:
-                current = panel.series.get(code) or Series(code, size)
-                panel.series[code] = current
+                      group_name, week_pct FROM heilong_daily WHERE trade_date = ?""",
+            (day,),
+        ))
+        for (d, code, o, h, l, c, v, chg, s2, val5, hl, disp, ing, grp, wk) in rows:
+            current = panel.series.get(code)
+            if current is None:
+                current = panel.series[code] = Series(code, size)
             i = index[d]
             current.o[i], current.h[i], current.l[i], current.c[i] = o, h, l, c
             current.v[i] = int(v or 0)
@@ -334,6 +337,7 @@ def _build_panel(key: str) -> Panel:
                 current.in_group = True
             if grp:
                 current.group = grp
+        panel.series = dict(sorted(panel.series.items()))
         names = {str(r[0]).strip().upper(): str(r[1] or "").strip() for r in connection.execute("SELECT stock_code, stock_name FROM stocks")}
         shares = {str(r[0]).strip().upper(): int(r[1] or 0) for r in connection.execute("SELECT stock_code, shares FROM stock_shares")} \
             if connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='stock_shares'").fetchone() else {}

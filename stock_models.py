@@ -24,11 +24,12 @@ import time
 from bisect import bisect_left
 from collections import deque
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 import min_resistance
 import rsi_strategy
 from database import get_connection, initialize_database
+from packed_rows import fetch_rows
 from fundamentals_daily import BIG_HOLDER_LEVELS, _schema as _fundamentals_schema
 
 logger = logging.getLogger("hanstock.stock_models")
@@ -874,6 +875,12 @@ def _trade_dates(limit: int) -> list[str]:
     return recent_bar_dates(limit)
 
 
+def _rows_by_day(connection: Any, columns: str, table: str, since: str, until: str) -> Iterator[Any]:
+    """整張表 since～until 的列（日期舊到新），一天讀一包：一年幾十萬列，一次全拿會多佔一百多 MB。"""
+    for (day,) in connection.execute(f"SELECT DISTINCT trade_date FROM {table} WHERE trade_date >= ? AND trade_date <= ? ORDER BY trade_date", (since, until)).fetchall():
+        yield from fetch_rows(connection, f"SELECT trade_date, stock_code, {columns} FROM {table} WHERE trade_date = ?", (day,))
+
+
 def _load_inst(since: str, until: str) -> dict[str, dict[str, tuple[int, int]]]:
     """{代號: {日期: (外資淨, 投信淨)}}（股）。FinMind 回補的為主，沒有的那天用官方 institutional_daily。"""
     from chips_daily import _schema as chips_schema
@@ -882,9 +889,9 @@ def _load_inst(since: str, until: str) -> dict[str, dict[str, tuple[int, int]]]:
     with get_connection() as connection:
         _schema(connection)
         chips_schema(connection)
-        for row in connection.execute("SELECT trade_date, stock_code, foreign_net, trust_net FROM institutional_daily WHERE trade_date >= ? AND trade_date <= ?", (since, until)):
+        for row in _rows_by_day(connection, "foreign_net, trust_net", "institutional_daily", since, until):
             out.setdefault(str(row["stock_code"]).upper(), {})[str(row["trade_date"])] = (int(row["foreign_net"]), int(row["trust_net"]))
-        for row in connection.execute("SELECT trade_date, stock_code, foreign_net, trust_net FROM model_inst_daily WHERE trade_date >= ? AND trade_date <= ?", (since, until)):
+        for row in _rows_by_day(connection, "foreign_net, trust_net", "model_inst_daily", since, until):
             out.setdefault(str(row["stock_code"]).upper(), {})[str(row["trade_date"])] = (int(row["foreign_net"]), int(row["trust_net"]))
     return out
 
@@ -908,10 +915,12 @@ def _load_tdcc(codes: list[str]) -> dict[str, list[tuple[str, float, float, int]
         _fundamentals_schema(connection)
         for start in range(0, len(codes), 400):
             batch = codes[start:start + 400]
-            rows = connection.execute(
+            rows = fetch_rows(
+                connection,
                 f"SELECT data_date, stock_code, level, holders, pct FROM tdcc_weekly WHERE stock_code IN ({','.join('?' for _ in batch)}) AND level IN ({levels})",
                 tuple(batch),
-            ).fetchall()
+                by="stock_code",
+            )
             for row in rows:
                 slot = out.setdefault(str(row["stock_code"]).upper(), {}).setdefault(str(row["data_date"]), [0.0, 0.0, 0])
                 level = int(row["level"])
@@ -930,14 +939,14 @@ def _load_daily_map(table: str, col: str, since: str, until: str, official: tupl
     days: set[str] = set()
     with get_connection() as connection:
         _schema(connection)
-        for row in connection.execute(f"SELECT trade_date, stock_code, {col} AS v FROM {table} WHERE trade_date >= ? AND trade_date <= ?", (since, until)):
+        for row in _rows_by_day(connection, f"{col} AS v", table, since, until):
             d = str(row["trade_date"])
             days.add(d)
             out.setdefault(str(row["stock_code"]).upper(), {})[d] = int(row["v"])
         if official:
             otable, ocol, scale = official
             try:
-                rows = connection.execute(f"SELECT trade_date, stock_code, {ocol} AS v FROM {otable} WHERE trade_date >= ? AND trade_date <= ?", (since, until)).fetchall()
+                rows = list(_rows_by_day(connection, f"{ocol} AS v", otable, since, until))
             except Exception:  # noqa: BLE001
                 rows = []
             for row in rows:
@@ -955,7 +964,7 @@ def _load_revenue() -> dict[str, dict[str, tuple[int, str | None]]]:
     with get_connection() as connection:
         _schema(connection)
         try:
-            off = connection.execute("SELECT code, ym, rev, last_year_rev, first_seen FROM revenue_month").fetchall()
+            off = fetch_rows(connection, "SELECT code, ym, rev, last_year_rev, first_seen FROM revenue_month", by="ym")
         except Exception:  # noqa: BLE001
             off = []
         for row in off:
@@ -966,7 +975,7 @@ def _load_revenue() -> dict[str, dict[str, tuple[int, str | None]]]:
             prev = _ym_minus(ym, 12)
             if row["last_year_rev"] is not None and row["last_year_rev"] > 0 and prev not in m:
                 m[prev] = (int(round(float(row["last_year_rev"]) * 1000)), None)
-        for row in connection.execute("SELECT stock_code, ym, revenue, announced FROM model_revenue"):
+        for row in fetch_rows(connection, "SELECT stock_code, ym, revenue, announced FROM model_revenue", by="stock_code"):
             out.setdefault(str(row["stock_code"]).upper(), {})[str(row["ym"])] = (int(row["revenue"]), row["announced"])
     return out
 
@@ -2517,18 +2526,18 @@ def daily_extras(code: str) -> dict[str, dict[str, int]]:
         chips_schema(connection)
         margin_schema(connection)
         for table in ("model_inst_daily", "institutional_daily"):   # 官方表（institutional_daily）後讀，蓋掉 FinMind 回補的
-            for row in connection.execute(f"SELECT trade_date, foreign_net, trust_net, dealer_net FROM {table} WHERE stock_code = ?", (code,)):
+            for row in fetch_rows(connection, f"SELECT trade_date, foreign_net, trust_net, dealer_net FROM {table} WHERE stock_code = ?", (code,)):
                 day = out.setdefault(str(row["trade_date"]), {})
                 fn, tn = int(row["foreign_net"]), int(row["trust_net"])
                 day["instNet"] = round((fn + tn) / 1000)
                 day["foreignNet"] = round(fn / 1000)   # 2026-12-02 溫老師版「主力籌碼連買」：外、投分開標
                 day["trustNet"] = round(tn / 1000)
                 day["dealerNet"] = round(int(row["dealer_net"]) / 1000)   # 2026-12-03 使用者：蔡老師版最下面一格加自營商（權證避險）
-        for row in connection.execute("SELECT trade_date, balance FROM model_margin_daily WHERE stock_code = ?", (code,)):
+        for row in fetch_rows(connection, "SELECT trade_date, balance FROM model_margin_daily WHERE stock_code = ?", (code,)):
             out.setdefault(str(row["trade_date"]), {})["marginBal"] = int(row["balance"])
-        for row in connection.execute("SELECT trade_date, balance FROM model_short_daily WHERE stock_code = ?", (code,)):
+        for row in fetch_rows(connection, "SELECT trade_date, balance FROM model_short_daily WHERE stock_code = ?", (code,)):
             out.setdefault(str(row["trade_date"]), {})["shortBal"] = int(row["balance"])   # 融券餘額（張；K 線圖副圖「融券」，2026-12-23 使用者）：跟融資一樣先放回補的，官方表後讀蓋掉
-        for row in connection.execute("SELECT trade_date, margin_balance, short_balance FROM margin_daily WHERE stock_code = ?", (code,)):
+        for row in fetch_rows(connection, "SELECT trade_date, margin_balance, short_balance FROM margin_daily WHERE stock_code = ?", (code,)):
             day = out.setdefault(str(row["trade_date"]), {})
             day["marginBal"] = int(row["margin_balance"])
             day["shortBal"] = int(row["short_balance"])

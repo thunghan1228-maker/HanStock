@@ -32,6 +32,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from database import get_connection, initialize_database
+from packed_rows import fetch_rows
 from heilong_backtest import _schema as _heilong_schema
 from single_flight import single_flight
 from stock_groups import SPECIAL_GROUP_NAMES, STOCK_GROUPS
@@ -143,9 +144,10 @@ def _heilong_dates() -> list[str]:
 
 def _day_rows(day: str) -> dict[str, Any]:
     with get_connection() as connection:
-        rows = connection.execute(
+        rows = fetch_rows(
+            connection,
             "SELECT stock_code, open, high, low, close, volume, change_pct, score2 FROM heilong_daily WHERE trade_date = ?", (day,)
-        ).fetchall()
+        )
     return {str(r["stock_code"]).strip().upper(): r for r in rows}
 
 
@@ -155,9 +157,11 @@ def _volumes(days: list[str]) -> dict[str, dict[str, int]]:
         return {}
     out: dict[str, dict[str, int]] = {}
     with get_connection() as connection:
-        rows = connection.execute(
-            f"SELECT trade_date, stock_code, volume FROM heilong_daily WHERE trade_date IN ({','.join('?' for _ in days)})", tuple(days)
-        ).fetchall()
+        rows = fetch_rows(
+            connection,
+            f"SELECT trade_date, stock_code, volume FROM heilong_daily WHERE trade_date IN ({','.join('?' for _ in days)})", tuple(days),
+            by="trade_date",
+        )
     for r in rows:
         out.setdefault(str(r["stock_code"]).strip().upper(), {})[str(r["trade_date"])] = int(r["volume"] or 0)
     return out
@@ -170,9 +174,11 @@ def _institutional(days: list[str]) -> dict[str, dict[str, int]]:
     out: dict[str, dict[str, int]] = {}
     with get_connection() as connection:
         try:
-            rows = connection.execute(
-                f"SELECT trade_date, stock_code, total_net FROM institutional_daily WHERE trade_date IN ({','.join('?' for _ in days)})", tuple(days)
-            ).fetchall()
+            rows = fetch_rows(
+                connection,
+                f"SELECT trade_date, stock_code, total_net FROM institutional_daily WHERE trade_date IN ({','.join('?' for _ in days)})", tuple(days),
+                by="trade_date",
+            )
         except Exception:  # noqa: BLE001  （法人表還沒建）
             rows = []
     for r in rows:

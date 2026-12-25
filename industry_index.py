@@ -22,6 +22,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable
 
 from database import get_connection, initialize_database
+from packed_rows import fetch_rows
 
 logger = logging.getLogger("hanstock.industry_index")
 TW_TZ = timezone(timedelta(hours=8))
@@ -164,15 +165,18 @@ def compute(chain: dict[str, Any], *, today: date | None = None) -> dict[str, An
     events = _events(codes)
     since = ((today or _now().date()) - timedelta(days=HISTORY_DAYS)).isoformat()
     series: dict[str, list[tuple]] = {}
-    wanted = set(codes)
     with get_connection() as connection:
-        for row in connection.execute(
-            "SELECT stock_code, substr(bar_time, 1, 10) AS d, open, high, low, close, volume FROM bars_1d WHERE bar_time >= ? ORDER BY stock_code, bar_time",
-            (since,),
-        ):
-            code = str(row["stock_code"]).strip().upper()
-            if code in wanted:
-                series.setdefault(code, []).append((str(row["d"]), float(row["open"]), float(row["high"]), float(row["low"]), float(row["close"]), float(row["volume"] or 0)))
+        for start in range(0, len(codes), 200):
+            batch = codes[start:start + 200]
+            for row in fetch_rows(
+                connection,
+                f"""SELECT stock_code, substr(bar_time, 1, 10) AS d, open, high, low, close, volume FROM bars_1d
+                    WHERE stock_code IN ({','.join('?' for _ in batch)}) AND bar_time >= ? ORDER BY stock_code, bar_time""",
+                (*batch, since),
+                by="stock_code",
+            ):
+                series.setdefault(str(row["stock_code"]), []).append(
+                    (str(row["d"]), float(row["open"]), float(row["high"]), float(row["low"]), float(row["close"]), float(row["volume"] or 0)))
     dates = sorted({b[0] for bars in series.values() for b in bars})
     di = {d: i for i, d in enumerate(dates)}
     n_days, n_groups = len(dates), len(keys)

@@ -25,6 +25,7 @@ from typing import Any, Callable
 
 import main_force_store
 from database import get_connection, initialize_database
+from packed_rows import fetch_rows
 from stock_groups import TICK_ADD_CODES, industry_group_codes
 from trading_days import is_trading_day, previous_trading_day
 
@@ -392,13 +393,14 @@ def main_force_daily(trade_date: str, codes: list[str]) -> dict[str, dict[str, A
             return {}
         for start in range(0, len(codes), 400):
             batch = codes[start:start + 400]
-            rows = connection.execute(
+            rows = fetch_rows(
+                connection,
                 f"""SELECT stock_code, SUM(main_net_volume) AS net, SUM(main_buy_amount) AS buy_amount, SUM(main_sell_amount) AS sell_amount,
                            MAX(total_amount) AS total_amount
                     FROM main_force_bars WHERE trade_date = ? AND interval = '5m' AND stock_code IN ({','.join('?' for _ in batch)})
                     GROUP BY stock_code""",
                 (trade_date, *batch),
-            ).fetchall()
+            )
             for row in rows:
                 buy = float(row["buy_amount"] or 0)
                 sell = float(row["sell_amount"] or 0)
@@ -468,12 +470,14 @@ def daily_quotes(trade_date: str, codes: list[str]) -> dict[str, dict[str, Any]]
     with get_connection() as connection:
         for start in range(0, len(codes), 400):
             batch = codes[start:start + 400]
-            rows = connection.execute(
+            rows = fetch_rows(
+                connection,
                 f"""SELECT stock_code, substr(bar_time, 1, 10) AS d, close, volume FROM bars_1d
                     WHERE stock_code IN ({','.join('?' for _ in batch)}) AND bar_time < ? || 'z' AND bar_time >= ?
                     ORDER BY stock_code, d""",
                 (*batch, trade_date, since),
-            ).fetchall()
+                by="stock_code",
+            )
             for row in rows:
                 bars.setdefault(str(row["stock_code"]).upper(), []).append((str(row["d"]), float(row["close"]), int(row["volume"] or 0)))
     out: dict[str, dict[str, Any]] = {}
@@ -502,11 +506,13 @@ def _institutional_by_date(dates: list[str], codes: list[str]) -> dict[str, dict
         _schema(connection)
         for start in range(0, len(codes), 300):
             batch = codes[start:start + 300]
-            rows = connection.execute(
+            rows = fetch_rows(
+                connection,
                 f"""SELECT trade_date, stock_code, market, stock_name, foreign_net, trust_net, dealer_net, total_net FROM institutional_daily
                     WHERE trade_date IN ({','.join('?' for _ in dates)}) AND stock_code IN ({','.join('?' for _ in batch)})""",
                 (*dates, *batch),
-            ).fetchall()
+                by="trade_date",
+            )
             for row in rows:
                 out[str(row["trade_date"])][str(row["stock_code"]).upper()] = {
                     "foreign": int(row["foreign_net"]), "trust": int(row["trust_net"]), "dealer": int(row["dealer_net"]), "total": int(row["total_net"]),
@@ -534,7 +540,7 @@ def _ma_scores(trade_date: str) -> dict[str, dict[str, Any]]:
     黑龍表收盤後跟籌碼日報一起整理；讀不到（表還沒建、那天還沒整理）就回空的，前端照舊顯示「—」。"""
     try:
         with get_connection() as connection:
-            rows = connection.execute("SELECT stock_code, score2, ma_bits FROM heilong_daily WHERE trade_date = ?", (trade_date,)).fetchall()
+            rows = fetch_rows(connection, "SELECT stock_code, score2, ma_bits FROM heilong_daily WHERE trade_date = ?", (trade_date,))
     except Exception:  # noqa: BLE001
         return {}
     return {str(r["stock_code"]).strip().upper(): {"score": r["score2"], "aboveMa20": None if r["ma_bits"] is None else bool(int(r["ma_bits"]) & 4)}
@@ -642,11 +648,13 @@ def inst_rank(trade_date: str | None = None) -> dict[str, Any]:
     series: dict[str, dict[str, list[int | None]]] = {}
     names: dict[str, tuple[str, str]] = {}
     with get_connection() as connection:
-        rows = connection.execute(
+        rows = fetch_rows(
+            connection,
             f"""SELECT trade_date, stock_code, market, stock_name, foreign_net, trust_net FROM institutional_daily
                 WHERE trade_date IN ({','.join('?' for _ in window)})""",
             tuple(window),
-        ).fetchall()
+            by="trade_date",
+        )
     index = {d: i for i, d in enumerate(window)}
     for row in rows:
         code = str(row["stock_code"]).strip().upper()

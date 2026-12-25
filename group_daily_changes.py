@@ -14,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from database import get_connection, initialize_database
+from packed_rows import fetch_rows
 from stock_groups import STOCK_GROUPS, UNRANKED_GROUP_NAMES
 
 TW_TZ = timezone(timedelta(hours=8))
@@ -37,13 +38,15 @@ def _load_rows(codes: list[str], *, today: str) -> list[tuple[str, str, float]]:
         for start in range(0, len(codes), 400):
             batch = codes[start:start + 400]
             placeholders = ",".join("?" for _ in batch)
-            rows = connection.execute(
+            rows = fetch_rows(
+                connection,
                 f"""
                 SELECT stock_code, substr(bar_time, 1, 10) AS d, close FROM bars_1d
                 WHERE stock_code IN ({placeholders}) AND bar_time < ? AND bar_time >= ?
                 """,
                 (*batch, today, since),
-            ).fetchall()
+                by="stock_code",
+            )
             out.extend((str(row["stock_code"]), str(row["d"]), float(row["close"])) for row in rows)
     return out
 
