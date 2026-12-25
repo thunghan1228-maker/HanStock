@@ -349,6 +349,31 @@ def latest_pe(codes: list[str]) -> dict[str, dict[str, Any]]:
     return out
 
 
+VALUATION_DAYS = 10            # latest_valuation 只翻最近幾個有資料的日子（上市、上櫃差一兩天到、放假都夠）
+
+
+def latest_valuation() -> tuple[dict[str, dict[str, Any]], str | None]:
+    """({代號: {pe, pbr, yield, date}}, 兩個市場裡比較新的那個日期)：上市、上櫃各用自己最近一天的那一份。
+    那一天沒有列到的股票不拿更舊的來補（下市、暫停交易的不會留著舊本益比）。只讀最近 VALUATION_DAYS 個日子，不掃整張表。"""
+    initialize_database()
+    with get_connection() as connection:
+        _schema(connection)
+        days = [str(r["trade_date"]) for r in connection.execute(
+            "SELECT DISTINCT trade_date FROM stock_pe_daily ORDER BY trade_date DESC LIMIT ?", (VALUATION_DAYS,)).fetchall()]
+        if not days:
+            return {}, None
+        rows = connection.execute(
+            f"SELECT trade_date, stock_code, market, pe, pbr, yield FROM stock_pe_daily WHERE trade_date IN ({','.join('?' for _ in days)})", days).fetchall()
+    newest: dict[str, str] = {}
+    for r in rows:
+        market, day = str(r["market"]), str(r["trade_date"])
+        if day > newest.get(market, ""):
+            newest[market] = day
+    out = {str(r["stock_code"]).strip().upper(): {"date": str(r["trade_date"]), "pe": r["pe"], "pbr": r["pbr"], "yield": r["yield"]}
+           for r in rows if str(r["trade_date"]) == newest[str(r["market"])]}
+    return out, max(newest.values())
+
+
 def latest_revenue(codes: list[str]) -> dict[str, dict[str, Any]]:
     if not codes:
         return {}

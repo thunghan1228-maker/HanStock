@@ -81,6 +81,32 @@ class FinancialsTests(unittest.TestCase):
         self.assertEqual([(s["label"], s["eps"], s["margin"]) for s in bank], [("26Q2", 3.1, None), ("26Q1", 3.0, None)])   # 金融業沒有營業收入，不算營益率
         self.assertEqual(module.eps4_map(), {"1815": {"eps4": 3.61, "latest": "2026Q2", "label": "26Q2"}})
 
+    def test_eps_summary(self) -> None:
+        """選股用的 EPS 摘要：最新有 EPS 的季、去年同季、近 4 季、近 8 季的高低。"""
+        def rows(pairs):
+            return [{"season": season, "label": season[2:], "eps": eps} for season, eps in pairs]
+
+        seasons = ["2026Q3", "2026Q2", "2026Q1", "2025Q4", "2025Q3", "2025Q2", "2025Q1", "2024Q4", "2024Q3"]
+        high = rows(zip(seasons, [3.0, 1.5, 1.0, 0.5, 2.9, 1.0, 1.0, 1.0, 9.9]))       # 第 9 季（24Q3）比較高但不在 8 季裡
+        self.assertEqual(module.eps_summary(high), {"epsQ": "2026Q3", "eps": 3.0, "epsLY": 2.9, "eps4": 6.0, "epsHi": 1})
+        low = rows(zip(seasons, [-0.5, 1.5, 1.0, 0.5, 2.9, 1.0, 1.0, 0.0]))
+        self.assertEqual(module.eps_summary(low), {"epsQ": "2026Q3", "eps": -0.5, "epsLY": 2.9, "eps4": 2.5, "epsHi": -1})
+        tie = rows(zip(seasons, [2.9, 1.5, 1.0, 0.5, 2.9, 1.0, 1.0, 1.0]))            # 平最高不算「創」新高
+        self.assertEqual(module.eps_summary(tie)["epsHi"], 0)
+        self.assertIsNone(module.eps_summary(rows(zip(seasons, [3.0, 1.5, 1.0, 0.5, 2.9, 1.0, 1.0])))["epsHi"])          # 只有 7 季
+        gap = rows(zip(["2026Q3", "2026Q2", "2026Q1", "2025Q4", "2025Q3", "2025Q2", "2025Q1", "2024Q3"], [3.0] + [1.0] * 7))
+        self.assertIsNone(module.eps_summary(gap)["epsHi"])                                                               # 8 季但中間缺 24Q4
+        self.assertIsNone(module.eps_summary(rows(zip(seasons, [3.0, 1.5, None, 0.5, 2.9, 1.0, 1.0, 1.0])))["epsHi"])     # 中間一季沒有 EPS
+        # 最新那季還沒有 EPS（只先公布營收的）：往回找第一個有 EPS 的季，去年同季、近 4 季都從那一季算
+        late = rows(zip(seasons, [None, 1.5, 1.0, 0.5, 2.9, 0.7, 1.0, 1.0, 1.0]))
+        self.assertEqual(module.eps_summary(late), {"epsQ": "2026Q2", "eps": 1.5, "epsLY": 0.7, "eps4": 5.9, "epsHi": 0})
+        short = rows([("2026Q3", 1.2), ("2026Q2", 1.0), ("2025Q4", 0.3)])              # 沒有去年同季、湊不滿連續 4 季
+        self.assertEqual(module.eps_summary(short), {"epsQ": "2026Q3", "eps": 1.2, "epsLY": None, "eps4": None, "epsHi": None})
+        for nothing in (None, [], rows([("2026Q3", None)])):
+            self.assertEqual(module.eps_summary(nothing), {"epsQ": None, "eps": None, "epsLY": None, "eps4": None, "epsHi": None})
+        self.load_all()
+        self.assertEqual(module.eps_summary(module.all_singles()["1815"]), {"epsQ": "2026Q2", "eps": 1.45, "epsLY": None, "eps4": 3.61, "epsHi": None})
+
     def test_gap_is_not_four_quarters(self) -> None:
         rows = [{"season": s, "label": s[2:], "eps": 1.0} for s in ("2026Q2", "2026Q1", "2025Q3", "2025Q2")]
         self.assertIsNone(module.eps4_of(rows))

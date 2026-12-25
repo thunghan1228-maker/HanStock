@@ -8,6 +8,8 @@
 - 月營收序列：觀測站營收彙總表 revenue_month（千元）優先，沒有的月份才用 FinMind 回補的 model_revenue、個股營收圖抓過的
   revenue_chart_cache（元）補。
 - 單季毛利率／營益率：季報彙總表 financials.all_singles()，最新一季跟去年同季。
+- 單季 EPS、去年同季、近 4 季 EPS、近 8 季高低：同一份季報（financials.eps_summary）；本益比、殖利率、股價淨值比：交易所每天公布的
+  stock_pe_daily（上市證交所、上櫃櫃買，各用自己最近一天；最外層 peDate＝比較新的那天）。選股頁「EPS・本益比」那一組用（2026-12-25）。
 - 收盤（未還原）、近 5 日平均成交值：日K bars_1d（成交量是「張」：收盤 × 張數 × 1000 ÷ 1 億＝億元）。
 - 離月線／年線、均線分數：黑龍表 heilong_daily（分割減資還原、除權息不還原的價，每檔自己最近 20／240 根；不足 240 根年線 → null），
   跟全站均線分數同一份。黑龍表要等收盤後日報（15:05 起）才有當天，日K上市 13:30 就有 → 日K比黑龍表剛好新一天時離月線／年線用當天收盤補算
@@ -40,7 +42,10 @@ BATCH = 400
 MARKET_LABEL = {"TSE": "上市", "OTC": "上櫃"}
 FIELDS = ["code", "name", "market", "industry", "group", "ym", "revYi", "yoy", "mom", "cumYoy", "y1", "y2", "y3",
           "streak", "turnYm", "gm", "gmLY", "om", "omLY", "close", "ma20Pct", "ma240Pct", "score2", "chip",
-          "revScore", "nextLowYi", "val5", "groupMedYoy", "maDate"]
+          "revScore", "nextLowYi", "val5", "groupMedYoy", "maDate",
+          # 2026-12-25 使用者：選股頁要能勾 EPS、本益比——最新一季（epsQ）的單季 EPS、去年同季、近 4 季合計、
+          # 近 8 季的高低（epsHi：1 最高／-1 最低／0）、交易所公布的本益比、殖利率 %、股價淨值比（日期在最外層 peDate）。只加在最後面，舊的前端照欄名讀不受影響。
+          "epsQ", "eps", "epsLY", "eps4", "epsHi", "pe", "dy", "pbr"]
 CARD_FIELDS = ["ym", "revYi", "yoy", "y3", "mom", "cumYoy", "streak", "turnYm", "nextLow", "gm", "gmLY", "om", "omLY",
                "season", "seasonLY", "close", "closeDate", "ma20Pct", "ma240Pct", "score2", "chip", "val5", "revScore",
                "revParts", "group", "industry", "note", "groupMedYoy", "groupN", "maDate"]
@@ -268,11 +273,23 @@ def _ma_on_price_day(t: dict[str, Any], p: dict[str, Any], dates: list[str], eve
     return ma20, ma240, price_date
 
 
+def _load_valuation() -> tuple[dict[str, dict[str, Any]], str | None]:
+    """交易所公布的本益比、殖利率、股價淨值比（每檔自己市場最近一天）；那張表讀不到就整份當沒有，不要拖垮營收名單。"""
+    try:
+        from fundamentals_daily import latest_valuation
+
+        return latest_valuation()
+    except Exception:  # noqa: BLE001
+        logger.warning("本益比那張表讀不到，營收名單的本益比、殖利率、淨值比先空著", exc_info=True)
+        return {}, None
+
+
 def _attach_details(records: dict[str, dict[str, Any]], codes: list[str] | None) -> dict[str, str | None]:
-    """單季利益率、收盤、成交值、均線、籌碼、營收分數；codes=None＝全市場一次查。回各資料的日期。"""
-    from financials import all_singles
+    """單季利益率、EPS、本益比、收盤、成交值、均線、籌碼、營收分數；codes=None＝全市場一次查。回各資料的日期。"""
+    from financials import all_singles, eps_summary
 
     singles = all_singles()
+    valuation, pe_day = _load_valuation()
     from daily_bars_store import recent_bar_dates
 
     tech = load_tech(codes)
@@ -294,12 +311,15 @@ def _attach_details(records: dict[str, dict[str, Any]], codes: list[str] | None)
         t, p = tech.get(code, {}), prices.get(code, {})
         score, parts = rm.rev_score({"y3": rec["y3list"], "prev3": rec["prev3"], "streak": rec["streak"], "cumYoy": rec["cumYoy"]}, margins)
         rec.update(margins)
+        rec.update(eps_summary(singles.get(code)))
+        v = valuation.get(code) or {}
+        rec.update({"pe": v.get("pe"), "dy": v.get("yield"), "pbr": v.get("pbr")})
         ma20, ma240, ma_date = _ma_on_price_day(t, p, bar_dates, events, code)
         rec.update({"close": p.get("close"), "closeDate": p.get("date"), "val5": p.get("val5"),
                     "ma20Pct": ma20, "ma240Pct": ma240, "maDate": ma_date, "score2": t.get("score2"),
                     "chip": chip.get(code), "revScore": score, "revParts": parts})
     return {"price": max((p["date"] for p in prices.values()), default=None), "tech": max((t["date"] for t in tech.values() if t["date"]), default=None),
-            "chip": chip_day}
+            "chip": chip_day, "pe": pe_day}
 
 
 def _sort_key(rec: dict[str, Any]) -> tuple:
@@ -322,13 +342,13 @@ def build() -> dict[str, Any]:
     return {
         "status": "ok", "asOf": datetime.now(TW_TZ).isoformat(timespec="minutes"), "latestYm": latest, "months": _months(),
         "fields": FIELDS, "rows": [[rec.get(f) for f in FIELDS] for rec in ordered], "count": len(ordered),
-        "priceDate": dates["price"], "techDate": dates["tech"], "chipDate": dates["chip"],
+        "priceDate": dates["price"], "techDate": dates["tech"], "chipDate": dates["chip"], "peDate": dates["pe"],
     }
 
 
 def _data_key() -> tuple:
     """資料變了才重算：營收（筆數、最新月份、最新公布、最後一次抓鏡像）、FinMind 回補筆數、個股營收圖抓過的 FinMind、季報、
-    黑龍表、健檢、日K的最新日期。
+    黑龍表、健檢、日K、本益比的最新日期。
     2026-12-17：個股營收圖（revenue_chart_cache）也要算進來——有人點開營收卡新抓了 FinMind，卡片馬上用新序列，名單也要跟著重算，
     不然最多 10 分鐘兩邊的連續成長、年增對不上。"""
     import revenue_rank
@@ -340,9 +360,12 @@ def _data_key() -> tuple:
         for sql in ("SELECT COUNT(*), MAX(ym), MAX(first_seen) FROM revenue_month", "SELECT COUNT(*), MAX(ym) FROM model_revenue",
                     "SELECT COUNT(*), MAX(fetched_at) FROM revenue_chart_cache",
                     "SELECT COUNT(*), MAX(updated_at) FROM fin_season_cum", "SELECT MAX(trade_date) FROM heilong_daily",
-                    "SELECT MAX(trade_date) FROM checkup_daily"):
+                    "SELECT MAX(trade_date) FROM checkup_daily",
+                    # 本益比：最新那天的日期＋那天幾筆（上市、上櫃前後腳到：筆數會變）；都走主鍵，不掃整張表
+                    "SELECT COUNT(*), MAX(trade_date) FROM stock_pe_daily WHERE trade_date = (SELECT MAX(trade_date) FROM stock_pe_daily)"):
             try:
-                key.append(tuple(connection.execute(sql).fetchone()))
+                row = tuple(connection.execute(sql).fetchone())
+                key.append(row if any(row) else None)   # 空表跟還沒建表當成一樣（本益比那張表第一次讀才建：不要因為「建了空表」多重算一次）
             except sqlite3.OperationalError:   # 表還沒建
                 key.append(None)
     key.append(tuple(recent_bar_dates(1)))
