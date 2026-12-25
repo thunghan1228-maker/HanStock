@@ -100,9 +100,9 @@ def _code_lock(code: str) -> threading.Lock:
 
 
 def _is_settled(now_ms: int) -> bool:
-    """13:35 收盤後 kbars 對「今天」已經穩定；跟 kline_signal_backfill_collector 的門檻一致。"""
+    """13:35 收盤後 kbars 對「今天」已經穩定；跟 kline_signal_backfill_collector 的門檻一致。週末、休市日沒有「今天」，整天都算。"""
     now_local = datetime.fromtimestamp(now_ms / 1000, TW_TZ)
-    return (now_local.hour, now_local.minute) >= (13, 35)
+    return not is_trading_day(now_local) or (now_local.hour, now_local.minute) >= (13, 35)
 
 
 def _cached(code: str, trade_date: str, start_date: str, now_mono: float, now_ms: Optional[int] = None) -> Optional[_History5mEntry]:

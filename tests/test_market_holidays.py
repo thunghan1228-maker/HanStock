@@ -13,6 +13,7 @@ import futures_bar_bootstrap as fut
 import futures_chips
 import gap_vwap_backfill_collector as gap
 import history_sources
+import homework_snapshots
 import intraday_kline_signals as kline
 import kline_signal_backfill_collector as correction
 import main_force_backfill_jobs as jobs
@@ -20,6 +21,7 @@ import main_force_flip_backfill_collector as flip
 import stock_bar_bootstrap as boot
 import stock_futures_service
 import stock_futures_snapshot_policy as policy
+import stock_history_service
 import trend_high
 
 TW = timezone(timedelta(hours=8))
@@ -63,6 +65,12 @@ class HolidayTests(unittest.TestCase):
                     return {"status": "ok", "tradeDate": None, "lastBarTs": None, "tracked": 0, "items": []}
             self.assertEqual(kline.k12_snapshot_with_backup(Empty()), {**thursday, "restored": True})
 
+            class Holiday:                                                                 # 休市日手動重算過：引擎停在休市日、名單是空的
+                def k12_snapshot(self):
+                    return {"status": "ok", "tradeDate": "2026-12-25", "lastBarTs": None, "tracked": 246, "items": []}
+            self.assertEqual(kline.k12_snapshot_with_backup(Holiday()), {**thursday, "restored": True})
+        self.assertEqual(kline.start_kline_signal_backfill_today("2026-12-25"), {"started": False, "reason": "not_trading_day"})
+
     def test_backfills_go_to_the_real_trading_day(self):
         for module in (flip, gap):
             with patch.object(module, "backfill_done", return_value=False):
@@ -73,6 +81,12 @@ class HolidayTests(unittest.TestCase):
         self.assertEqual(jobs._recent_trading_days(3, at(28, 15).timestamp()), ["2026-12-24", "2026-12-23", "2026-12-22"])
         self.assertEqual(history_sources.finmind_request_days("2026-12-23", "2026-12-28", 9), ["2026-12-23", "2026-12-24", "2026-12-28"])
         self.assertEqual((history_sources._is_market_day("2026-12-25"), history_sources._is_market_day("2026-12-24")), (False, True))
+
+    def test_history_cache_and_homework_records(self):
+        self.assertTrue(stock_history_service._is_settled(ms(at(25, 10))))                      # 休市日早上抓的整天都能用，13:35 不用再抓一次
+        self.assertFalse(stock_history_service._is_settled(ms(at(24, 10))))
+        with self.assertRaisesRegex(ValueError, "休市"):
+            homework_snapshots.save_snapshot({"date": "2026-12-25", "slot": "10:00"}, now=at(25, 10))
 
     def test_charts_show_the_last_session(self):
         self.assertEqual(boot._latest_weekday_trade_date(ms(at(25, 10))), "2026-12-24")
