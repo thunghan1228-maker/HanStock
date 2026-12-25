@@ -39,6 +39,7 @@ from market_data_hub import (
 from history_cache import HistoryCache
 from history_quota import history_quota
 from shioaji_contracts import resolve_stock_contract
+from trading_days import is_trading_day
 
 logger = logging.getLogger("hanstock.stock_bar_bootstrap")
 
@@ -63,9 +64,9 @@ def _trade_date_ms(trade_date: str, hour: int, minute: int) -> int:
 
 
 def _latest_weekday_trade_date(now_ms: int) -> str:
-    """週末改抓前一個交易日，避免 Shioaji 查到當日空資料。"""
+    """週末、休市日改抓前一個交易日，避免 Shioaji 查到當日空資料。"""
     trade_day = datetime.fromtimestamp(now_ms / 1000, TW_TZ)
-    while trade_day.weekday() >= 5:
+    while not is_trading_day(trade_day):
         trade_day -= timedelta(days=1)
     return trade_day.strftime("%Y-%m-%d")
 
@@ -473,7 +474,7 @@ def _merge_bars(
 def _in_live_stock_session(now_ms: int) -> bool:
     """台股盤中（09:00～13:35，多留 5 分鐘讓最後一根收完）。"""
     moment = datetime.fromtimestamp(now_ms / 1000, TW_TZ)
-    if moment.weekday() >= 5:
+    if not is_trading_day(moment):
         return False
     minute = moment.hour * 60 + moment.minute
     return 9 * 60 <= minute <= 13 * 60 + 35
@@ -769,7 +770,7 @@ def repair_recent_stock_bars_once(
     now_monotonic = monotonic_fn()
     local_now = datetime.fromtimestamp(now_value / 1000, TW_TZ)
     minute = local_now.hour * 60 + local_now.minute
-    active = local_now.weekday() < 5 and 8 * 60 + 45 <= minute < 14 * 60 + 35
+    active = is_trading_day(local_now) and 8 * 60 + 45 <= minute < 14 * 60 + 35
     with _cache_lock:
         expired = [
             code for code, seen_at in _repair_targets.items()

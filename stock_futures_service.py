@@ -27,6 +27,7 @@ from typing import Any, Callable, Iterable, Literal, Optional
 import shioaji as sj
 
 from quote_features import STOCK_FUTURES_DISABLED_MESSAGE, stock_futures_enabled
+from trading_days import is_trading_day
 
 logger = logging.getLogger("hanstock.stock_futures")
 TW_TZ = timezone(timedelta(hours=8))
@@ -151,7 +152,7 @@ def _snapshot_datetime(snapshot: Any) -> datetime:
 
 def is_stock_futures_day_session(now: Optional[datetime] = None) -> bool:
     current = (now or datetime.now(TW_TZ)).astimezone(TW_TZ)
-    if current.weekday() >= 5:
+    if not is_trading_day(current):
         return False
     clock = current.time().replace(tzinfo=None)
     return dt_time(8, 45) <= clock <= dt_time(13, 45)

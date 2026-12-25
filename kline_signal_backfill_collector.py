@@ -18,6 +18,7 @@ from datetime import datetime, timedelta, timezone
 
 from intraday_kline_signals import kline_signal_backfill_status, start_kline_signal_backfill_today
 from intraday_signal_store import prune_old_signals
+from trading_days import is_trading_day
 
 logger = logging.getLogger("hanstock.kline_signal_backfill_collector")
 TW_TZ = timezone(timedelta(hours=8))
@@ -32,8 +33,8 @@ def collect_once() -> dict:
     global _last_backfilled_date
     now = datetime.now(TW_TZ)
     trade_date_str = now.strftime("%Y-%m-%d")
-    if now.weekday() >= 5:
-        return {"skipped": "weekend", "tradeDate": trade_date_str}
+    if not is_trading_day(now):   # 休市日也不跑：沒有任何成交，重算只會把 12空 名單洗成空的，還白花永豐歷史額度（2026-12-25）
+        return {"skipped": "not_trading_day", "tradeDate": trade_date_str}
     if (now.hour, now.minute) < (SETTLE_HOUR, SETTLE_MINUTE):
         return {"skipped": "before_settlement", "tradeDate": trade_date_str}
     if _last_backfilled_date == trade_date_str:

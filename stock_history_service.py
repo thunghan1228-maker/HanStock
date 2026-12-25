@@ -26,6 +26,7 @@ from stock_bars_5m_store import (
     merge_fallback_bar,
 )
 from history_sources import fetch_minute_bars_chain, stock_market
+from trading_days import is_trading_day
 
 logger = logging.getLogger("hanstock.stock_history_service")
 
@@ -378,9 +379,9 @@ def _today_gap_bars(
 ) -> Optional[_TodayGapEntry]:
     """live_first_ts＝Hub 今天第一根的 bar-start ts；None 代表 Hub 今天完全沒有這檔的資料。
     fetch=False（同一檔的多日歷史正被另一個請求抓著）時只回已快取的，不再多打一次 kbars。
-    回 None 代表不需要補：還沒開盤／已收盤（多日歷史自己就含今天）／週末／Hub 從開盤就有。"""
+    回 None 代表不需要補：還沒開盤／已收盤（多日歷史自己就含今天）／週末、休市日／Hub 從開盤就有。"""
     now_dt = datetime.fromtimestamp(now_ms / 1000, TW_TZ)
-    if now_dt.strftime("%Y-%m-%d") != trade_date or now_dt.weekday() >= 5:
+    if now_dt.strftime("%Y-%m-%d") != trade_date or not is_trading_day(now_dt):
         return None
     open_ms = _session_open_ms(trade_date)
     if now_ms < open_ms + GAP_MIN_MINUTES_AFTER_OPEN * 60_000:

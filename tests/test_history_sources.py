@@ -191,12 +191,12 @@ class ChainTests(unittest.TestCase):
         def fetcher(url, params):
             if url.startswith(module.FINMIND_DATA_URL):
                 return {"status": 200, "data": [
-                    {"date": "2026-09-25", "minute": "09:01:00", "open": 100, "max": 101, "min": 99, "close": 100.5, "volume": 1000},
+                    {"date": "2026-09-18", "minute": "09:01:00", "open": 100, "max": 101, "min": 99, "close": 100.5, "volume": 1000},
                 ]}
             raise AssertionError("週末沒有交易，不該再打 Yahoo")
 
         with patch.dict(os.environ, {"FINMIND_TOKEN": "dummy"}), patch.object(module, "FINMIND_MINUTE_VOLUME_UNIT", "lots"):
-            bars, source = fetch_minute_bars_chain("2330", "2026-09-25", "2026-09-26", market="TSE", fetcher=fetcher)
+            bars, source = fetch_minute_bars_chain("2330", "2026-09-18", "2026-09-19", market="TSE", fetcher=fetcher)
 
         self.assertEqual(source, "finmind")
         self.assertEqual(len(bars), 1)

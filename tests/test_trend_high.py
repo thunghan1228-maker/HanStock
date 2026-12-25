@@ -105,7 +105,7 @@ class TrendHighTest(unittest.TestCase):
         # 明天除息（因子 0.9）：今天的值不動，隔天盤中用的 hi239／b239 先乘；更後面的除息不算
         cs = [10.0 + i * 0.01 for i in range(260)]
         panel = make_panel(self.dates, {"1101": cs})
-        tomorrow = trend_high._next_weekday(self.dates[-1])
+        tomorrow = trend_high.next_trading_day(self.dates[-1]).isoformat()
         out = trend_high.compute(panel, dividends={"1101": [(tomorrow, 0.9), ("2099-01-01", 0.5)]})["rows"][0]
         self.assertEqual(out["hi240"], round(cs[-1], 2))
         self.assertEqual(out["hi239"], round(cs[-1] * 0.9, 2))

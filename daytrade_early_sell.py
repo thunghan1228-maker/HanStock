@@ -22,6 +22,7 @@ from stock_bar_bootstrap import (
     _resolve_stock_contract,
     _shioaji_tick_to_ms,
 )
+from trading_days import is_trading_day
 
 
 SIGNAL_KIND = "daytradeEarlySell50"
@@ -337,7 +338,7 @@ def prepare_subscriptions(service: Any, now: datetime | None = None) -> dict[str
     minute = _minute_of_day(current)
     previous_date, candidates = monitored_candidates()
     candidates = _filter_trade_eligible(service, candidates, current.strftime("%Y-%m-%d"))
-    if current.weekday() >= 5 or not (PREPARE_START_MINUTE <= minute <= WINDOW_END_MINUTE):
+    if not is_trading_day(current) or not (PREPARE_START_MINUTE <= minute <= WINDOW_END_MINUTE):
         return {"prepared": False, "previousTradeDate": previous_date, "monitoredCount": len(candidates)}
     codes = [str(row.get("ticker") or "").strip().upper() for row in candidates]
     codes = [code for code in dict.fromkeys(codes) if code]
@@ -368,7 +369,7 @@ def collect_early_sell_signals(
         for row in raw_candidates
         if str(row.get("ticker") or "").strip().upper() not in eligible_tickers
     })
-    in_window = current.weekday() < 5 and WINDOW_START_MINUTE <= minute <= WINDOW_END_MINUTE
+    in_window = is_trading_day(current) and WINDOW_START_MINUTE <= minute <= WINDOW_END_MINUTE
     if not in_window:
         return {
             **prepared,

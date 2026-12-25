@@ -29,6 +29,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable
 
 from database import get_connection, initialize_database
+from trading_days import is_trading_day
 
 logger = logging.getLogger(__name__)
 TW_TZ = timezone(timedelta(hours=8))
@@ -363,10 +364,10 @@ def payload(*, now: datetime | None = None) -> dict[str, Any]:
 
 
 def due(now: datetime, last_fetch: str | None) -> bool:
-    """平日 15:40、17:40、20:40 各抓一次（過了哪一個時段、上次抓的時間還在那之前就抓）；剛啟動沒抓過也先抓一次。"""
+    """交易日 15:40、17:40、20:40 各抓一次（過了哪一個時段、上次抓的時間還在那之前就抓）；剛啟動沒抓過也先抓一次。"""
     if last_fetch is None:
         return True
-    if now.weekday() >= 5:
+    if not is_trading_day(now):
         return False
     passed = [f"{h:02d}:{m:02d}" for h, m in UPDATE_SLOTS if (now.hour, now.minute) >= (h, m)]
     if not passed:

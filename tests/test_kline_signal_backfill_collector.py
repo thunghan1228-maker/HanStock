@@ -23,7 +23,7 @@ class KlineSignalBackfillCollectorTests(unittest.TestCase):
         with patch.object(collector, "datetime") as mock_dt:
             mock_dt.now.return_value = saturday
             result = collector.collect_once()
-        self.assertEqual(result["skipped"], "weekend")
+        self.assertEqual(result["skipped"], "not_trading_day")
         self.mock_prune.assert_not_called()
 
     def test_skips_before_settlement(self):

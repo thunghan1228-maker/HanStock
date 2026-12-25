@@ -8,6 +8,7 @@ import time
 from datetime import datetime, timedelta, timezone
 
 from database import get_connection
+from trading_days import is_trading_day
 
 TW_TZ = timezone(timedelta(hours=8))
 
@@ -109,12 +110,12 @@ def queue_backfill_for_codes(codes, dates, *, now=None):
     return len(rows)
 
 
-def _recent_weekdays(days, now):
+def _recent_trading_days(days, now):
     today = datetime.fromtimestamp(now, TW_TZ).date()
     dates: list[str] = []
     cursor = today - timedelta(days=1)
     while len(dates) < days:
-        if cursor.weekday() < 5:
+        if is_trading_day(cursor):
             dates.append(cursor.isoformat())
         cursor -= timedelta(days=1)
     return dates
@@ -134,7 +135,7 @@ def queue_backfill_for_all_group_stocks(days=3, *, now=None):
         code for name, members in stock_groups.STOCK_GROUPS.items() if name not in stock_groups.SPECIAL_GROUP_NAMES
         for code, _name in members
     })
-    dates = _recent_weekdays(days, now)
+    dates = _recent_trading_days(days, now)
     attempted = queue_backfill_for_codes(codes, dates, now=now)
     return {"stockCount": len(codes), "dates": dates, "attempted": attempted}
 
@@ -143,7 +144,7 @@ def prune_pending_backfill_jobs(days=3, *, now=None):
     """刪掉比最近days個平日還舊、還沒完成的回補工作（之前排的30天批次留下一萬多筆
     pending，每天都會繼續吃Shioaji逐筆額度）；已完成的紀錄不動。回傳刪除筆數。"""
     now = time.time() if now is None else now
-    cutoff = min(_recent_weekdays(days, now))
+    cutoff = min(_recent_trading_days(days, now))
     with get_connection() as connection:
         _schema(connection)
         cursor = connection.execute(

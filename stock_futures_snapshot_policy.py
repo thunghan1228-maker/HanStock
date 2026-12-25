@@ -16,6 +16,7 @@ from datetime import datetime, time as dt_time, timedelta, timezone
 from typing import Any, Optional
 
 import stock_futures_service as service
+from trading_days import is_trading_day
 
 TW_TZ = timezone(timedelta(hours=8))
 UTC = timezone.utc
@@ -23,7 +24,7 @@ UTC = timezone.utc
 
 def _in_stock_futures_session(dt: datetime) -> bool:
     local = dt.astimezone(TW_TZ)
-    if local.weekday() >= 5:
+    if not is_trading_day(local):
         return False
     clock = local.time().replace(tzinfo=None)
     return dt_time(8, 45) <= clock <= dt_time(13, 45)
@@ -53,9 +54,9 @@ def _recent_session_fallback(now: Optional[datetime] = None) -> datetime:
     current = (now or datetime.now(TW_TZ)).astimezone(TW_TZ)
     candidate = current
     clock = current.time().replace(tzinfo=None)
-    if current.weekday() >= 5 or clock < dt_time(8, 45):
+    if not is_trading_day(current) or clock < dt_time(8, 45):
         candidate = current - timedelta(days=1)
-    while candidate.weekday() >= 5:
+    while not is_trading_day(candidate):
         candidate -= timedelta(days=1)
     return candidate.replace(hour=13, minute=45, second=0, microsecond=0)
 

@@ -37,6 +37,7 @@ from stock_bars_5m_store import (
     save_stock_bars_5m_many,
 )
 from stock_groups import SPECIAL_GROUP_NAMES, STOCK_GROUPS, tick_scan_codes
+from trading_days import is_trading_day
 
 logger = logging.getLogger("hanstock.intraday_kline_signals")
 
@@ -348,7 +349,7 @@ def save_k12_snapshot(snapshot: dict[str, Any]) -> bool:
     import json
 
     trade_date = snapshot.get("tradeDate")
-    if not trade_date or not snapshot.get("tracked"):
+    if not trade_date or not snapshot.get("tracked") or not is_trading_day(trade_date):
         return False
     sig = (trade_date, snapshot.get("lastBarTs"), tuple((x["code"], x.get("high1"), x.get("high2")) for x in snapshot.get("items", [])))
     with _k12_save_lock:
@@ -374,14 +375,14 @@ def save_k12_snapshot(snapshot: dict[str, Any]) -> bool:
 
 
 def load_k12_snapshot() -> dict[str, Any] | None:
-    """最後一份備份（最新交易日）；沒有就 None。"""
+    """最後一份備份（最新交易日）；沒有就 None。休市日存到的（2026-12-25 那份是空的）不算。"""
     import json
 
     try:
         with get_connection() as connection:
             _k12_schema(connection)
-            row = connection.execute("SELECT payload FROM kill12_snapshot ORDER BY trade_date DESC LIMIT 1").fetchone()
-        return json.loads(row["payload"]) if row else None
+            rows = connection.execute("SELECT trade_date, payload FROM kill12_snapshot ORDER BY trade_date DESC LIMIT 15").fetchall()
+        return next((json.loads(r["payload"]) for r in rows if is_trading_day(r["trade_date"])), None)
     except Exception:  # noqa: BLE001
         logger.warning("讀 12空名單備份失敗", exc_info=True)
         return None
