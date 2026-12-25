@@ -500,11 +500,13 @@ class MarketEligibilityTests(unittest.TestCase):
 
             def info(self, base):
                 calls["info"].append(base.code)
+                today = module._today()      # 資料日期是今天的（不是今天的會被當成舊資料重讀，另外有測試）
                 if base.code == "9903":      # 停資、停券、只能先買後賣
-                    return SimpleNamespace(day_trade="OnlyBuy", margin_loan_ratio=0, short_margin_ratio=0.9, short_selling_suspended=True)
+                    return SimpleNamespace(day_trade="OnlyBuy", margin_loan_ratio=0, short_margin_ratio=0.9, short_selling_suspended=True,
+                                           update_date=today)
                 if base.code == "9904":      # 這一檔券商沒有資料
                     return None
-                return SimpleNamespace(day_trade="Yes", margin_loan_ratio=0.6, short_margin_ratio=0.9)
+                return SimpleNamespace(day_trade="Yes", margin_loan_ratio=0.6, short_margin_ratio=0.9, update_date=today)
 
         def credit_enquires(batch, timeout=None):
             calls["credit"].append([c.code for c in batch])
@@ -550,6 +552,124 @@ class MarketEligibilityTests(unittest.TestCase):
         self.assertEqual(calls["info"], ["9902"])                    # 族群那一檔已經有了，不重查
         self.assertEqual(calls["credit"], [["9901"]])                # 也沒有多查信用額度
         self.assertEqual((status["known"], status["tried"]), (2, 1))
+
+    def test_stops_when_only_the_contract_info_path_is_disabled(self):
+        """複查：個股資訊那一條被停用時不可以改走完整合約（融資融券是用餘額猜的，全市場這些沒有信用額度查詢蓋過去）。"""
+        from types import SimpleNamespace
+        calls = {"info": [], "credit": []}
+        service = self._service(calls)
+        full = SimpleNamespace(code="9901", day_trade="Yes", margin_trading_balance=0, short_selling_balance=0, exchange="TSE",
+                               category="24", name="測試", symbol="TSE9901", limit_up=1.0, limit_down=1.0, reference=1.0)
+        module._reset_paths()
+        module._path("info")["enabled"] = False                      # stocks 那一條還開著
+        with patch.object(module, "full_stock_contract", lambda api, code: full), \
+                patch.object(module, "is_full_contract", lambda contract: contract is full):
+            status = module.warm_market_eligibility(["9901", "9902"], service=service)
+        self.assertEqual((status["tried"], status["resolved"]), (0, 0))
+        self.assertIn("停用", status["error"])
+        self.assertIsNone(module.peek_trading_eligibility("9901"))   # 沒有被餘額猜的結果填進去
+
+    def test_yesterdays_rows_are_read_again_but_not_too_often(self):
+        """複查：過半夜後用券商前一個交易日的資料填滿就整天不再讀——資料日期不是今天的要隔一段時間重讀。"""
+        from types import SimpleNamespace
+        today = module._today()
+        state = {"date": "2020-01-02", "short": 0.9, "reads": []}
+
+        class Contracts:
+            def get(self, code):
+                return SimpleNamespace(code=code)
+
+            def info(self, base):
+                state["reads"].append(base.code)
+                return SimpleNamespace(day_trade="Yes", margin_loan_ratio=0.6, short_margin_ratio=state["short"], update_date=state["date"])
+
+        service = SimpleNamespace(api=SimpleNamespace(contracts=Contracts()))
+        module.warm_market_eligibility(["9901", "9902"], service=service)
+        self.assertEqual(state["reads"], ["9901", "9902"])
+        again = module.warm_market_eligibility(["9901", "9902"], service=service)   # 資料是舊日期：這一輪剩下的名額拿來重讀
+        self.assertEqual((state["reads"], again["refreshed"], again["resolved"]), (["9901", "9902"] * 2, 2, 0))
+        module.warm_market_eligibility(["9901", "9902"], service=service)           # 剛重讀過：隔 MARKET_REFRESH_SECONDS 才再讀
+        self.assertEqual(len(state["reads"]), 4)
+        state.update({"date": today, "short": 0})                                   # 券商換成今天的資料：今天停券
+        module._market_reread.clear()
+        module.warm_market_eligibility(["9901", "9902"], service=service)
+        entry = module.peek_trading_eligibility("9901")
+        self.assertEqual((entry["shortable"], entry["infoDate"]), (False, today))
+        module._market_reread.clear()
+        module.warm_market_eligibility(["9901", "9902"], service=service)           # 已經是今天的：不再重讀
+        self.assertEqual(len(state["reads"]), 6)
+
+    def test_a_reread_that_gets_no_contract_info_keeps_the_good_row(self):
+        from types import SimpleNamespace
+        state = {"none": False}
+
+        class Contracts:
+            def get(self, code):
+                return SimpleNamespace(code=code)
+
+            def info(self, base):
+                return None if state["none"] else SimpleNamespace(day_trade="Yes", margin_loan_ratio=0.6, short_margin_ratio=0.9, update_date="2020-01-02")
+
+        service = SimpleNamespace(api=SimpleNamespace(contracts=Contracts()))
+        module.warm_market_eligibility(["9901"], service=service)
+        state["none"] = True
+        status = module.warm_market_eligibility(["9901"], service=service)
+        entry = module.peek_trading_eligibility("9901")
+        self.assertEqual((status["refreshed"], entry["marginable"], entry["dayTrade"], entry["source"]), (1, True, "yes", "info"))
+
+    def test_credit_rows_not_asked_this_round_are_dropped(self):
+        """複查：前幾天上過名單的代號，信用額度的舊結果不能留著蓋掉當天的個股資訊。"""
+        from types import SimpleNamespace
+
+        class Contracts:
+            def get(self, code):
+                return SimpleNamespace(code=code)
+
+            def info(self, base):
+                return SimpleNamespace(day_trade="Yes", margin_loan_ratio=0.6, short_margin_ratio=0.9)
+
+        def credit_enquires(batch, timeout=None):
+            return [SimpleNamespace(stock_id=c.code, margin_loan_ratio=0.6, margin_unit=1, short_margin_ratio=0, short_unit=0) for c in batch]
+
+        service = SimpleNamespace(api=SimpleNamespace(contracts=Contracts(), credit_enquires=credit_enquires))
+        module.refresh_credit_flags(["9901", "9903"], service=service, force=True)
+        self.assertEqual(sorted(module._credit_cache), ["9901", "9903"])
+        module.refresh_credit_flags(["9901"], service=service, force=True)           # 9903 今天不在名單裡了
+        self.assertEqual(sorted(module._credit_cache), ["9901"])
+        module.warm_market_eligibility(["9903"], service=service)
+        entry = module.peek_trading_eligibility("9903")
+        self.assertEqual((entry["shortable"], entry["source"]), (True, "info"))      # 看當天的個股資訊，不是幾天前的信用資料
+
+    def test_margin_shortable_is_kept_and_only_trusted_when_it_matches_credit(self):
+        """複查：正式環境的個股資訊沒有 short_selling_suspended，券商給的是 margin_shortable；它沒填時可能就是 False，要對過信用額度才用。"""
+        from types import SimpleNamespace
+        state = {"flag_for_group": True}
+
+        class Contracts:
+            def get(self, code):
+                return SimpleNamespace(code=code)
+
+            def info(self, base):
+                group = base.code.startswith("98")
+                return SimpleNamespace(day_trade="Yes", margin_loan_ratio=0.6, short_margin_ratio=0.9,
+                                       margin_shortable=state["flag_for_group"] if group else False)
+
+        def credit_enquires(batch, timeout=None):
+            return [SimpleNamespace(stock_id=c.code, margin_loan_ratio=0.6, margin_unit=1, short_margin_ratio=0.9, short_unit=1) for c in batch]
+
+        service = SimpleNamespace(api=SimpleNamespace(contracts=Contracts(), credit_enquires=credit_enquires))
+        group = ["98%02d" % i for i in range(60)]
+        with patch.object(module, "refresh_futures_kinds", lambda **k: None):
+            module.warm_trading_eligibility(group, service=service)
+        module.warm_market_eligibility(group + ["9901"], service=service)
+        self.assertIs(module.peek_trading_eligibility("9901")["marginShortable"], False)
+        self.assertIs(module.peek_trading_eligibility("9901")["shortable"], True)   # 快取裡照融券成數；要不要改成停券由端點看規則
+        self.assertEqual(module.market_short_rule(), {"samples": 60, "agree": 60, "use": True})
+        module.clear_trading_eligibility_cache()
+        state["flag_for_group"] = False                                              # 欄位其實沒填（全部都是 False）：跟信用額度對不上
+        with patch.object(module, "refresh_futures_kinds", lambda **k: None):
+            module.warm_trading_eligibility(group, service=service)
+        self.assertEqual(module.market_short_rule(), {"samples": 60, "agree": 0, "use": False})
 
     def test_stops_when_contract_info_path_is_disabled(self):
         calls = {"info": [], "credit": []}

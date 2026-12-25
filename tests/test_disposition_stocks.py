@@ -282,6 +282,36 @@ class StockFlagsEndpointTests(unittest.TestCase):
         self.assertEqual(data["infoDate"], "2026-12-24")
         self.assertEqual(data["warmer"]["resolved"], 3)
 
+    def test_market_flags_use_margin_shortable_only_when_it_matches_credit_and_skip_guessed_rows(self) -> None:
+        """2026-12-26 複查：停券多看個股資訊的 margin_shortable（對過信用額度才用）；只有用餘額猜的來源不標融資融券。"""
+        import stock_trading_eligibility as eligibility_module
+
+        def row(**extra):
+            base = {"marginable": True, "shortable": True, "dayTradeEligible": True, "dayTrade": "yes", "source": "info",
+                    "dispositionLevel": 0, "infoDate": "2026-12-24"}
+            base.update(extra)
+            return base
+
+        cache = {"9901": row(marginShortable=False), "9902": row(marginShortable=True),
+                 "9903": row(source="stocks", marginable=False, shortable=False),
+                 "9904": row(source="info+credit", marginShortable=False)}           # 有信用額度的：券商說了算，不改
+        module._map = {}
+        for use in (True, False):
+            eligibility_module.clear_trading_eligibility_cache()
+            eligibility_module._cache.update({k: dict(v) for k, v in cache.items()})
+            eligibility_module._cache_day = eligibility_module._today()
+            with patch.object(persistent_app, "start_trading_eligibility_warmer", lambda *a, **k: False), \
+                    patch.object(persistent_app, "_market_stock_codes", lambda: ["9901", "9902", "9903", "9904"]), \
+                    patch.object(persistent_app, "_group_stock_codes", lambda: []), \
+                    patch.object(eligibility_module, "market_short_rule", lambda use=use: {"samples": 60, "agree": 60 if use else 0, "use": use}):
+                data = self.client.get("/api/hub/stock-flags/market").json()
+            self.assertEqual(data["rows"]["9901"][:3], [1, 0 if use else 1, "yes"])   # 對得上才把「不能融券賣出」當停券
+            self.assertEqual(data["rows"]["9902"][:3], [1, 1, "yes"])
+            self.assertEqual(data["rows"]["9903"][:3], [None, None, "yes"])           # 餘額猜的：融資融券不標，當沖照標
+            self.assertEqual(data["rows"]["9904"][:3], [1, 1, "yes"])
+            self.assertEqual(data["shortRule"]["use"], use)
+        eligibility_module.clear_trading_eligibility_cache()
+
     def test_market_codes_list_is_cached_and_survives_a_read_failure(self) -> None:
         import grail_radar
 

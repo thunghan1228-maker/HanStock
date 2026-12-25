@@ -70,7 +70,7 @@ _POPULATED_DAY_TRADE = {"yes", "onlybuy", "no"}
 _DAY_TRADE_ELIGIBLE = {"yes", "onlybuy"}
 INFO_FIELDS = (
     "day_trade", "margin_loan_ratio", "short_margin_ratio", "margin_trading_balance", "short_selling_balance",
-    "trading_suspended", "short_selling_suspended", "disposition_level", "attention_flag", "update_date",
+    "trading_suspended", "short_selling_suspended", "margin_shortable", "disposition_level", "attention_flag", "update_date",
 )
 
 
@@ -425,6 +425,11 @@ def _fields_from_info(info: Any) -> dict[str, Any]:
     short_suspended = _bool_or_none(_read(info, "short_selling_suspended", mapping))
     if short_suspended is not None:
         fields["shortSellingSuspended"] = short_suspended
+    # 2026-12-26 複查：正式環境的個股資訊列沒有 short_selling_suspended（讀到的是空的），券商給的是 margin_shortable（能不能融券賣出）。
+    # 先原樣留著，要不要拿它判停券由 market_short_rule() 對過信用額度查詢的結果再決定（見那裡的說明）。
+    margin_shortable = _bool_or_none(_read(info, "margin_shortable", mapping))
+    if margin_shortable is not None:
+        fields["marginShortable"] = margin_shortable
     return fields
 
 
@@ -498,6 +503,11 @@ def refresh_credit_flags(codes: Iterable[str], *, service: Any = None, force: bo
             status["missingSample"] = missing[:10]
             if found:
                 with _cache_lock:
+                    # 2026-12-26 複查：這一輪沒問的代號（前幾天上過名單、今天不在了）不能留著幾天前的結果——
+                    # 全市場那一輪現在每天都會查到它，舊的信用資料會蓋掉當天的個股資訊。這一輪有問、只是沒回的照舊留著。
+                    asked = set(requested)
+                    for stale in [code for code in _credit_cache if code not in asked]:
+                        _credit_cache.pop(stale, None)
                     _credit_cache.update(found)
     except Exception as exc:  # noqa: BLE001
         status["error"] = f"{type(exc).__name__}: {exc}"[:200]
@@ -529,7 +539,7 @@ def _empty_result(code: str) -> dict[str, Any]:
     }
 
 
-def get_trading_eligibility(code: str, *, service: Any = None, deep: bool = False) -> dict[str, Any]:
+def get_trading_eligibility(code: str, *, service: Any = None, deep: bool = False, refresh: bool = False) -> dict[str, Any]:
     """回傳 {marginable, shortable, dayTradeEligible, hasStockFutures, dispositionLevel, source, dayTrade, infoDate}。
 
     同一個交易日內不會變動，查到就快取供高頻呼叫重複使用。dayTradeEligible 對 Yes（可雙向）跟
@@ -537,7 +547,9 @@ def get_trading_eligibility(code: str, *, service: Any = None, deep: bool = Fals
     infoDate 是券商那份資料的日期。
 
     deep=False（請求路徑、訊號標註）只讀合約物件本身，成本趨近零；deep=True（背景暖機）才會走
-    contracts.info 與 Contracts.Stocks 這兩條成本未知、有計時／停用機制的路。"""
+    contracts.info 與 Contracts.Stocks 這兩條成本未知、有計時／停用機制的路。
+    refresh=True（只給背景暖機、要配 deep=True）：已經查到的也重讀一次個股資訊（券商隔天早上才換成新的一天）；
+    這一次沒讀到個股資訊就留著原本那一份，不會被比較差的來源蓋掉。"""
     global _cache_day
     code = str(code).strip().upper()
     today = _today()
@@ -550,7 +562,7 @@ def get_trading_eligibility(code: str, *, service: Any = None, deep: bool = Fals
         # 2026-12-08：只有融資券、當沖還不知道的快取，背景暖機隔 DEEP_RETRY_SECONDS 再補查一次（不然整天都是「不知道」）
         recheck = (deep and cached is not None and cached.get("dayTradeEligible") is None
                    and time.monotonic() - _deep_tried.get(code, float("-inf")) >= DEEP_RETRY_SECONDS)
-    if cached is not None and not recheck:
+    if cached is not None and not recheck and not (refresh and deep):
         return dict(cached)
 
     result = _empty_result(code)
@@ -588,6 +600,8 @@ def get_trading_eligibility(code: str, *, service: Any = None, deep: bool = Fals
         result["shortable"] = credit["shortable"]
         sources.append("credit")
     result["source"] = "+".join(sources) or None
+    if refresh and cached is not None and "info" in str(cached.get("source") or "") and "info" not in sources:
+        return dict(cached)   # 重讀沒讀到個股資訊（這條路暫時停用、券商沒回）：原本那一份比較準，留著
 
     # 沒查到（未登入、合約清單還沒下載完、欄位空白）就不快取：回 None 代表「還不知道」，下次再查。
     if result["dayTradeEligible"] is not None or result["marginable"] is not None:
@@ -601,6 +615,7 @@ def clear_trading_eligibility_cache() -> None:
     with _cache_lock:
         _cache.clear()
         _deep_tried.clear()
+        _market_reread.clear()
         _credit_cache.clear()
         _credit_status.update({"lastRunAt": None, "resolved": 0, "batches": 0, "missing": 0, "error": None})
         _debug_cache = None
@@ -711,31 +726,53 @@ def warm_trading_eligibility(codes: Iterable[str], *, service: Any = None) -> di
 # **不查信用額度**（credit_enquires 是要問券商的，不為了這個多問）；一輪最多查 MARKET_BATCH 檔，沒查完的下一輪接著查，
 # 查到的跟族群那些放同一份快取（一天一份）。
 MARKET_BATCH = max(50, int(os.getenv("HANSTOCK_ELIGIBILITY_MARKET_BATCH", "400")))
-_market_status: dict[str, Any] = {"lastRunAt": None, "total": 0, "known": 0, "tried": 0, "resolved": 0, "error": None}
+_market_status: dict[str, Any] = {"lastRunAt": None, "total": 0, "known": 0, "tried": 0, "resolved": 0, "refreshed": 0, "error": None}
 _market_provider: Optional[Callable[[], Iterable[str]]] = None
+# 2026-12-26 複查：過了半夜快取清掉、幾分鐘內就用券商「前一個交易日」的個股資訊重新填滿，之後整天不再讀——券商早上換成當天的
+# 資料（停資、停券、處置、注意、能不能當沖都可能變）就看不到。資料日期不是今天的，每隔這麼久重讀一次（個股資訊是本機的、不花額度）。
+MARKET_REFRESH_SECONDS = max(300, int(os.getenv("HANSTOCK_ELIGIBILITY_MARKET_REFRESH_SECONDS", "1800")))
+_market_reread: dict[str, float] = {}
+SHORT_RULE_MIN_SAMPLES = 50
 
 
 def warm_market_eligibility(codes: Iterable[str], *, service: Any = None, limit: Optional[int] = None) -> dict[str, Any]:
-    """全市場（族群以外）的可交易條件：今天還沒查到的，一輪最多查 limit 檔；已經查到的不重查。"""
+    """全市場（族群以外）的可交易條件：今天還沒查到的，一輪最多查 limit 檔；已經查到的不重查——
+    除非那一份是前一個交易日的（見 MARKET_REFRESH_SECONDS），用這一輪剩下的名額重讀。"""
     wanted = sorted({str(code).strip().upper() for code in codes if str(code).strip()})
     cap = MARKET_BATCH if limit is None else max(0, int(limit))
     status: dict[str, Any] = {
         "lastRunAt": datetime.now(TW_TZ).isoformat(timespec="seconds"), "total": len(wanted), "known": 0, "tried": 0,
-        "resolved": 0, "error": None,
+        "resolved": 0, "refreshed": 0, "error": None,
     }
     try:
-        pending = [code for code in wanted if peek_trading_eligibility(code) is None]
+        today, now = _today(), time.monotonic()
+        pending: list[str] = []
+        stale: list[str] = []
+        for code in wanted:
+            cached = peek_trading_eligibility(code)
+            if cached is None:
+                pending.append(code)
+            elif cached.get("infoDate") != today and now - _market_reread.get(code, float("-inf")) >= MARKET_REFRESH_SECONDS:
+                stale.append(code)
         status["known"] = len(wanted) - len(pending)
-        for code in pending[:cap]:
-            if not _path("info").get("enabled", True) and not _path("stocks").get("enabled", True):
+        work = [(code, False) for code in pending[:cap]]
+        work += [(code, True) for code in stale[:max(0, cap - len(work))]]
+        for code, again in work:
+            # 只讀個股資訊這一條。它這一輪被停用（太慢或連續出錯）就整輪停：另一條（完整合約）的融資融券是用餘額猜的，
+            # 族群那些有信用額度查詢蓋過去，全市場這些沒有，猜錯會整天標成停資／停券。
+            if not _path("info").get("enabled", True):
                 status["error"] = "合約資訊這一輪被停用（太慢或連續出錯），下一輪再查"
                 break
             status["tried"] += 1
+            if again:
+                _market_reread[code] = now
             try:
-                info = get_trading_eligibility(code, service=service, deep=True)
+                info = get_trading_eligibility(code, service=service, deep=True, refresh=again)
             except Exception:  # noqa: BLE001
                 continue
-            if info.get("marginable") is not None or info.get("dayTradeEligible") is not None:
+            if again:
+                status["refreshed"] += 1
+            elif info.get("marginable") is not None or info.get("dayTradeEligible") is not None:
                 status["resolved"] += 1
         status["known"] += status["resolved"]
     except Exception as exc:  # noqa: BLE001
@@ -744,6 +781,20 @@ def warm_market_eligibility(codes: Iterable[str], *, service: Any = None, limit:
     with _cache_lock:
         _market_status.update(status)
         return dict(_market_status)
+
+
+def market_short_rule() -> dict[str, Any]:
+    """個股資訊的 margin_shortable（能不能融券賣出）可不可以拿來判全市場那些股票的停券。
+
+    它在券商的型別裡是一定有值的 bool，沒填的時候可能就是 False，不能直接信；族群那些股票同時有信用額度查詢的結果
+    （券商說了算），拿兩邊對：對得上的夠多（至少 MIN 檔、九成五以上一樣）才用，不然只看融券成數（原本的做法）。"""
+    with _cache_lock:
+        pairs = [(bool(entry.get("shortable")), bool(entry.get("marginShortable"))) for entry in _cache.values()
+                 if "credit" in str(entry.get("source") or "") and entry.get("marginShortable") is not None
+                 and entry.get("shortable") is not None]
+    total = len(pairs)
+    agree = sum(1 for credit, flag in pairs if credit == flag)
+    return {"samples": total, "agree": agree, "use": total >= SHORT_RULE_MIN_SAMPLES and agree >= total * 0.95}
 
 
 def market_eligibility_status() -> dict[str, Any]:
