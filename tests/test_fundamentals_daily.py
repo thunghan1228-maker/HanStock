@@ -141,6 +141,21 @@ class CollectTests(unittest.TestCase):
         module.collect_once(now=datetime(2026, 9, 26, 10, 0, tzinfo=TW), fetcher=fetch)
         self.assertFalse(any(u.endswith("/tdcc-2026-09-12.json") or u.endswith("/tdcc-2026-09-19.json") for u in calls[n:]))
 
+    def test_latest_valuation_uses_each_markets_own_latest_day(self) -> None:
+        """全市場最近一天的本益比／殖利率／淨值比：上市、上櫃各用自己最新那天；那天沒列到的不拿舊的補；只翻最近幾個日子。"""
+        self.assertEqual(module.latest_valuation(), ({}, None))
+        module.save_pe("2026-12-23", "TSE", [{"code": "2330", "pe": 21.0, "pbr": 7.6, "yield": 1.6}, {"code": "9105", "pe": 8.0, "pbr": 1.0, "yield": 5.0}], "twse")
+        module.save_pe("2026-12-24", "TSE", [{"code": "2330", "pe": 21.58, "pbr": 7.86, "yield": 1.55}, {"code": "1101", "pe": None, "pbr": 0.78, "yield": 3.2}], "twse")
+        module.save_pe("2026-12-23", "OTC", [{"code": "6182", "pe": 62.0, "pbr": 3.1, "yield": 0.5}], "mirror")       # 上櫃慢一天
+        got, day = module.latest_valuation()
+        self.assertEqual(day, "2026-12-24")
+        self.assertEqual(got["2330"], {"date": "2026-12-24", "pe": 21.58, "pbr": 7.86, "yield": 1.55})
+        self.assertEqual(got["1101"], {"date": "2026-12-24", "pe": None, "pbr": 0.78, "yield": 3.2})                    # 虧損：沒有本益比，其他照給
+        self.assertEqual(got["6182"], {"date": "2026-12-23", "pe": 62.0, "pbr": 3.1, "yield": 0.5})
+        self.assertNotIn("9105", got)                                                                                    # 12/24 上市那份沒有它（下市）
+        with patch.object(module, "VALUATION_DAYS", 1):
+            self.assertEqual(set(module.latest_valuation()[0]), {"2330", "1101"})                                       # 只翻最新一個日子
+
     def test_tdcc_only_for_off_days(self) -> None:
         """休市日白天的備援：只抓集保週資料（不重抓本益比、營收、股本），有新的一週才算新資料。"""
         fetch, calls = self._fetcher()

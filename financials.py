@@ -197,6 +197,30 @@ def eps4_of(singles: list[dict[str, Any]], asof: str | None = None) -> dict[str,
     return {"eps4": round(sum(s["eps"] for s in four), 2), "latest": four[0]["season"], "label": label(four[0]["season"])}
 
 
+EPS_SPAN = 8                   # 「創新高／新低」看最近幾個連續的季（含最新那一季）
+EMPTY_EPS = {"epsQ": None, "eps": None, "epsLY": None, "eps4": None, "epsHi": None}
+
+
+def eps_summary(singles: list[dict[str, Any]] | None) -> dict[str, Any]:
+    """一檔的單季（新到舊）→ 選股用的 EPS 摘要（2026-12-25 使用者：選股頁要能勾 EPS、本益比）。
+    epsQ＝最新一個有 EPS 的季；eps＝那一季的單季 EPS；epsLY＝去年同季（沒有就 None）；eps4＝從那一季往回 4 個連續單季相加；
+    epsHi＝那一季在最近 EPS_SPAN 個連續的季裡：1＝最高、-1＝最低、0＝都不是；不滿 EPS_SPAN 季、中間缺季或缺 EPS 就 None。"""
+    rows = singles or []
+    at = next((i for i, s in enumerate(rows) if s.get("eps") is not None), None)
+    if at is None:
+        return dict(EMPTY_EPS)
+    now = rows[at]
+    season = str(now["season"])
+    last_year = next((s for s in rows if s.get("season") == _last_year(season)), None) or {}
+    four = eps4_of(rows, season)
+    span = rows[at:at + EPS_SPAN]
+    hi = None
+    if len(span) == EPS_SPAN and all(s.get("eps") is not None for s in span) and all(_prev(a["season"]) == b["season"] for a, b in zip(span, span[1:])):
+        rest = [s["eps"] for s in span[1:]]
+        hi = 1 if now["eps"] > max(rest) else -1 if now["eps"] < min(rest) else 0
+    return {"epsQ": season, "eps": now["eps"], "epsLY": last_year.get("eps"), "eps4": four["eps4"] if four else None, "epsHi": hi}
+
+
 def eps4_map() -> dict[str, dict[str, Any]]:
     out = {}
     for code, singles in all_singles().items():
