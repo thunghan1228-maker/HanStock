@@ -34,6 +34,7 @@ from main_force_store import (
 )
 from otc_index import TW_TZ
 from stock_bar_bootstrap import get_resilient_stock_bars
+from trading_days import is_trading_day
 
 WINDOW_START_MINUTE = 9 * 60
 WINDOW_END_MINUTE = 13 * 60 + 30
@@ -189,7 +190,7 @@ def evaluate_ticker(service: Any, hub: Any, ticker: str, now: datetime) -> dict[
     current = now.astimezone(TW_TZ)
     today = current.strftime("%Y-%m-%d")
     minute = _minute_of_day(current)
-    if current.weekday() >= 5 or minute < WINDOW_START_MINUTE or minute > WINDOW_END_MINUTE:
+    if not is_trading_day(current) or minute < WINDOW_START_MINUTE or minute > WINDOW_END_MINUTE:
         return None
 
     threshold = _time_window_threshold(minute)

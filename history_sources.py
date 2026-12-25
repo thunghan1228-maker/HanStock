@@ -24,6 +24,7 @@ from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
 from otc_index import ONE_MIN_MS, TW_TZ, is_close_match_minute, is_regular_otc_session, taipei_trade_date
+from trading_days import is_trading_day
 
 logger = logging.getLogger("hanstock.history_sources")
 FINMIND_DATA_URL = "https://api.finmindtrade.com/api/v4/data"
@@ -314,14 +315,14 @@ def _note_rejected_dataset(error: Exception, rejected: str) -> Optional[str]:
 
 
 def finmind_request_days(start_date: str, end_date: str, max_days: Optional[int] = None) -> list[str]:
-    """範圍內要逐日打的交易日（跳過週末），只留最近 max_days 天，由舊到新。"""
+    """範圍內要逐日打的交易日（跳過週末、休市日），只留最近 max_days 天，由舊到新。"""
     limit = max_days if max_days is not None else FINMIND_MAX_DAYS_PER_CALL
     start = datetime.strptime(start_date, "%Y-%m-%d").date()
     end = datetime.strptime(end_date, "%Y-%m-%d").date()
     days: list[str] = []
     cursor = start
     while cursor <= end:
-        if cursor.weekday() < 5:
+        if is_trading_day(cursor):
             days.append(cursor.isoformat())
         cursor += timedelta(days=1)
     return days[-limit:] if limit > 0 else days
@@ -599,9 +600,9 @@ def _covers_day(bars: list[dict[str, Any]], day: str) -> bool:
     return False
 
 
-def _is_weekday(day: str) -> bool:
+def _is_market_day(day: str) -> bool:
     try:
-        return datetime.strptime(day, "%Y-%m-%d").weekday() < 5
+        return is_trading_day(datetime.strptime(day, "%Y-%m-%d"))
     except ValueError:
         return False
 
@@ -629,7 +630,7 @@ def fetch_minute_bars_chain(
             continue
         if not bars:
             continue
-        if _covers_day(bars, end_date) or not _is_weekday(end_date):
+        if _covers_day(bars, end_date) or not _is_market_day(end_date):
             return bars, name
         for later in order[index + 1:]:
             try:

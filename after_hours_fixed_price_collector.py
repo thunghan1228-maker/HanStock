@@ -9,6 +9,7 @@ import time
 from datetime import datetime, timedelta, timezone
 
 from after_hours_fixed_price import fetch_after_hours_day, load_after_hours_day, save_after_hours_day
+from trading_days import is_trading_day
 
 logger = logging.getLogger("hanstock.after_hours_fixed_price_collector")
 TW_TZ = timezone(timedelta(hours=8))
@@ -20,8 +21,8 @@ _lock = threading.Lock()
 def collect_once() -> dict:
     now = datetime.now(TW_TZ)
     trade_date_str = now.strftime("%Y-%m-%d")
-    if now.weekday() >= 5:
-        return {"skipped": "weekend", "tradeDate": trade_date_str}
+    if not is_trading_day(now):
+        return {"skipped": "not_trading_day", "tradeDate": trade_date_str}
     if (now.hour, now.minute) < (14, 35):
         return {"skipped": "before_after_hours_session", "tradeDate": trade_date_str}
     if load_after_hours_day(trade_date_str, limit=1):

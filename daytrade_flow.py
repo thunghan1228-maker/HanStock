@@ -39,6 +39,7 @@ from daytrade_flow_store import (
     save_daytrade_rows,
     update_daytrade_scan_progress,
 )
+from trading_days import is_trading_day
 
 logger = logging.getLogger("hanstock.daytrade_flow")
 
@@ -287,12 +288,12 @@ def fetch_daily_market_snapshot(trade_date: str) -> list[dict[str, Any]]:
 
 
 def latest_completed_trade_date(now: Optional[datetime] = None) -> str:
-    """回傳最近一個已收盤的平日；週末自動退回星期五。"""
+    """回傳最近一個已收盤的交易日；週末、休市日退回前一個交易日。"""
     current = now.astimezone(TW_TZ) if now is not None else datetime.now(TW_TZ)
     candidate = current.date()
-    if current.weekday() < 5 and current.time() < datetime_time(14, 0):
+    if is_trading_day(current) and current.time() < datetime_time(14, 0):
         candidate -= timedelta(days=1)
-    while candidate.weekday() >= 5:
+    while not is_trading_day(candidate):
         candidate -= timedelta(days=1)
     return candidate.isoformat()
 

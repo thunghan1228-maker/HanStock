@@ -26,6 +26,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable
 
 from database import get_connection, initialize_database
+from trading_days import is_trading_day
 
 logger = logging.getLogger(__name__)
 TW_TZ = timezone(timedelta(hours=8))
@@ -362,11 +363,11 @@ def payload(*, now: datetime | None = None) -> dict[str, Any]:
 
 def due(now: datetime, last_fetch: str | None, latest_index: str | None = None) -> bool:
     """每天兩次：21:40 以後抓一次（補融資餘額；週末也抓一次無妨，抓到的會是週五的）；
-    平日 15:30～21:40 之間，今天的加權指數日K還沒進來（latest_index＝資料庫裡加權最新一天）就抓，進來了就停。"""
+    交易日 15:30～21:40 之間，今天的加權指數日K還沒進來（latest_index＝資料庫裡加權最新一天）就抓，進來了就停。"""
     hm = (now.hour, now.minute)
     if hm >= UPDATE_AFTER:
         return last_fetch is None or last_fetch[:10] < now.date().isoformat() or last_fetch[11:16] < f"{UPDATE_AFTER[0]:02d}:{UPDATE_AFTER[1]:02d}"
-    if hm >= INDEX_AFTER and now.weekday() < 5:
+    if hm >= INDEX_AFTER and is_trading_day(now):
         return latest_index is None or latest_index < now.date().isoformat()
     return last_fetch is None
 

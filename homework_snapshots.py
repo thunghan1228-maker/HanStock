@@ -14,6 +14,7 @@ from typing import Any, Optional
 
 import database
 from otc_index import TW_TZ
+from trading_days import is_trading_day
 
 KEEP_DAYS = 30
 MAX_ROWS = 300
@@ -173,6 +174,8 @@ def save_snapshot(raw: Any, *, now: Optional[datetime] = None) -> dict[str, Any]
     date, slot = _text(raw.get("date"), 10), _text(raw.get("slot"), 5)
     if date != now.strftime("%Y-%m-%d"):
         raise ValueError("只收今天的紀錄")
+    if not is_trading_day(date):
+        raise ValueError("今天休市，不收紀錄")
     if not valid_slot(slot):
         raise ValueError("時段要是 09:05～13:30 的 5 分鐘整點")
     slot_time = now.replace(hour=int(slot[:2]), minute=int(slot[3:]), second=0, microsecond=0)
@@ -197,9 +200,9 @@ def load_snapshots(date: Optional[str] = None) -> dict[str, Any]:
     _ensure_table()
     today = datetime.now(TW_TZ).strftime("%Y-%m-%d")
     with database.get_connection() as connection:
-        dates = [row["trade_date"] for row in connection.execute(
+        dates = [day for day in (row["trade_date"] for row in connection.execute(
             "SELECT DISTINCT trade_date FROM homework_snapshots ORDER BY trade_date DESC LIMIT 20"
-        ).fetchall()]
+        ).fetchall()) if is_trading_day(day)]
         target = date or (today if today in dates else (dates[0] if dates else today))
         rows = connection.execute(
             "SELECT slot, payload FROM homework_snapshots WHERE trade_date = ? ORDER BY slot", (target,)

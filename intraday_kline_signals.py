@@ -37,6 +37,7 @@ from stock_bars_5m_store import (
     save_stock_bars_5m_many,
 )
 from stock_groups import SPECIAL_GROUP_NAMES, STOCK_GROUPS, tick_scan_codes
+from trading_days import is_trading_day, previous_trading_day
 
 logger = logging.getLogger("hanstock.intraday_kline_signals")
 
@@ -348,7 +349,7 @@ def save_k12_snapshot(snapshot: dict[str, Any]) -> bool:
     import json
 
     trade_date = snapshot.get("tradeDate")
-    if not trade_date or not snapshot.get("tracked"):
+    if not trade_date or not snapshot.get("tracked") or not is_trading_day(trade_date):
         return False
     sig = (trade_date, snapshot.get("lastBarTs"), tuple((x["code"], x.get("high1"), x.get("high2")) for x in snapshot.get("items", [])))
     with _k12_save_lock:
@@ -374,14 +375,14 @@ def save_k12_snapshot(snapshot: dict[str, Any]) -> bool:
 
 
 def load_k12_snapshot() -> dict[str, Any] | None:
-    """最後一份備份（最新交易日）；沒有就 None。"""
+    """最後一份備份（最新交易日）；沒有就 None。休市日存到的（2026-12-25 那份是空的）不算。"""
     import json
 
     try:
         with get_connection() as connection:
             _k12_schema(connection)
-            row = connection.execute("SELECT payload FROM kill12_snapshot ORDER BY trade_date DESC LIMIT 1").fetchone()
-        return json.loads(row["payload"]) if row else None
+            rows = connection.execute("SELECT trade_date, payload FROM kill12_snapshot ORDER BY trade_date DESC LIMIT 15").fetchall()
+        return next((json.loads(r["payload"]) for r in rows if is_trading_day(r["trade_date"])), None)
     except Exception:  # noqa: BLE001
         logger.warning("讀 12空名單備份失敗", exc_info=True)
         return None
@@ -392,6 +393,8 @@ def k12_snapshot_with_backup(monitor: "IntradayKlineSignalMonitor", now_ms: int 
     同一個交易日的備份只在引擎還沒有比備份新、而且已經收齊（收完過 K12_BAR_SETTLE_MS）的 5 分K 時給。"""
     snap = monitor.k12_snapshot()
     stored = load_k12_snapshot()
+    if stored and snap.get("tradeDate") and not is_trading_day(snap["tradeDate"]):   # 休市日手動重算過：引擎是空的那一天，照樣給備份
+        return {**stored, "restored": True}
     # 剛重開、引擎還在回補（追蹤的檔數還沒到備份那時候的數字）：先給備份，也不拿這份不完整的蓋掉備份
     # （2026-10-29 部署後重開：引擎先追到 40 檔、名單 0 筆，原本會把備份的 36 筆蓋掉、畫面變空）
     # 2026-12-17 對老師 123：盤中 10:25、11:53 部署重開後，引擎追的檔數一直沒回到備份那時候的數字，
@@ -948,7 +951,9 @@ def backfill_today_kline_signals(
     from otc_index import TW_TZ
     from stock_history_service import get_stock_history_bars_5m
 
-    trade_date = trade_date or datetime.now(TW_TZ).strftime("%Y-%m-%d")
+    if not trade_date:   # 休市日＝最近一個交易日（不然整批洗成空的，還白問一次歷史資料）
+        now = datetime.now(TW_TZ)
+        trade_date = (now.date() if is_trading_day(now) else previous_trading_day(now)).isoformat()
     # 只重算 55 個一般族群的股票（2026-09-24 使用者：不在族群裡的不要掃，浪費 Shioaji 歷史額度）
     base_codes = sorted({
         str(code).strip().upper()
@@ -1077,6 +1082,8 @@ def start_kline_signal_backfill_today(trade_date: str | None = None, *, local_on
     """背景執行緒觸發一次性回補；已經在跑就不會重複啟動。trade_date預設
     今天，也可以指定過去幾天內的日期(例如週末想驗證週五的資料)——只要
     在Shioaji歷史kbars查詢範圍內(目前呼叫端calendar_days=3天)就抓得到。"""
+    if trade_date and not is_trading_day(trade_date):
+        return {"started": False, "reason": "not_trading_day"}
     with _backfill_status_lock:
         if _backfill_status["running"]:
             return {"started": False, "reason": "already_running"}

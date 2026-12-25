@@ -33,7 +33,7 @@ class AfterHoursFixedPriceCollectorTests(unittest.TestCase):
         with patch.object(collector, "datetime") as mock_dt:
             mock_dt.now.return_value = saturday
             result = collector.collect_once()
-        self.assertEqual(result["skipped"], "weekend")
+        self.assertEqual(result["skipped"], "not_trading_day")
 
     def test_skips_when_already_collected_for_today(self):
         save_after_hours_day("2026-09-18", [

@@ -12,11 +12,12 @@ import logging
 import os
 import threading
 import time
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from database import get_connection
 from gap_vwap_signals import GAP_VWAP_RULES_VERSION, gap_vwap_backfill_status, start_gap_vwap_backfill
+from trading_days import is_trading_day, previous_trading_day
 
 logger = logging.getLogger("hanstock.gap_vwap_backfill_collector")
 TW_TZ = timezone(timedelta(hours=8))
@@ -67,13 +68,6 @@ def _mark(trade_date: str, done: bool, result: dict[str, Any]) -> None:
         )
 
 
-def previous_weekday(day: date) -> date:
-    cursor = day - timedelta(days=1)
-    while cursor.weekday() >= 5:
-        cursor -= timedelta(days=1)
-    return cursor
-
-
 def _run_and_wait(trade_date: str) -> dict[str, Any]:
     started = start_gap_vwap_backfill(trade_date)
     if not started.get("started"):
@@ -87,10 +81,10 @@ def pending_trade_dates(now: datetime) -> list[str]:
     """這一輪該補的日期：收盤後補今天；開盤前補前一個交易日（額度用完那天沒補成的）。"""
     targets: list[str] = []
     today = now.date()
-    if today.weekday() < 5 and (now.hour, now.minute) >= (SETTLE_HOUR, SETTLE_MINUTE):
+    if is_trading_day(today) and (now.hour, now.minute) >= (SETTLE_HOUR, SETTLE_MINUTE):
         targets.append(today.isoformat())
     if (now.hour, now.minute) < (MORNING_CUTOFF_HOUR, MORNING_CUTOFF_MINUTE):
-        targets.append(previous_weekday(today).isoformat())
+        targets.append(previous_trading_day(today).isoformat())
     return [trade_date for trade_date in targets if not backfill_done(trade_date)]
 
 

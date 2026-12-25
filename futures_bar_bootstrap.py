@@ -19,6 +19,7 @@ from typing import Any, Callable, Iterable, Mapping, Optional
 
 from otc_index import FIVE_MIN_MS, ONE_MIN_MS, TW_TZ, shioaji_kbar_close_to_start_ms
 from history_cache import HistoryCache
+from trading_days import is_trading_day
 
 logger = logging.getLogger("hanstock.futures_bar_bootstrap")
 RETRY_AFTER_SECONDS = 30.0
@@ -85,9 +86,9 @@ def _has_stock_night_session(code: str) -> bool:
     return str(code).strip().upper().startswith(STOCK_NIGHT_SESSION_PREFIXES)
 
 
-def _previous_weekday(value: datetime) -> datetime:
+def _on_or_before_trading_day(value: datetime) -> datetime:
     current = value
-    while current.weekday() >= 5:
+    while not is_trading_day(current):
         current -= timedelta(days=1)
     return current
 
@@ -97,8 +98,8 @@ def _day_only_session_window(now_ms: int) -> _SessionWindow:
     now = datetime.fromtimestamp(now_ms / 1000, TW_TZ)
     minute = now.hour * 60 + now.minute
     session_day = now.replace(hour=8, minute=45, second=0, microsecond=0)
-    if now.weekday() >= 5 or minute < 8 * 60 + 45:
-        session_day = _previous_weekday(session_day - timedelta(days=1))
+    if not is_trading_day(now) or minute < 8 * 60 + 45:
+        session_day = _on_or_before_trading_day(session_day - timedelta(days=1))
     start = session_day
     end = session_day.replace(hour=13, minute=45)
     return _SessionWindow("day", int(start.timestamp() * 1000), int(end.timestamp() * 1000))
@@ -110,12 +111,12 @@ def _stock_night_session_window(now_ms: int) -> _SessionWindow:
     minute = now.hour * 60 + now.minute
 
     def night_from(day: datetime) -> _SessionWindow:
-        start = _previous_weekday(day).replace(hour=17, minute=25, second=0, microsecond=0)
+        start = _on_or_before_trading_day(day).replace(hour=17, minute=25, second=0, microsecond=0)
         end = (start + timedelta(days=1)).replace(hour=5, minute=0)
         return _SessionWindow("night", int(start.timestamp() * 1000), int(end.timestamp() * 1000))
 
-    if now.weekday() >= 5 and not (now.weekday() == 5 and minute < 5 * 60):
-        return night_from(now - timedelta(days=1))   # 週六 05:00 以後、週日：週五晚上那一盤
+    if not is_trading_day(now):
+        return night_from(now - timedelta(days=1))   # 週六、週日、休市日：最近一個交易日晚上那一盤
     if 8 * 60 + 45 <= minute < STOCK_NIGHT_START_MINUTE:
         start = now.replace(hour=8, minute=45, second=0, microsecond=0)
         return _SessionWindow("day", int(start.timestamp() * 1000), int(start.replace(hour=13, minute=45).timestamp() * 1000))

@@ -72,10 +72,10 @@ class GapVwapBackfillCollectorTests(unittest.TestCase):
         self.assertTrue(morning["done"])
         self.assertEqual(self.runs, ["2026-09-22"])
 
-    def test_before_close_nothing_and_weekend_morning_targets_friday(self) -> None:
+    def test_before_close_nothing_and_weekend_morning_targets_the_last_trading_day(self) -> None:
         self.assertEqual(collector.collect_once(now=at("2026-09-22", 13, 30), run_backfill=self._ok), {"skipped": "nothing_to_do"})
         saturday = collector.collect_once(now=at("2026-09-26", 6, 0), run_backfill=self._ok)
-        self.assertEqual(saturday["tradeDate"], "2026-09-25")
+        self.assertEqual(saturday["tradeDate"], "2026-09-24")      # 9/25 中秋節休市
         self.assertEqual(collector.collect_once(now=at("2026-09-26", 14, 0), run_backfill=self._ok), {"skipped": "nothing_to_do"})
 
     def test_backfill_error_keeps_date_pending(self) -> None:

@@ -1319,12 +1319,12 @@ def test_k12_backup_survives_restart_until_a_newer_day(monkeypatch, k12_db):
     assert restored.get("restored") is True and [x["code"] for x in restored["items"]] == ["2330"] and restored["tradeDate"] == live["tradeDate"]
     # 隔天開盤第一根 5 分K：引擎有更新的交易日，就換成它的（備份的昨天名單消失）
     tomorrow = IntradayKlineSignalMonitor()
-    tomorrow._states["2330"] = module._KlineState(trade_date="2026-09-19")
+    tomorrow._states["2330"] = module._KlineState(trade_date="2026-09-21")
     tomorrow._states["2330"].last_bar_ts = 1
     nxt = tomorrow.k12_snapshot()
-    assert nxt["tradeDate"] == "2026-09-19" and nxt["tracked"] == 1 and nxt["items"] == []
+    assert nxt["tradeDate"] == "2026-09-21" and nxt["tracked"] == 1 and nxt["items"] == []
     served = module.k12_snapshot_with_backup(tomorrow)
-    assert served["tradeDate"] == "2026-09-19" and "restored" not in served and served["items"] == []
+    assert served["tradeDate"] == "2026-09-21" and "restored" not in served and served["items"] == []
 
 
 def test_k12_backup_kept_while_engine_is_still_catching_up(monkeypatch, k12_db):

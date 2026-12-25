@@ -493,10 +493,8 @@ def get_history_sources(
         code = OTC_INDEX_CODE if raw in {"OTC_INDEX", "OTC", "TPEX", "^TWOII"} else _normalize_stock_code(probe)
         if not trade_date:
             now = datetime.now(TW_TZ)
-            day = now.date() if (now.hour, now.minute) >= (13, 35) and now.weekday() < 5 else now.date() - timedelta(days=1)
-            while day.weekday() >= 5:
-                day -= timedelta(days=1)
-            trade_date = day.isoformat()
+            settled_today = is_trading_day(now) and (now.hour, now.minute) >= (13, 35)
+            trade_date = (now.date() if settled_today else previous_trading_day(now)).isoformat()
         data["probe"] = probe_history_sources(
             code, trade_date, market=None if code == OTC_INDEX_CODE else stock_market(code),
             yahoo_symbols=[item for item in (symbols or "").split(",") if item.strip()] or None,
@@ -2429,6 +2427,14 @@ def get_futures_chips() -> dict[str, Any]:
         except Exception as exc:  # noqa: BLE001
             body["error"] = f"{type(exc).__name__}: {exc}"[:300]
     return body
+
+
+@app.get("/api/hub/futures-daily")
+def get_futures_daily(cid: str = Query("TX")) -> dict[str, Any]:
+    """期貨日K存檔（日盤＋前一晚夜盤、結算價，近七個月；2026-12-25）。cid＝期交所商品代號（TX 台指期、CDF 台積電期…）。"""
+    import futures_daily
+
+    return futures_daily.payload(cid)
 
 
 @app.post("/api/hub/futures-chips/fetch")

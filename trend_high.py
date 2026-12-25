@@ -20,12 +20,12 @@ from __future__ import annotations
 
 import logging
 import threading
-from datetime import date, timedelta
 from typing import Any
 
 import dividend_adjust
 import heilong_picker
 from single_flight import single_flight
+from trading_days import next_trading_day
 
 logger = logging.getLogger(__name__)
 
@@ -51,13 +51,6 @@ def load_dividends(codes: Any = None) -> dict[str, list[tuple[str, float]]]:
         return {}
 
 
-def _next_weekday(day: str) -> str:
-    d = date.fromisoformat(day) + timedelta(days=1)
-    while d.weekday() >= 5:
-        d += timedelta(days=1)
-    return d.isoformat()
-
-
 def div_factor(events: list[tuple[str, float]] | None, after: str, upto: str | None = None) -> float:
     """after（不含）～upto（含；None＝不設上限）之間的除權息因子連乘：那天以前的收盤乘上這個就是還原價。"""
     f = 1.0
@@ -74,7 +67,7 @@ def compute(panel: heilong_picker.Panel, *, near_pct: float = NEAR_PCT, dividend
         return {"status": "empty", "date": None, "rows": []}
     last = len(panel.dates) - 1
     today = panel.dates[last]
-    tomorrow = _next_weekday(today)                 # 隔天盤中用的值：只算到下一個交易日（含）已公告的除息
+    tomorrow = next_trading_day(today).isoformat()                 # 隔天盤中用的值：只算到下一個交易日（含）已公告的除息
     dividends = dividends or {}
     rows: list[dict[str, Any]] = []
     for code, s in panel.series.items():
