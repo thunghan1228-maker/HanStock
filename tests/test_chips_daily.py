@@ -149,7 +149,8 @@ class CollectAndPayloadTests(unittest.TestCase):
         self.assertEqual((tsmc["foreign"], tsmc["trust"], tsmc["dealer"], tsmc["total"]), (1020.0, -200.0, 50.0, 870.0))   # 張
         self.assertEqual(tsmc["market"], "TSE")
         self.assertEqual(tsmc["group"], "半導體")
-        self.assertEqual(tsmc["streak"], {"foreign": 2, "trust": -1, "dealer": 1, "total": 2, "mf": 2})
+        self.assertEqual(tsmc["streak"], {"foreign": 2, "trust": -1, "dealer": 1, "total": 2, "mf": 2, "retail": -2})
+        self.assertEqual(tsmc["retail"], -820)   # 散戶＝－（外資＋投信）
         self.assertEqual(tsmc["mf"]["net"], 550)
         self.assertEqual(tsmc["mf"]["netAmount"], 550_000_000)
         self.assertAlmostEqual(tsmc["mf"]["pct"], 2.2)
@@ -290,9 +291,15 @@ class InstRankTests(unittest.TestCase):
         self.assertEqual((tsmc["f"], tsmc["t"], tsmc["mkt"], tsmc["g"]), (3000, 50, "TSE", "半導體"))
         self.assertEqual((tsmc["fs"], tsmc["ts"]), (3, 2))        # 外資連買 3 天；投信 9/22 是 0 所以連買 2 天
         self.assertEqual((tsmc["f5"], tsmc["t5"]), (6000, 60))
+        self.assertEqual((tsmc["r"], tsmc["rs"], by["2603"]["r"], by["2603"]["rs"]), (-3050, -3, 460, 3))   # 散戶＝－（外資＋投信）：台積電連賣、另一檔連買
         self.assertEqual((tsmc["c"], tsmc["p"], tsmc["v"]), (1020.0, 2.0, 25000))
         ship = by["2603"]
         self.assertEqual((ship["f"], ship["t"], ship["fs"], ship["ts"], ship["g"]), (-500, 40, -3, 3, ""))   # 外資連賣、投信連買、不在 67 族群
+
+    def test_retail_streak_rounds_to_lots_first(self) -> None:
+        """散戶的張數、連買天數要跟 K 線圖副圖一樣：外資＋投信加起來不到半張的那天算 0、連續中斷；缺一邊資料的那天不算。"""
+        self.assertEqual([module._retail(1400, 1400), module._retail(-300, 100), module._retail(None, 5000)], [-3, 0, None])
+        self.assertEqual(module._streak([module._retail(a, b) for a, b in [(-900, -900), (-5000, 1000), (200, 100), (-9000, 0)]]), 2)
 
     def test_two_dates_do_not_push_each_other_out(self) -> None:
         """2026-12-24：選股頁同時問最新一天和前一天；以前只記一份，兩份一直互相蓋掉、每次都重算。"""
