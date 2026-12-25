@@ -482,6 +482,92 @@ class TradingEligibilityTests(unittest.TestCase):
         self.assertEqual((got["dayTradeEligible"], contracts.info_calls), (None, 0))
 
 
+class MarketEligibilityTests(unittest.TestCase):
+    """2026-12-26 使用者：選股頁的 K 線圖要標融資融券、停資停券、現股當沖——全市場都要有，但不能為了這個多問券商信用額度。"""
+
+    def setUp(self):
+        module.clear_trading_eligibility_cache()
+
+    def tearDown(self):
+        module.clear_trading_eligibility_cache()
+
+    def _service(self, calls):
+        from types import SimpleNamespace
+
+        class Contracts:
+            def get(self, code):
+                return SimpleNamespace(code=code)
+
+            def info(self, base):
+                calls["info"].append(base.code)
+                if base.code == "9903":      # 停資、停券、只能先買後賣
+                    return SimpleNamespace(day_trade="OnlyBuy", margin_loan_ratio=0, short_margin_ratio=0.9, short_selling_suspended=True)
+                if base.code == "9904":      # 這一檔券商沒有資料
+                    return None
+                return SimpleNamespace(day_trade="Yes", margin_loan_ratio=0.6, short_margin_ratio=0.9)
+
+        def credit_enquires(batch, timeout=None):
+            calls["credit"].append([c.code for c in batch])
+            return []
+
+        return SimpleNamespace(api=SimpleNamespace(contracts=Contracts(), credit_enquires=credit_enquires))
+
+    def test_reads_contract_info_only_and_never_asks_credit(self):
+        calls = {"info": [], "credit": []}
+        status = module.warm_market_eligibility(["9901", "9902", "9903", "9904"], service=self._service(calls))
+        self.assertEqual(calls["credit"], [])                      # 全市場那一輪不查信用額度
+        self.assertEqual(sorted(calls["info"]), ["9901", "9902", "9903", "9904"])
+        self.assertEqual((status["total"], status["tried"], status["resolved"], status["known"]), (4, 4, 3, 3))
+        ok = module.peek_trading_eligibility("9901")
+        self.assertEqual((ok["marginable"], ok["shortable"], ok["dayTrade"], ok["source"]), (True, True, "yes", "info"))
+        stop = module.peek_trading_eligibility("9903")
+        self.assertEqual((stop["marginable"], stop["shortable"], stop["dayTrade"], stop["dayTradeEligible"]), (False, False, "onlybuy", True))
+        self.assertIsNone(module.peek_trading_eligibility("9904"))   # 查不到的不快取＝還不知道，不是「不行」
+
+    def test_known_codes_are_not_asked_again_and_batch_is_capped(self):
+        calls = {"info": [], "credit": []}
+        service = self._service(calls)
+        codes = ["99%02d" % i for i in range(10, 20)]                # 10 檔
+        first = module.warm_market_eligibility(codes, service=service, limit=4)
+        self.assertEqual((first["tried"], first["resolved"], first["known"]), (4, 4, 4))
+        self.assertEqual(calls["info"], codes[:4])                   # 照代號順序，一輪最多 4 檔
+        second = module.warm_market_eligibility(codes, service=service, limit=4)
+        self.assertEqual(calls["info"], codes[:8])                   # 查過的不重查，接著查下面 4 檔
+        self.assertEqual((second["tried"], second["known"]), (4, 8))
+        module.warm_market_eligibility(codes, service=service, limit=4)
+        done = module.warm_market_eligibility(codes, service=service, limit=4)
+        self.assertEqual(len(calls["info"]), 10)
+        self.assertEqual((done["tried"], done["known"], done["total"]), (0, 10, 10))
+        self.assertEqual(module.market_eligibility_status()["known"], 10)
+
+    def test_group_codes_already_warmed_with_credit_keep_their_flags(self):
+        calls = {"info": [], "credit": []}
+        service = self._service(calls)
+        module.warm_trading_eligibility(["9901"], service=service)   # 族群那一輪：會查信用額度
+        self.assertEqual(calls["credit"], [["9901"]])
+        calls["info"].clear()
+        status = module.warm_market_eligibility(["9901", "9902"], service=service)
+        self.assertEqual(calls["info"], ["9902"])                    # 族群那一檔已經有了，不重查
+        self.assertEqual(calls["credit"], [["9901"]])                # 也沒有多查信用額度
+        self.assertEqual((status["known"], status["tried"]), (2, 1))
+
+    def test_stops_when_contract_info_path_is_disabled(self):
+        calls = {"info": [], "credit": []}
+        service = self._service(calls)
+        module._reset_paths()
+        module._path("info")["enabled"] = False
+        module._path("stocks")["enabled"] = False
+        status = module.warm_market_eligibility(["9901", "9902"], service=service)
+        self.assertEqual(status["tried"], 0)
+        self.assertIn("下一輪", status["error"])
+        module._reset_paths()
+
+    def test_warmer_remembers_market_provider_even_if_already_started(self):
+        with patch.object(module, "_warmer_started", True), patch.object(module, "_market_provider", None):
+            self.assertFalse(module.start_trading_eligibility_warmer(lambda: [], lambda: ["9901"]))
+            self.assertEqual(list(module._market_provider()), ["9901"])
+
+
 class FuturesKindsTests(unittest.TestCase):
     """2026-10-16：從永豐期貨合約判斷每檔有沒有標準型股期、小型股期。"""
 

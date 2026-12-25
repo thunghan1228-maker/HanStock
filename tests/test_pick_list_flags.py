@@ -610,7 +610,8 @@ class WarmerCodesTests(DbTestCase):
         with patch.object(persistent_app, "start_trading_eligibility_warmer") as start:
             TestClient(persistent_app.app).get("/api/hub/stock-flags?summary=true")
         start.assert_called_once_with(persistent_app._eligibility_codes)
-        self.assertIn("start_trading_eligibility_warmer(_eligibility_codes)", inspect.getsource(persistent_app._persistent_lifespan))
+        # 2026-12-26：開機那一個多帶全市場的代號清單（選股頁的 K 線圖要標每一檔的可交易條件；那一份只讀合約資訊、不查信用額度）
+        self.assertIn("start_trading_eligibility_warmer(_eligibility_codes, _market_stock_codes)", inspect.getsource(persistent_app._persistent_lifespan))
 
 
 if __name__ == "__main__":
