@@ -58,6 +58,9 @@ DEBUG_CODE = os.getenv("HANSTOCK_ELIGIBILITY_DEBUG_CODE", "2330").strip().upper(
 # 跟合約清單有沒有下載完、合約物件帶不帶餘額欄位都無關。每 30 分鐘查一輪、每次 50 檔。
 CREDIT_REFRESH_SECONDS = max(300, int(os.getenv("HANSTOCK_CREDIT_ENQUIRE_SECONDS", "1800")))
 CREDIT_BATCH_SIZE = 50
+# 2026-12-26 例行檢查：沒開盤的日子（週末、假日）融資融券不會變，以前照樣每 30 分鐘查 12 批（一天 576 次永豐查詢）。
+# 已經查到東西之後，沒開盤的日子改 6 小時一輪；開盤日（含開盤前、收盤後）照舊 30 分鐘，重新啟動後的第一輪也照舊馬上查。
+CREDIT_REFRESH_CLOSED_SECONDS = max(CREDIT_REFRESH_SECONDS, int(os.getenv("HANSTOCK_CREDIT_ENQUIRE_CLOSED_SECONDS", "21600")))
 _credit_cache: dict[str, dict[str, Any]] = {}
 _credit_status: dict[str, Any] = {"lastRunAt": None, "resolved": 0, "batches": 0, "missing": 0, "error": None}
 # None = 還沒查過；不能用 0.0，time.monotonic() 在剛開機的容器裡可能小於 30 分鐘，第一輪會被冷卻時間擋掉。
@@ -212,12 +215,38 @@ def _kinds_from_shioaji(service: Any) -> tuple[dict[str, dict[str, bool]], Optio
     return kinds, (None if kinds else "期貨合約裡找不到股票期貨")
 
 
+STORED_FUTURES_DAYS = 5
+
+
+def _stored_futures_contracts() -> dict[str, dict[str, Any]]:
+    """資料庫裡最近幾個交易日的股票期貨（stock_futures_daily，每晚收的那份），整理成跟期交所標的清單一樣的樣子。
+    那張表只存有成交或有未平倉的合約，所以把最近 5 天併起來，少漏掉剛好某一天沒交易的。"""
+    from database import get_connection
+    from stock_futures_rank import stored_dates
+
+    dates = stored_dates(STORED_FUTURES_DAYS)
+    if not dates:
+        return {}
+    marks = ",".join("?" for _ in dates)
+    with get_connection() as connection:
+        rows = connection.execute(
+            f"SELECT contract, stock_code, stock_name, MAX(shares) AS shares FROM stock_futures_daily "
+            f"WHERE trade_date IN ({marks}) GROUP BY contract, stock_code",
+            dates,
+        ).fetchall()
+    return {str(row["contract"]): {"code": row["stock_code"], "name": row["stock_name"], "shares": row["shares"]} for row in rows}
+
+
 def refresh_futures_kinds(*, service: Any = None, force: bool = False,
-                          taifex_contracts: Optional[Callable[[], dict[str, dict[str, Any]]]] = None) -> dict[str, Any]:
+                          taifex_contracts: Optional[Callable[[], dict[str, dict[str, Any]]]] = None,
+                          stored_contracts: Optional[Callable[[], dict[str, dict[str, Any]]]] = None) -> dict[str, Any]:
     """2026-12-11：期貨不走永豐了 → 「有股期／有小型股期」改看期交所股票期貨標的清單（stock_futures_rank.contracts，12 小時快取）；
     永豐期貨合約（api.Contracts.Futures）只在期交所讀不到、而且永豐期貨總開關打開（SHIOAJI_FUTURES_ENABLED）時才用。"""
     global _futures_kinds_last_run, _futures_kinds_taifex_failed_at
     now = time.monotonic()
+    # 資料庫那份備援：正式跑（兩個來源都沒有另外給）才用內建的；測試另外給了期交所的替身，就要連這個一起給才會用
+    if stored_contracts is None and taifex_contracts is None:
+        stored_contracts = _stored_futures_contracts
     if not force and _futures_kinds_last_run is not None and now - _futures_kinds_last_run < FUTURES_KIND_REFRESH_SECONDS:
         with _cache_lock:
             return dict(_futures_kinds_status)
@@ -255,6 +284,27 @@ def refresh_futures_kinds(*, service: Any = None, force: bool = False,
         with _cache_lock:
             _futures_kinds.clear()
             _futures_kinds.update(kinds)
+    elif stored_contracts is not None:
+        # 2026-12-26 例行檢查：重新啟動後期交所一直抓不到 → 全部股票「有沒有股期／小型股期」都是不知道（頁面上小型期的標籤整個不見）。
+        # 手上還是空的才用資料庫那份頂著（已經有期交所給的就留著）；不記「查過了」，期交所照原本的步調繼續試，抓到就換掉。
+        # error 照舊留著期交所的錯誤訊息，source 寫 stored：一看就知道現在是頂著用的。
+        with _cache_lock:
+            empty = not _futures_kinds
+        if empty:
+            try:
+                stored = _kinds_from_taifex(stored_contracts())
+            except Exception as exc:  # noqa: BLE001
+                stored = {}
+                logger.warning("[Eligibility] 資料庫的股票期貨清單讀不到: %s", exc)
+            if stored:
+                with _cache_lock:
+                    _futures_kinds.clear()
+                    _futures_kinds.update(stored)
+                    _futures_kinds_status["source"] = "stored"
+        with _cache_lock:
+            if _futures_kinds and _futures_kinds_status.get("source") == "stored":
+                status.update({"underlyings": len(_futures_kinds), "mini": sum(1 for entry in _futures_kinds.values() if entry["mini"]),
+                               "source": "stored"})
     with _cache_lock:
         _futures_kinds_status.update(status)
         return dict(_futures_kinds_status)
@@ -455,17 +505,31 @@ def _credit_flags(row: Any) -> tuple[bool, bool]:
     return marginable, shortable
 
 
+def _credit_refresh_seconds(now_tw: Optional[datetime] = None) -> float:
+    """信用額度多久查一輪：沒開盤的日子、而且上一輪完整查到 → 6 小時；其他（開盤日、還沒查到、上一輪出錯或有哪一批整批沒回、日曆讀不到）→ 30 分鐘。"""
+    with _cache_lock:
+        clean = bool(_credit_cache) and _credit_status.get("error") is None and not _credit_status.get("emptyBatches")
+    if not clean:   # 重新啟動後第一輪只回一半的話，沒回的那些要照 30 分鐘再問，不能等 6 小時
+        return CREDIT_REFRESH_SECONDS
+    try:
+        from trading_days import is_trading_day
+
+        return CREDIT_REFRESH_SECONDS if is_trading_day((now_tw or datetime.now(TW_TZ)).date()) else CREDIT_REFRESH_CLOSED_SECONDS
+    except Exception:  # noqa: BLE001
+        return CREDIT_REFRESH_SECONDS
+
+
 def refresh_credit_flags(codes: Iterable[str], *, service: Any = None, force: bool = False) -> dict[str, Any]:
     """用 credit_enquires 批次查融資券可否，填進 _credit_cache；未登入或 API 沒這個方法就略過。"""
     global _credit_last_run
     now = time.monotonic()
-    if not force and _credit_last_run is not None and now - _credit_last_run < CREDIT_REFRESH_SECONDS:
+    if not force and _credit_last_run is not None and now - _credit_last_run < _credit_refresh_seconds():
         with _cache_lock:
             return dict(_credit_status)
     _credit_last_run = now
     status: dict[str, Any] = {
         "lastRunAt": datetime.now(TW_TZ).isoformat(timespec="seconds"), "resolved": 0, "batches": 0, "missing": 0,
-        "missingSample": [], "error": None,
+        "missingSample": [], "emptyBatches": 0, "error": None,
     }
     try:
         resolved_service = service if service is not None else _default_service()
@@ -490,6 +554,8 @@ def refresh_credit_flags(codes: Iterable[str], *, service: Any = None, force: bo
                 except TypeError:
                     rows = enquire(batch)
                 status["batches"] += 1
+                if not rows:
+                    status["emptyBatches"] += 1     # 整批沒回（不是「這檔券商信用表沒有」）：這一輪不算完整
                 for row in rows or []:
                     code = str(_read(row, "stock_id", _as_mapping(row)) or "").strip().upper()
                     if not code:

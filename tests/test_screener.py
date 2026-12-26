@@ -228,6 +228,112 @@ class ScreenTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             module.screen({"mf": "x"})
 
+    def test_past_day_list_is_kept_longer_and_follows_its_versions(self) -> None:
+        """2026-12-26：往日的名單記 30 分鐘（最新一天照舊 10 分鐘）；那一天的主力回補、日K整表重寫、股期清單換來源、多出新的一天都會重算。"""
+        import main_force_store
+        from datetime import datetime, timedelta, timezone
+
+        builds: list[str] = []
+        real = module._facts
+
+        def counted(day, dates):
+            builds.append(day)
+            return real(day, dates)
+
+        clock = {"t": 1_000_000.0}
+        with patch.object(module, "_facts", counted), patch.object(module.time, "time", lambda: clock["t"]):
+            past, latest = D[1], D[-1]
+            module.screen({}, past); module.screen({}, latest)
+            self.assertEqual(builds, [past, latest])
+            clock["t"] += 700                                   # 超過 10 分鐘：最新一天重算、往日的不用
+            module.screen({}, past); module.screen({}, latest)
+            self.assertEqual(builds, [past, latest, latest])
+            clock["t"] += 1200                                  # 往日的也超過 30 分鐘了
+            module.screen({}, past)
+            self.assertEqual(builds[-1], past); n = len(builds)
+            module.screen({}, past)
+            self.assertEqual(len(builds), n)                    # 剛算好：不重算
+            # 那一天的主力 5 分K 有新的寫進來：10 分鐘內照舊用手上那份（跟以前一樣；回補一檔一檔寫的時候不會每個請求都重算）
+            ts = int(datetime(2026, 10, 5, 10, 0, tzinfo=timezone(timedelta(hours=8))).timestamp() * 1000)
+            main_force_store.save_main_force_bars("1111", "5m", [{"ts": ts, "main_force_available": True, "main_buy_volume": 700, "main_sell_volume": 100,
+                                                                 "main_buy_amount": 7e5, "main_sell_amount": 1e5, "main_tick_count": 5, "total_amount": 1e8}])
+            module.screen({}, past)
+            self.assertEqual(len(builds), n)
+            clock["t"] += 700                                   # 過了 10 分鐘、版本變了 → 重算，而且看得到新的數字
+            out = module.screen({}, past)
+            self.assertEqual(len(builds), n + 1)
+            self.assertEqual({r["code"]: r["mfnet"] for r in out["rows"]}["1111"], 600)
+            # 別天的主力寫入不影響這一天：過了 10 分鐘也不重算
+            other = int(datetime(2026, 10, 6, 10, 0, tzinfo=timezone(timedelta(hours=8))).timestamp() * 1000)
+            main_force_store.save_main_force_bars("1111", "5m", [{"ts": other, "main_force_available": True, "main_buy_volume": 1, "main_sell_volume": 0}])
+            clock["t"] += 700
+            module.screen({}, past)
+            self.assertEqual(len(builds), n + 1)
+            # 日K整表重寫過 → 重算
+            heilong_backtest._bump_rebuild()
+            module.screen({}, past)
+            self.assertEqual(len(builds), n + 2)
+            # 股期清單換了來源 → 重算一次，之後照新的記
+            before = module._cache[past][2]["futSource"]
+            with module._lock:
+                module._futures["source"] = "另一個來源"
+            clock["t"] += 700
+            self.assertEqual(module.screen({}, past)["futSource"], "另一個來源")
+            self.assertEqual(len(builds), n + 3)
+            self.assertNotEqual(before, "另一個來源")
+            clock["t"] += 700
+            module.screen({}, past)
+            self.assertEqual(len(builds), n + 3)
+            # 最新一天不看這些版本，照舊只看 10 分鐘
+            module.screen({}, latest)
+            m = len(builds)
+            heilong_backtest._bump_rebuild()
+            with module._lock:
+                module._futures["source"] = "再換一個"
+            module.screen({}, latest)
+            self.assertEqual(len(builds), m)
+
+    def test_one_build_at_a_time_even_when_versions_move(self) -> None:
+        """算到一半那一天的版本變了：後面來的請求等同一份，不會同一天兩份一起算。"""
+        import threading
+        import main_force_store
+        from datetime import datetime, timedelta, timezone
+
+        past = D[1]
+        module.screen({}, D[-1])
+        started, release, builds = threading.Event(), threading.Event(), []
+        real = module._facts
+
+        def slow(day, dates):
+            builds.append(day); started.set(); release.wait(5)
+            return real(day, dates)
+
+        with patch.object(module, "_facts", slow):
+            first = threading.Thread(target=lambda: module.screen({}, past)); first.start()
+            self.assertTrue(started.wait(5))
+            ts = int(datetime(2026, 10, 5, 10, 5, tzinfo=timezone(timedelta(hours=8))).timestamp() * 1000)
+            main_force_store.save_main_force_bars("1111", "5m", [{"ts": ts, "main_force_available": True, "main_buy_volume": 5, "main_sell_volume": 1}])
+            second = threading.Thread(target=lambda: module.screen({}, past)); second.start()
+            second.join(0.3)
+            release.set(); first.join(5); second.join(5)
+        self.assertEqual(builds, [past])
+
+    def test_main_force_net_map_with_codes_matches_full_scan(self) -> None:
+        import main_force_store
+        from datetime import datetime, timedelta, timezone
+
+        ts = int(datetime(2026, 10, 5, 10, 0, tzinfo=timezone(timedelta(hours=8))).timestamp() * 1000)
+        for code, buy, sell in (("1111", 900, 100), ("2222", 100, 600), ("9109", 5, 1)):
+            main_force_store.save_main_force_bars(code, "5m", [{"ts": ts, "main_force_available": True, "main_buy_volume": buy, "main_sell_volume": sell},
+                                                              {"ts": ts + 300_000, "main_force_available": True, "main_buy_volume": 10, "main_sell_volume": 0}])
+        full = main_force_store.load_daily_main_force_net_map(D[1])
+        self.assertEqual(full, {"1111": 810, "2222": -490, "9109": 14})
+        self.assertEqual(main_force_store.load_daily_main_force_net_map(D[1], codes=["1111", "2222", "3333", " 1111 ", ""]), {"1111": 810, "2222": -490})
+        self.assertEqual(main_force_store.load_daily_main_force_net_map(D[1], codes=[]), {})
+        self.assertEqual(main_force_store.load_daily_main_force_net_map(D[2], codes=["1111"]), {})
+        many = [str(9000 + i) for i in range(900)] + ["9109"]                 # 超過一批（400 個）也對
+        self.assertEqual(main_force_store.load_daily_main_force_net_map(D[1], codes=many), {"9109": 14})
+
     def test_futures_fallback(self) -> None:
         module._futures.update({"at": 0.0, "std": None})
         with patch.object(module, "_fetch_text", side_effect=OSError("blocked")):

@@ -278,6 +278,30 @@ class MainForceStoreTests(unittest.TestCase):
         self.assertIsNone(latest_trade_date_with_data(trade_date))  # 不含當天
         self.assertIsNone(latest_trade_date_with_data("2026-09-24", interval="1m"))
 
+    def test_latest_trade_date_with_data_is_remembered_until_a_new_day_is_written(self):
+        import main_force_store
+        from unittest.mock import patch
+
+        trade_date = taipei_trade_date(BASE_TS)
+        bar = {"main_buy_volume": 100, "main_sell_volume": 10, "main_force_available": True}
+        save_main_force_bars("2330", "5m", [{"ts": BASE_TS, **bar}])
+        far = "2099-01-01"
+        self.assertEqual(latest_trade_date_with_data(far), trade_date)
+        # 第二次不查資料庫（要掃整張表）：把連線換成會丟錯的，照樣答得出來
+        with patch.object(main_force_store.database, "get_connection", side_effect=AssertionError("不該再查")):
+            self.assertEqual(latest_trade_date_with_data(far), trade_date)
+            with self.assertRaises(AssertionError):   # 1 分K 不記（版本只跟 5 分K 走）
+                latest_trade_date_with_data(far, interval="1m")
+        # 多出一個新的日子 → 版本變了 → 重查，答案跟著變
+        next_ts = BASE_TS + 86400 * 1000 * 3
+        save_main_force_bars("2330", "5m", [{"ts": next_ts, **bar}])
+        self.assertEqual(latest_trade_date_with_data(far), taipei_trade_date(next_ts))
+        # 記太久（6 小時）也重查
+        with patch.object(main_force_store, "LATEST_DATE_MEMO_SECONDS", 0.0), \
+                patch.object(main_force_store.database, "get_connection", side_effect=AssertionError("有重查")):
+            with self.assertRaises(AssertionError):
+                latest_trade_date_with_data(far)
+
     def test_ranking_codes_filter_keeps_only_listed_codes(self):
         # 收集器會追蹤任何開過圖的股票（含 ETF），排行端點用 codes 限縮在官方族群範圍。
         base_ts = BASE_TS

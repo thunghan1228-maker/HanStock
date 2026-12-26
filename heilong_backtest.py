@@ -600,10 +600,27 @@ def _rebuild(*, force: bool) -> dict[str, Any]:
         _meta_set(connection, "adjust_version", version)
         _meta_set(connection, "score_version", SCORE_VERSION)
         connection.execute("COMMIT")
+        _bump_rebuild()   # 寫完（已經 COMMIT）才加：先加的話，別人會用新版本記住舊資料
         connection.execute("DROP TABLE IF EXISTS heilong_daily_new")
         result["rows"] = connection.execute("SELECT COUNT(*) FROM heilong_daily").fetchone()[0]
     result["written"] = total
     return result
+
+
+_rebuild_lock = threading.Lock()
+_rebuild_count = 0
+
+
+def _bump_rebuild() -> None:
+    global _rebuild_count
+    with _rebuild_lock:
+        _rebuild_count += 1
+
+
+def rebuild_version() -> int:
+    """這次開機以來 heilong_daily 整表重寫過幾次。照這張表算出來、想記久一點的東西拿它當版本（要在讀表「之前」拿）。"""
+    with _rebuild_lock:
+        return _rebuild_count
 
 
 def table_dates() -> list[str]:
