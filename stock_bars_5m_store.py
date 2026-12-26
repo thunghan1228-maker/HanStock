@@ -375,14 +375,25 @@ DAY_BATCH_PREV_DAYS = 5        # 那天以前帶幾根日K（首頁 905／1+2 �
 DAY_BATCH_LOOKBACK_DAYS = 30   # 日K 往前找多遠（春節連假也夠；停牌更久的不給，前端改問單檔的）
 
 
+def _day_settled(bars: list[dict[str, Any]], official: dict[str, float], volume: float) -> bool:
+    """這天的 5 分K 可不可以直接用（bars 由早到晚）。54 根都在：開高低收對得上官方就好。
+    冷門股某 5 分鐘沒成交就沒有那一根，不是漏收：第一根的開盤、最後一根的收盤、最高、最低都對得上，
+    而且加起來的量有官方的 98%（官方還多算盤後定價，本來就會多一點）才算；差更多的是真的漏收，讓單檔那支去補。"""
+    report = check_day_bars_5m(bars, official)
+    if report["structureOk"]:
+        return bool(report["complete"])
+    pairs = ((bars[0]["open"], "open"), (bars[-1]["close"], "close"), (max(b["high"] for b in bars), "high"), (min(b["low"] for b in bars), "low"))
+    return volume > 0 and sum(b["volume"] for b in bars) >= volume * 0.98 and all(prices_match(value, official[key]) for value, key in pairs)
+
+
 def day_bars_batch(trade_date: str, codes: Any) -> dict[str, dict[str, Any]]:
     """一天、很多檔一次給（只讀資料庫：不訂閱、不抓永豐）：那天 54 根 5 分K＋那天以前最後 5 根日K。
 
     2026-12-26 例行檢查：首頁 905／1+2 突破、跌破四欄開網頁要一檔一檔問 124 檔 × 2 次，23 秒才列完；
     而且單檔那支（/api/hub/history5m）每問一次就去訂閱那檔、背景抓永豐的歷史 kbars。
-    只給不會再變的：官方日K 已經出來、54 根都在、開高低收也對得上（見 check_day_bars_5m），而且前一個交易日的日K 也在
-    （昨高、昨低、昨收靠它）。其他的（盤中、剛收盤、少一根、停牌過）都不列，前端照舊問單檔。
-    回 {代號: {"m5": [[開, 高, 低, 收] × 54（09:00 起每 5 分鐘）], "d1": [[日期, 開, 高, 低, 收], …舊到新]}}。"""
+    只給不會再變的：官方日K 已經出來、5 分K 對得上（見 _day_settled），而且前一個交易日的日K 也在（昨高、昨低、昨收靠它）。
+    其他的（盤中、剛收盤、漏收、停牌過）都不列，前端照舊問單檔。
+    回 {代號: {"m5": [[開, 高, 低, 收] 或 null（那 5 分鐘沒成交） × 54（09:00 起每 5 分鐘）], "d1": [[日期, 開, 高, 低, 收], …舊到新]}}。"""
     day = date.fromisoformat(str(trade_date)[:10])
     wanted = list(dict.fromkeys(str(code).strip().upper() for code in codes))
     wanted = [code for code in wanted if code and code != OTC_INDEX_HUB_CODE][:DAY_BATCH_MAX_CODES]
@@ -400,7 +411,7 @@ def day_bars_batch(trade_date: str, codes: Any) -> dict[str, dict[str, Any]]:
         )
         daily_rows = fetch_rows(
             connection,
-            f"""SELECT stock_code, bar_time, open, high, low, close FROM bars_1d
+            f"""SELECT stock_code, bar_time, open, high, low, close, volume FROM bars_1d
                 WHERE stock_code IN ({marks}) AND bar_time >= ? AND bar_time < ? || 'z' ORDER BY stock_code, bar_time""",
             (*wanted, since, day_text), by="stock_code",
         )
@@ -416,29 +427,29 @@ def day_bars_batch(trade_date: str, codes: Any) -> dict[str, dict[str, Any]]:
             "ts": int(moment.timestamp() * 1000), "open": float(row["open"]), "high": float(row["high"]),
             "low": float(row["low"]), "close": float(row["close"]), "volume": int(row["volume"] or 0),
         })
-    official: dict[str, dict[str, float]] = {}
+    official: dict[str, tuple[dict[str, float], float]] = {}
     before: dict[str, list[list[Any]]] = {}
     for row in daily_rows:
         code, when = row["stock_code"], str(row["bar_time"])[:10]
         if when == day_text:
             prices = _official_prices(row)
             if prices is not None:
-                official[code] = prices
+                official[code] = (prices, float(row["volume"] or 0))
         else:
             before.setdefault(code, []).append([when, float(row["open"]), float(row["high"]), float(row["low"]), float(row["close"])])
     yesterday = previous_trading_day(day_text).isoformat()
+    open_ts = int(datetime(day.year, day.month, day.day, *SESSION_OPEN, tzinfo=TW_TZ).timestamp() * 1000)
     out: dict[str, dict[str, Any]] = {}
     for code in wanted:
-        mine = bars.get(code) or []
-        if len(mine) != FULL_SESSION_BAR_COUNT or code not in official or (before.get(code) or [[""]])[-1][0] != yesterday:
+        mine = bars.get(code)
+        if not mine or code not in official or (before.get(code) or [[""]])[-1][0] != yesterday or not _day_settled(mine, *official[code]):
             continue
-        if not check_day_bars_5m(mine, official[code])["complete"]:
-            continue
-        mine.sort(key=lambda bar: bar["ts"])
-        out[code] = {
-            "m5": [[bar["open"], bar["high"], bar["low"], bar["close"]] for bar in mine],
-            "d1": before[code][-DAY_BATCH_PREV_DAYS:],
-        }
+        slots: list[Any] = [None] * FULL_SESSION_BAR_COUNT
+        for bar in mine:
+            slot, rest = divmod(bar["ts"] - open_ts, FULL_SESSION_BAR_SECONDS * 1000)
+            if rest == 0 and 0 <= slot < FULL_SESSION_BAR_COUNT:
+                slots[slot] = [bar["open"], bar["high"], bar["low"], bar["close"]]
+        out[code] = {"m5": slots, "d1": before[code][-DAY_BATCH_PREV_DAYS:]}
     return out
 
 

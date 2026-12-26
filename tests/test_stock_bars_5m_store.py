@@ -317,11 +317,11 @@ class DayBarsBatchTests(unittest.TestCase):
             {"ts": start + i * 300_000, "open": close, "high": close + 1 + (i == 0), "low": close - 1, "close": close + i / 100, "volume": 5}
             for i in range(54) if i != skip])
 
-    def _daily(self, code: str, rows: dict[str, tuple[float, float, float, float]]) -> None:
+    def _daily(self, code: str, rows: dict[str, tuple[float, float, float, float]], volume: int = 270) -> None:
         with get_connection() as connection:
             connection.executemany(
-                "INSERT INTO bars_1d (stock_code, bar_time, open, high, low, close, volume) VALUES (?, ?, ?, ?, ?, ?, 10)",
-                [(code, f"{day}T00:00:00+00:00", *prices) for day, prices in rows.items()])
+                "INSERT INTO bars_1d (stock_code, bar_time, open, high, low, close, volume) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [(code, f"{day}T00:00:00+00:00", *prices, volume) for day, prices in rows.items()])
 
     def test_returns_complete_day_and_last_five_daily_bars_before_it(self) -> None:
         self._day("9101")
@@ -351,6 +351,16 @@ class DayBarsBatchTests(unittest.TestCase):
         self._daily("9102", {"2026-09-24": (110.0, 112.0, 99.0, 100.53)})
         self._daily("9103", {"2026-09-22": (1.0, 1.0, 1.0, 1.0)})
         self.assertEqual(list(day_bars_batch("2026-09-24", ["9101", "9102", "9103", "9104", "9105"])), ["9105"])
+
+    def test_quiet_five_minutes_are_not_missing_data(self) -> None:
+        """冷門股某 5 分鐘沒成交：開高低收對得上、量也沒少 → 給，那一格是 null；量少太多＝漏收，不給。"""
+        for code, volume in (("9201", 265), ("9202", 300)):
+            self._day(code, skip=20)
+            self._daily(code, {"2026-09-23": (99.0, 101.0, 98.0, 100.0), "2026-09-24": (100.0, 102.0, 99.0, 100.53)}, volume)
+        got = day_bars_batch("2026-09-24", ["9201", "9202"])
+        self.assertEqual(list(got), ["9201"])
+        self.assertEqual([i for i, bar in enumerate(got["9201"]["m5"]) if bar is None], [20])
+        self.assertEqual((len(got["9201"]["m5"]), got["9201"]["m5"][21][3]), (54, 100.21))
 
     def test_endpoint_only_reads_the_database(self) -> None:
         import persistent_app
