@@ -71,6 +71,7 @@ class ComputeSnapshotTests(unittest.TestCase):
         self.assertTrue(result["stocks"]["E"]["limitDown"]); self.assertFalse(result["stocks"]["E"]["limitUp"])
         d = result["stocks"]["D"]
         self.assertEqual((d["close"], d["prevClose"], d["change"], d["pct"]), (20.0, None, None, None))
+        self.assertEqual((a["open"], a["high"], a["low"]), (None, None, None))   # 舊格式只有收盤、量：開高低是 None，不是 0
 
     def test_trading_day_afternoon_is_not_held(self) -> None:
         with patch.object(module, "STOCK_GROUPS", FAKE_GROUPS), patch.object(module, "_load_recent_bars", lambda codes, today: _bars()):
@@ -115,8 +116,15 @@ class DatabaseBackedTests(unittest.TestCase):
         t = result["stocks"]["2330"]
         self.assertEqual((t["close"], t["prevClose"], t["change"], t["pct"], t["volume"]), (110.0, 100.0, 10.0, 10.0, 2000))
         self.assertTrue(t["limitUp"])
+        self.assertEqual((t["open"], t["high"], t["low"]), (110.0, 111.0, 109.0))   # 2026-12-26：休市日也要有當天的開高低
         h = result["stocks"]["2317"]
         self.assertEqual((h["close"], h["pct"], h["volume"]), (251.0, None, 86))
+
+    def test_missing_open_high_low_stay_empty(self) -> None:
+        save_bars("bars_1d", "9104", [{"time": datetime(2026, 10, 2, tzinfo=UTC), "open": 0, "high": 0, "low": 0, "close": 12.5, "volume": 3}])
+        with patch.object(module, "STOCK_GROUPS", {"測試": [("9104", "測試股")]}):
+            row = module.compute_session_close(SUNDAY)["stocks"]["9104"]
+        self.assertEqual((row["close"], row["open"], row["high"], row["low"]), (12.5, None, None, None))
 
     def test_official_closes_give_the_latest_day_for_every_stock(self) -> None:
         # 2026-12-22 使用者：收盤後沒有成交價的冷門股網站拿委買委賣中間價，要改用官方收盤價；族群表沒有的股票（自選股、細產業）也要有
