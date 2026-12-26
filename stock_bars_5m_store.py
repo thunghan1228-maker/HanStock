@@ -18,6 +18,7 @@ from typing import Any
 from database import get_connection, initialize_database, save_bars
 from packed_rows import fetch_rows
 from otc_index import OTC_INDEX_HUB_CODE, TW_TZ, is_regular_otc_session
+from trading_days import previous_trading_day
 
 # 只留最近幾個日曆天：660 檔 × 每天 54 根，留太久資料庫會一直長；種子只要昨天那幾根。
 # 2026-12-08 15 → 25：RSI 共振 15 分K 的 200 根均線要 600 根 5 分K（約 11～12 個交易日），15 個日曆天不夠
@@ -367,6 +368,78 @@ def coverage_reports_for_day(trade_date: str, codes: Any = None) -> dict[str, di
                **check_day_bars_5m(by_code.get(code, []), official.get(code))}
         for code in sorted(targets)
     }
+
+
+DAY_BATCH_MAX_CODES = 200
+DAY_BATCH_PREV_DAYS = 5        # 那天以前帶幾根日K（首頁 905／1+2 看昨高、昨低、昨收）
+DAY_BATCH_LOOKBACK_DAYS = 30   # 日K 往前找多遠（春節連假也夠；停牌更久的不給，前端改問單檔的）
+
+
+def day_bars_batch(trade_date: str, codes: Any) -> dict[str, dict[str, Any]]:
+    """一天、很多檔一次給（只讀資料庫：不訂閱、不抓永豐）：那天 54 根 5 分K＋那天以前最後 5 根日K。
+
+    2026-12-26 例行檢查：首頁 905／1+2 突破、跌破四欄開網頁要一檔一檔問 124 檔 × 2 次，23 秒才列完；
+    而且單檔那支（/api/hub/history5m）每問一次就去訂閱那檔、背景抓永豐的歷史 kbars。
+    只給不會再變的：官方日K 已經出來、54 根都在、開高低收也對得上（見 check_day_bars_5m），而且前一個交易日的日K 也在
+    （昨高、昨低、昨收靠它）。其他的（盤中、剛收盤、少一根、停牌過）都不列，前端照舊問單檔。
+    回 {代號: {"m5": [[開, 高, 低, 收] × 54（09:00 起每 5 分鐘）], "d1": [[日期, 開, 高, 低, 收], …舊到新]}}。"""
+    day = date.fromisoformat(str(trade_date)[:10])
+    wanted = list(dict.fromkeys(str(code).strip().upper() for code in codes))
+    wanted = [code for code in wanted if code and code != OTC_INDEX_HUB_CODE][:DAY_BATCH_MAX_CODES]
+    if not wanted:
+        return {}
+    initialize_database()
+    marks = ",".join("?" * len(wanted))
+    day_text, since = day.isoformat(), (day - timedelta(days=DAY_BATCH_LOOKBACK_DAYS)).isoformat()
+    with get_connection() as connection:
+        rows = fetch_rows(
+            connection,
+            f"""SELECT stock_code, bar_time, open, high, low, close, volume FROM bars_5m
+                WHERE stock_code IN ({marks}) AND bar_time >= ? AND bar_time < ? || 'z' ORDER BY stock_code, bar_time""",
+            (*wanted, day_text, day_text), by="stock_code",
+        )
+        daily_rows = fetch_rows(
+            connection,
+            f"""SELECT stock_code, bar_time, open, high, low, close FROM bars_1d
+                WHERE stock_code IN ({marks}) AND bar_time >= ? AND bar_time < ? || 'z' ORDER BY stock_code, bar_time""",
+            (*wanted, since, day_text), by="stock_code",
+        )
+    bars: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        try:
+            moment = datetime.fromisoformat(str(row["bar_time"]))
+        except ValueError:
+            continue
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=TW_TZ)
+        bars.setdefault(row["stock_code"], []).append({
+            "ts": int(moment.timestamp() * 1000), "open": float(row["open"]), "high": float(row["high"]),
+            "low": float(row["low"]), "close": float(row["close"]), "volume": int(row["volume"] or 0),
+        })
+    official: dict[str, dict[str, float]] = {}
+    before: dict[str, list[list[Any]]] = {}
+    for row in daily_rows:
+        code, when = row["stock_code"], str(row["bar_time"])[:10]
+        if when == day_text:
+            prices = _official_prices(row)
+            if prices is not None:
+                official[code] = prices
+        else:
+            before.setdefault(code, []).append([when, float(row["open"]), float(row["high"]), float(row["low"]), float(row["close"])])
+    yesterday = previous_trading_day(day_text).isoformat()
+    out: dict[str, dict[str, Any]] = {}
+    for code in wanted:
+        mine = bars.get(code) or []
+        if len(mine) != FULL_SESSION_BAR_COUNT or code not in official or (before.get(code) or [[""]])[-1][0] != yesterday:
+            continue
+        if not check_day_bars_5m(mine, official[code])["complete"]:
+            continue
+        mine.sort(key=lambda bar: bar["ts"])
+        out[code] = {
+            "m5": [[bar["open"], bar["high"], bar["low"], bar["close"]] for bar in mine],
+            "d1": before[code][-DAY_BATCH_PREV_DAYS:],
+        }
+    return out
 
 
 def prune_stock_bars_5m(keep_calendar_days: int = KEEP_CALENDAR_DAYS, today: str | None = None) -> int:

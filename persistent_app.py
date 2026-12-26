@@ -2788,6 +2788,20 @@ def get_strategy_history_5m(
     return get_stock_history_bars_5m(code, calendar_days=calendar_days, blocking=False)   # 圖表請求不等 Shioaji kbars（常常 30 秒才逾時），背景補、前端會重抓
 
 
+@app.get("/api/hub/day-bars")
+def get_day_bars(date: str = Query(..., pattern=r"^\d{4}-\d{2}-\d{2}$"), codes: str = Query(..., max_length=2400)) -> dict[str, Any]:
+    """一天、很多檔的 5 分K＋前幾根日K 一次給（首頁 905／1+2 突破、跌破那幾欄，2026-12-26）。只讀資料庫：不訂閱、不抓永豐。
+    沒列出來的＝那天存的 5 分K 不完整（或沒有），前端改問單檔的 history5m。"""
+    from stock_bars_5m_store import day_bars_batch
+
+    try:
+        stocks = day_bars_batch(date, codes.split(","))
+    except ValueError as exc:
+        from fastapi import HTTPException
+        raise HTTPException(status_code=422, detail="date 必須是 YYYY-MM-DD") from exc
+    return {"status": "ok", "date": date, "stocks": stocks}
+
+
 @app.get("/api/hub/history1m/{stock_code}")
 def get_strategy_history_1m(
     stock_code: str,

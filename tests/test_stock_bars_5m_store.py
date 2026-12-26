@@ -13,6 +13,7 @@ from stock_bars_5m_store import (
     bars_5m_coverage_report,
     check_day_bars_5m,
     coverage_reports_for_day,
+    day_bars_batch,
     merge_fallback_bar,
     prices_match,
     tick_size,
@@ -295,6 +296,73 @@ class MergeFallbackBarTests(unittest.TestCase):
     def test_no_db_bar_takes_the_fallback(self):
         yahoo = {"ts": 1, "open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0, "volume": 0}
         self.assertEqual(merge_fallback_bar(None, yahoo), yahoo)
+
+
+class DayBarsBatchTests(unittest.TestCase):
+    """首頁 905／1+2 那幾欄一次要一百多檔的「一天 5 分K＋前幾根日K」（2026-12-26 例行檢查）。"""
+
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.db_patch = patch.object(database, "DATABASE_PATH", Path(self.temp_dir.name) / "test.db")
+        self.db_patch.start()
+        initialize_database()
+
+    def tearDown(self):
+        self.db_patch.stop()
+        self.temp_dir.cleanup()
+
+    def _day(self, code: str, day: int = 24, skip: int | None = None, close: float = 100.0) -> None:
+        start = _ts(day, 9, 0)
+        save_stock_bars_5m(code, [
+            {"ts": start + i * 300_000, "open": close, "high": close + 1 + (i == 0), "low": close - 1, "close": close + i / 100, "volume": 5}
+            for i in range(54) if i != skip])
+
+    def _daily(self, code: str, rows: dict[str, tuple[float, float, float, float]]) -> None:
+        with get_connection() as connection:
+            connection.executemany(
+                "INSERT INTO bars_1d (stock_code, bar_time, open, high, low, close, volume) VALUES (?, ?, ?, ?, ?, ?, 10)",
+                [(code, f"{day}T00:00:00+00:00", *prices) for day, prices in rows.items()])
+
+    def test_returns_complete_day_and_last_five_daily_bars_before_it(self) -> None:
+        self._day("9101")
+        self._day("9101", day=23, close=50.0)      # 別天的不混進來
+        self._daily("9101", {f"2026-09-{d:02d}": (d, d + 1, d - 1, d + 0.5) for d in (14, 15, 16, 17, 18, 21, 22, 23)})
+        self._daily("9101", {"2026-09-24": (100, 102, 99, 100.53), "2026-09-25": (1, 1, 1, 1)})
+        got = day_bars_batch("2026-09-24", ["9101", " 9101 ", "", "9999"])
+        self.assertEqual(list(got), ["9101"])
+        self.assertEqual(len(got["9101"]["m5"]), 54)
+        self.assertEqual(got["9101"]["m5"][0], [100.0, 102.0, 99.0, 100.0])
+        self.assertEqual(got["9101"]["m5"][-1], [100.0, 101.0, 99.0, 100.53])
+        self.assertEqual([row[0] for row in got["9101"]["d1"]], ["2026-09-17", "2026-09-18", "2026-09-21", "2026-09-22", "2026-09-23"])
+        self.assertEqual(got["9101"]["d1"][-1], ["2026-09-23", 23.0, 24.0, 22.0, 23.5])
+
+    def test_incomplete_or_wrong_days_are_left_out(self) -> None:
+        prev = {"2026-09-23": (99.0, 101.0, 98.0, 100.0)}
+        self._day("9101", skip=0)            # 少 09:00 那根：905 高會算錯
+        self._day("9102")                    # 開盤價跟官方對不上（開盤那幾分鐘漏掉）
+        self._day("9103")                    # 前一個交易日沒有日K（停牌、還沒收到）：昨高、昨收會拿到更早的
+        self._day("9104")                    # 官方日K還沒出來（剛收盤）：之後還會校正，先不給
+        self._day("9105")                    # 都齊了
+        same = {"2026-09-24": (100.0, 102.0, 99.0, 100.53)}
+        for code in ("9101", "9102", "9104", "9105"):
+            self._daily(code, prev)
+        for code in ("9101", "9103", "9105"):
+            self._daily(code, same)
+        self._daily("9102", {"2026-09-24": (110.0, 112.0, 99.0, 100.53)})
+        self._daily("9103", {"2026-09-22": (1.0, 1.0, 1.0, 1.0)})
+        self.assertEqual(list(day_bars_batch("2026-09-24", ["9101", "9102", "9103", "9104", "9105"])), ["9105"])
+
+    def test_endpoint_only_reads_the_database(self) -> None:
+        import persistent_app
+
+        self._day("9101")
+        self._daily("9101", {"2026-09-23": (99.0, 101.0, 98.0, 100.0), "2026-09-24": (100.0, 102.0, 99.0, 100.53)})
+        with patch.object(persistent_app, "get_stock_history_bars_5m", side_effect=AssertionError("不能走單檔那條")):
+            got = persistent_app.get_day_bars(date="2026-09-24", codes="9101,9102")
+        self.assertEqual((got["status"], got["date"], list(got["stocks"])), ("ok", "2026-09-24", ["9101"]))
+        with self.assertRaises(Exception) as caught:
+            persistent_app.get_day_bars(date="2026-13-40", codes="9101")
+        self.assertEqual(getattr(caught.exception, "status_code", None), 422)
 
 
 if __name__ == "__main__":
