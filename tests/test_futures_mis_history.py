@@ -117,6 +117,18 @@ class ParseChartTests(StoreTestCase):
         self.assertEqual(module.parse_chart("TXFL6-F", {"RtData": {"Ticks": [["bad"], ["084600", "", "1", "1", "1", "1"]]}}, now=tw(12, 11, 9, 0)), [])
 
 
+class CollectorStatusTests(StoreTestCase):
+    def test_blocked_requests_show_up_as_the_last_error(self) -> None:
+        # 2026-12-26 例行檢查：期交所整批回 403、一根都沒收到，狀態卻是沒有錯誤
+        bad = {"market": "0", "stored": {}, "skipped": {}, "errors": {"list:TXF": "HTTPError: 403", "list:CDF": "HTTPError: 403"}}
+        with patch.object(module, "collect_session", return_value=bad), patch.object(module, "collect_ok", return_value=False):
+            module.run_collect("0", tw(12, 11, 13, 50))
+        self.assertEqual(module.collector_status()["lastError"], "list:TXF：HTTPError: 403；list:CDF：HTTPError: 403")
+        with patch.object(module, "collect_session", return_value={**bad, "errors": {}}), patch.object(module, "collect_ok", return_value=True):
+            module.run_collect("0", tw(12, 11, 13, 50))
+        self.assertIsNone(module.collector_status()["lastError"])
+
+
 class StoreAndServeTests(StoreTestCase):
     def test_record_chart_writes_only_changed_bars(self) -> None:
         first = chart(minutes(8, 45, 3), "20261211")

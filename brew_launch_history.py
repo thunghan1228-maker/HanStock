@@ -673,6 +673,8 @@ def fetch_mis_quotes(codes: list[str], markets: dict[str, str], *, fetcher: Call
             out[code] = {
                 "price": price, "prevClose": prev_close, "volume": int(_num(item.get("v")) or 0),
                 "open": _num(item.get("o")), "name": str(item.get("n") or "").strip() or None,
+                # 2026-12-26：今天到目前的最高、最低（283「盤中最高漲幅」要用；盤前試撮還沒有真的成交，不給）
+                "high": None if source == "preopen" else _num(item.get("h")), "low": None if source == "preopen" else _num(item.get("l")),
                 "quoteDate": f"{day[:4]}-{day[4:6]}-{day[6:8]}" if len(day) == 8 else None,
                 "quoteTime": str(item.get("t") or "") or None,
                 "limitUp": limit_up_price is not None and price >= limit_up_price - 1e-6,
@@ -732,6 +734,12 @@ def _reset_group_quotes() -> None:
         _group_quotes_fetch_locks.clear()
 
 
+def _day_edge(pick: Callable[..., float], *values: Any) -> float | None:
+    """今天的最高（pick＝max）或最低（pick＝min）：幾個來源裡有給的（大於 0）挑一個；都沒有＝None。"""
+    known = [float(v) for v in values if isinstance(v, (int, float)) and v > 0]
+    return pick(known) if known else None
+
+
 def _tick_quote(tick: dict[str, Any] | None, day: str) -> tuple[dict[str, Any], str] | None:
     """一筆 Shioaji 逐筆成交轉成 group_quotes 的一格（價／漲跌／量／漲停跌停）；試撮、零股、暫停、不是今天的不算。"""
     if not tick or tick.get("simtrade") or tick.get("intraday_odd") or tick.get("suspend"):
@@ -748,7 +756,8 @@ def _tick_quote(tick: dict[str, Any] | None, day: str) -> tuple[dict[str, Any], 
     up, down = limit_prices(prev)
     return {
         "price": close, "prevClose": prev, "change": round(close - prev, 4), "changePercent": (close - prev) / prev * 100,
-        "open": tick.get("open"), "limitUp": close >= up - 1e-6, "limitDown": close <= down + 1e-6,
+        "open": tick.get("open"), "high": _day_edge(max, tick.get("high"), close), "low": _day_edge(min, tick.get("low"), close),
+        "limitUp": close >= up - 1e-6, "limitDown": close <= down + 1e-6,
         "volume": total, "name": None, "priceSource": "tick",
     }, stamp[11:19]
 
@@ -784,7 +793,7 @@ def _quote_from_best(q: dict[str, Any], *, stale: bool = False) -> dict[str, Any
     price, prev = q["price"], q["prevClose"]
     out = {
         "price": price, "prevClose": prev, "change": round(price - prev, 4), "changePercent": (price - prev) / prev * 100,
-        "open": q.get("open"), "limitUp": bool(q.get("limitUp")), "limitDown": bool(q.get("limitDown")),
+        "open": q.get("open"), "high": q.get("high"), "low": q.get("low"), "limitUp": bool(q.get("limitUp")), "limitDown": bool(q.get("limitDown")),
         "volume": q.get("volume"), "name": q.get("name"), "priceSource": q.get("priceSource"),
         "quoteDate": q.get("quoteDate"), "quoteTime": q.get("quoteTime"),
     }
@@ -1013,7 +1022,7 @@ def _overlay_preopen_ticks(payload: dict[str, Any], ticks: dict[str, Any], now: 
         merged[code] = {
             **old,
             "price": close, "prevClose": prev, "change": round(close - prev, 4), "changePercent": (close - prev) / prev * 100,
-            "volume": None, "limitUp": close >= up - 1e-6, "limitDown": close <= down + 1e-6, "preopen": True,
+            "volume": None, "high": None, "low": None, "limitUp": close >= up - 1e-6, "limitDown": close <= down + 1e-6, "preopen": True,
         }
         clock = stamp[11:19]
         if clock > latest_clock:
@@ -1114,6 +1123,7 @@ def overlay_realtime_ticks(payload: dict[str, Any], ticks: dict[str, Any] | None
             "changePercent": (close - prev) / prev * 100,
             "volume": max(total, old.get("volume") or 0),
             "open": old.get("open") or tick.get("open"),
+            "high": _day_edge(max, old.get("high"), tick.get("high"), close), "low": _day_edge(min, old.get("low"), tick.get("low"), close),
             "limitUp": (bool(old.get("limitUp")) and was_locked) or close >= up - 1e-6,
             "limitDown": (bool(old.get("limitDown")) and was_locked) or close <= down + 1e-6,
             "priceSource": "tick",

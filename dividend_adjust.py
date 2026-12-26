@@ -36,6 +36,8 @@ from price_adjust import adjust_bars
 TW_TZ = timezone(timedelta(hours=8))
 MIN_FACTOR = 0.4           # 一次除權息價格掉超過六成不合理（配股最多也才到 0.67）：資料怪就不套
 MAX_FACTOR = 1.6
+DEEP_MIN_FACTOR = 0.1      # 2026-12-26：上櫃真的有一檔配股配到只剩兩成四；低於 0.4 的，要交易所的開盤基準價也對得上（差 2% 以內）才算數
+DEEP_BASE_TOLERANCE = 0.02
 SCORE_SKIP_SOURCES = ("tpex",)   # 均線分數不用的事件來源（上櫃除息老師沒還原，見檔頭說明）
 TWSE_DIVIDEND_URL = "https://www.twse.com.tw/rwd/zh/exRight/TWT49U"
 # 要的檔數在這以下就只讀那幾檔（主鍵以代號開頭）。每讀一筆都要跟背景執行緒搶一次執行權（GIL），
@@ -136,13 +138,14 @@ def parse_table(payload: Any, *, source: str) -> list[dict[str, Any]]:
         if not day or not code or not prev or not ref:
             continue
         factor = ref / prev
-        if factor == 1.0 or not (MIN_FACTOR <= factor <= MAX_FACTOR):
+        base = _price(row[i_base]) if i_base is not None and i_base < len(row) else None
+        deep = DEEP_MIN_FACTOR <= factor < MIN_FACTOR and bool(base) and abs(base / ref - 1) <= DEEP_BASE_TOLERANCE
+        if factor == 1.0 or not (deep or MIN_FACTOR <= factor <= MAX_FACTOR):
             continue
         note = str(row[i_kind]).strip() if i_kind is not None and i_kind < len(row) else None
         if not note or ("息" not in note and "權" not in note):   # 2026-12-03：除權、除權息也存（K 線圖蔡老師版照 XQ 還原日線要用）；均線分數照舊只用純除息（load_events 預設濾掉）
             continue
-        base = _price(row[i_base]) if i_base is not None and i_base < len(row) else None
-        if base and not MIN_FACTOR <= base / prev <= MAX_FACTOR:      # 欄位跑掉、打錯：當作沒有
+        if base and not deep and not MIN_FACTOR <= base / prev <= MAX_FACTOR:      # 欄位跑掉、打錯：當作沒有
             base = None
         out.append({"code": code, "date": day, "prevClose": prev, "refPrice": ref, "factor": factor, "source": source, "note": note,
                     "basePrice": base})
@@ -203,7 +206,7 @@ def load_events(codes: Iterable[str] | None = None, *, skip_sources: Iterable[st
     out: dict[str, list[tuple[str, float]]] = {}
     for r in rows:
         code, factor = str(r["stock_code"]), float(r["factor"])
-        if (wanted is not None and code not in wanted) or not (MIN_FACTOR <= factor <= MAX_FACTOR):
+        if (wanted is not None and code not in wanted) or not (DEEP_MIN_FACTOR <= factor <= MAX_FACTOR):   # 低於 MIN_FACTOR 的，存進來的時候已經對過開盤基準價
             continue
         out.setdefault(code, []).append((str(r["ex_date"]), factor))
     return out

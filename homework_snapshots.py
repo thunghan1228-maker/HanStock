@@ -167,7 +167,8 @@ def clean_payload(raw: Any) -> dict[str, Any]:
 
 
 def save_snapshot(raw: Any, *, now: Optional[datetime] = None) -> dict[str, Any]:
-    """前端送來的一份紀錄；不是今天或不是現在這個時段的不收，同一時段已經有的不覆蓋。"""
+    """前端送來的一份紀錄；不是今天或不是現在這個時段的不收，同一時段已經有的不覆蓋。
+    2026-12-26：例外是規則版本（rv）比較新的——改規則前就開著、還沒重新整理的舊分頁先送了舊規則那份，新規則算的可以換掉它。"""
     now = now or datetime.now(TW_TZ)
     if not isinstance(raw, dict):
         raise ValueError("格式不對")
@@ -189,6 +190,12 @@ def save_snapshot(raw: Any, *, now: Optional[datetime] = None) -> dict[str, Any]
             (date, slot, json.dumps(payload, ensure_ascii=False, separators=(",", ":")), now.isoformat(timespec="seconds")),
         )
         saved = cursor.rowcount > 0
+        if not saved and payload["rv"]:
+            row = connection.execute("SELECT payload FROM homework_snapshots WHERE trade_date = ? AND slot = ?", (date, slot)).fetchone()
+            if row and payload["rv"] > (json.loads(row["payload"]).get("rv") or 0):
+                connection.execute("UPDATE homework_snapshots SET payload = ?, created_at = ? WHERE trade_date = ? AND slot = ?",
+                                   (json.dumps(payload, ensure_ascii=False, separators=(",", ":")), now.isoformat(timespec="seconds"), date, slot))
+                saved = True
         if saved:
             cutoff = (now - timedelta(days=KEEP_DAYS)).strftime("%Y-%m-%d")
             connection.execute("DELETE FROM homework_snapshots WHERE trade_date < ?", (cutoff,))

@@ -21,6 +21,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Optional
 
+import day_versions
 from chips_daily import _default_fetcher, _mirror_url
 from database import get_connection, initialize_database
 
@@ -36,6 +37,7 @@ TURN_YOY = 30.0             # 單季 EPS 年增 ≥30% 或轉盈：橘；≥100%
 _state: dict[str, Any] = {"lastCollect": None, "lastError": None, "result": None, "indexUpdated": None}
 _lock = threading.Lock()
 _cache: dict[str, Any] = {"key": None, "singles": None}
+_boards: dict[str, dict[str, Any]] = {}   # EPS 榜算好的：季 → {singles、since、version、value}
 _thread: Optional[threading.Thread] = None
 
 
@@ -295,6 +297,11 @@ def eps_board(season: str | None = None) -> dict[str, Any]:
     if season not in seasons:
         raise LookupError(f"{season} 沒有財報資料")
     singles = all_singles()
+    # 2026-12-26 例行檢查：每次都整張重算（0.6～1 秒）。財報沒有更新（all_singles 還是同一份）、用到的那段日K也沒有寫進新的，就給上次算好的
+    with _lock:
+        kept = _boards.get(season)
+    if kept and kept["singles"] is singles and kept["version"] == day_versions.bars_1d.between(kept["since"], "9999-12-31"):
+        return kept["value"]
     prev_season, last_season = _prev(season), _last_year(season)
     rows: list[dict[str, Any]] = []
     for code, lst in singles.items():
@@ -319,6 +326,7 @@ def eps_board(season: str | None = None) -> dict[str, Any]:
             "SELECT code, name, market FROM fin_season_cum WHERE season = ?", (season,)).fetchall()}
     known_days = sorted({r["announce"] for r in rows if r["known"] and r["announce"]})
     since = (datetime.strptime(known_days[0], "%Y-%m-%d") - timedelta(days=12)).strftime("%Y-%m-%d") if known_days else None
+    version = day_versions.bars_1d.between(since or "9999-12-31", "9999-12-31")
     series = _closes(sorted({r["code"] for r in rows}), since) if since else {}
     out = []
     for r in rows:
@@ -330,9 +338,14 @@ def eps_board(season: str | None = None) -> dict[str, Any]:
         out.append([r[k] for k in EPS_BOARD_FIELDS])
     out.sort(key=lambda x: (x[5] is None, -(x[5] or 0), x[0]))
     price_date = max((v[-1][0] for v in series.values() if v), default=None)
-    return {"status": "ok", "season": season, "label": f"{season[:4]} Q{season[5]}", "seasons": seasons, "prevSeason": prev_season, "lastYearSeason": last_season,
-            "fields": EPS_BOARD_FIELDS, "rows": out, "published": len(out), "announceDays": known_days, "latestDay": known_days[-1] if known_days else None,
-            "priceDate": price_date}
+    value = {"status": "ok", "season": season, "label": f"{season[:4]} Q{season[5]}", "seasons": seasons, "prevSeason": prev_season, "lastYearSeason": last_season,
+             "fields": EPS_BOARD_FIELDS, "rows": out, "published": len(out), "announceDays": known_days, "latestDay": known_days[-1] if known_days else None,
+             "priceDate": price_date}
+    with _lock:
+        _boards[season] = {"singles": singles, "since": since or "9999-12-31", "version": version, "value": value}
+        for old in sorted(_boards)[:-4]:   # 只留最近 4 季
+            del _boards[old]
+    return value
 
 
 def collector_status() -> dict[str, Any]:

@@ -18,6 +18,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+import day_base
 from database import get_connection, initialize_database
 from packed_rows import fetch_rows
 from stock_groups import STOCK_GROUPS
@@ -116,6 +117,8 @@ def compute_session_close(now: datetime | None = None) -> dict[str, Any]:
     session = dates[0] if dates else None
     prev_session = dates[1] if len(dates) > 1 else None
     stocks: dict[str, dict[str, Any]] = {}
+    # 除權息、減資那天的漲跌、漲跌停從交易所的基準價算（2026-12-26；盤中即時報價本來就這樣），prevClose 也給基準價
+    bases = day_base.load(prev_session, session) if session and prev_session else {}
     if session:
         for code, by_day in bars.items():
             bar = by_day.get(session)
@@ -123,14 +126,16 @@ def compute_session_close(now: datetime | None = None) -> dict[str, Any]:
                 continue
             close, volume, day_open, day_high, day_low = (*bar, None, None, None)[:5]
             prev_bar = by_day.get(prev_session) if prev_session else None
-            prev_close = prev_bar[0] if prev_bar else None
+            before = (bases.get(code), prev_session, prev_bar[0], session) if prev_bar else None
+            prev_close = day_base.base_price(*before) if before else None
             entry: dict[str, Any] = {
                 "close": close, "prevClose": prev_close, "change": None, "pct": None,
                 "volume": volume, "limitUp": False, "limitDown": False,
                 "open": day_open, "high": day_high, "low": day_low,
             }
             if prev_close:
-                up, down = limit_prices(prev_close)
+                up_base, down_base = day_base.limit_bases(*before)
+                up, down = limit_prices(up_base)[0], limit_prices(down_base)[1]
                 entry.update({
                     "change": round(close - prev_close, 2),
                     "pct": round((close / prev_close - 1) * 100, 2),
