@@ -2791,7 +2791,7 @@ def get_strategy_history_5m(
 @app.get("/api/hub/day-bars")
 def get_day_bars(date: str = Query(..., pattern=r"^\d{4}-\d{2}-\d{2}$"), codes: str = Query(..., max_length=2400)) -> dict[str, Any]:
     """一天、很多檔的 5 分K＋前幾根日K 一次給（首頁 905／1+2 突破、跌破那幾欄，2026-12-26）。只讀資料庫：不訂閱、不抓永豐。
-    沒列出來的＝那天存的 5 分K 不完整（或沒有），前端改問單檔的 history5m。"""
+    沒列出來的＝那天存的 5 分K 還會變、漏收（或沒有），前端改問單檔的 history5m。"""
     from stock_bars_5m_store import day_bars_batch
 
     try:
