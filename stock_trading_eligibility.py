@@ -506,10 +506,10 @@ def _credit_flags(row: Any) -> tuple[bool, bool]:
 
 
 def _credit_refresh_seconds(now_tw: Optional[datetime] = None) -> float:
-    """信用額度多久查一輪：沒開盤的日子、而且手上已經有查到的結果 → 6 小時；其他（開盤日、還沒查到、日曆讀不到）→ 30 分鐘。"""
+    """信用額度多久查一輪：沒開盤的日子、而且上一輪完整查到 → 6 小時；其他（開盤日、還沒查到、上一輪出錯或有哪一批整批沒回、日曆讀不到）→ 30 分鐘。"""
     with _cache_lock:
-        filled = bool(_credit_cache)
-    if not filled:
+        clean = bool(_credit_cache) and _credit_status.get("error") is None and not _credit_status.get("emptyBatches")
+    if not clean:   # 重新啟動後第一輪只回一半的話，沒回的那些要照 30 分鐘再問，不能等 6 小時
         return CREDIT_REFRESH_SECONDS
     try:
         from trading_days import is_trading_day
@@ -529,7 +529,7 @@ def refresh_credit_flags(codes: Iterable[str], *, service: Any = None, force: bo
     _credit_last_run = now
     status: dict[str, Any] = {
         "lastRunAt": datetime.now(TW_TZ).isoformat(timespec="seconds"), "resolved": 0, "batches": 0, "missing": 0,
-        "missingSample": [], "error": None,
+        "missingSample": [], "emptyBatches": 0, "error": None,
     }
     try:
         resolved_service = service if service is not None else _default_service()
@@ -554,6 +554,8 @@ def refresh_credit_flags(codes: Iterable[str], *, service: Any = None, force: bo
                 except TypeError:
                     rows = enquire(batch)
                 status["batches"] += 1
+                if not rows:
+                    status["emptyBatches"] += 1     # 整批沒回（不是「這檔券商信用表沒有」）：這一輪不算完整
                 for row in rows or []:
                     code = str(_read(row, "stock_id", _as_mapping(row)) or "").strip().upper()
                     if not code:

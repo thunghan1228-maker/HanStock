@@ -253,16 +253,20 @@ class ScreenTests(unittest.TestCase):
             self.assertEqual(builds[-1], past); n = len(builds)
             module.screen({}, past)
             self.assertEqual(len(builds), n)                    # 剛算好：不重算
-            # 那一天的主力 5 分K 有新的寫進來 → 重算，而且看得到新的數字
+            # 那一天的主力 5 分K 有新的寫進來：10 分鐘內照舊用手上那份（跟以前一樣；回補一檔一檔寫的時候不會每個請求都重算）
             ts = int(datetime(2026, 10, 5, 10, 0, tzinfo=timezone(timedelta(hours=8))).timestamp() * 1000)
             main_force_store.save_main_force_bars("1111", "5m", [{"ts": ts, "main_force_available": True, "main_buy_volume": 700, "main_sell_volume": 100,
                                                                  "main_buy_amount": 7e5, "main_sell_amount": 1e5, "main_tick_count": 5, "total_amount": 1e8}])
+            module.screen({}, past)
+            self.assertEqual(len(builds), n)
+            clock["t"] += 700                                   # 過了 10 分鐘、版本變了 → 重算，而且看得到新的數字
             out = module.screen({}, past)
             self.assertEqual(len(builds), n + 1)
             self.assertEqual({r["code"]: r["mfnet"] for r in out["rows"]}["1111"], 600)
-            # 別天的主力寫入不影響這一天
+            # 別天的主力寫入不影響這一天：過了 10 分鐘也不重算
             other = int(datetime(2026, 10, 6, 10, 0, tzinfo=timezone(timedelta(hours=8))).timestamp() * 1000)
             main_force_store.save_main_force_bars("1111", "5m", [{"ts": other, "main_force_available": True, "main_buy_volume": 1, "main_sell_volume": 0}])
+            clock["t"] += 700
             module.screen({}, past)
             self.assertEqual(len(builds), n + 1)
             # 日K整表重寫過 → 重算
@@ -273,9 +277,11 @@ class ScreenTests(unittest.TestCase):
             before = module._cache[past][2]["futSource"]
             with module._lock:
                 module._futures["source"] = "另一個來源"
+            clock["t"] += 700
             self.assertEqual(module.screen({}, past)["futSource"], "另一個來源")
             self.assertEqual(len(builds), n + 3)
             self.assertNotEqual(before, "另一個來源")
+            clock["t"] += 700
             module.screen({}, past)
             self.assertEqual(len(builds), n + 3)
             # 最新一天不看這些版本，照舊只看 10 分鐘
@@ -286,6 +292,31 @@ class ScreenTests(unittest.TestCase):
                 module._futures["source"] = "再換一個"
             module.screen({}, latest)
             self.assertEqual(len(builds), m)
+
+    def test_one_build_at_a_time_even_when_versions_move(self) -> None:
+        """算到一半那一天的版本變了：後面來的請求等同一份，不會同一天兩份一起算。"""
+        import threading
+        import main_force_store
+        from datetime import datetime, timedelta, timezone
+
+        past = D[1]
+        module.screen({}, D[-1])
+        started, release, builds = threading.Event(), threading.Event(), []
+        real = module._facts
+
+        def slow(day, dates):
+            builds.append(day); started.set(); release.wait(5)
+            return real(day, dates)
+
+        with patch.object(module, "_facts", slow):
+            first = threading.Thread(target=lambda: module.screen({}, past)); first.start()
+            self.assertTrue(started.wait(5))
+            ts = int(datetime(2026, 10, 5, 10, 5, tzinfo=timezone(timedelta(hours=8))).timestamp() * 1000)
+            main_force_store.save_main_force_bars("1111", "5m", [{"ts": ts, "main_force_available": True, "main_buy_volume": 5, "main_sell_volume": 1}])
+            second = threading.Thread(target=lambda: module.screen({}, past)); second.start()
+            second.join(0.3)
+            release.set(); first.join(5); second.join(5)
+        self.assertEqual(builds, [past])
 
     def test_main_force_net_map_with_codes_matches_full_scan(self) -> None:
         import main_force_store

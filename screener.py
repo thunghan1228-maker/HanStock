@@ -480,26 +480,26 @@ def screen(raw: dict[str, Any] | None = None, date: str | None = None, *, in_uni
         raise LookupError(f"{day} 沒有資料（只能選最近 {len(dates)} 個交易日）")
     past = day != dates[-1]
     base_key = f"{day}|{dates[-1]}|{len(dates)}"
-    if past:
-        base_key += f"|{_past_tokens(day)}"     # 版本要在算之前拿
-
-    def keyed(source: Any) -> str:
-        return f"{base_key}|{source}" if past else base_key
-
+    tokens = _past_tokens(day) if past else None     # 版本要在算之前拿
+    now = time.time()
     with _lock:
         hit = _cache.get(day)
-        key = keyed(_futures["source"])
-    if hit and hit[0] == key and time.time() - hit[1] < (CACHE_SECONDS_PAST if past else CACHE_SECONDS):
+        source = _futures["source"]
+    # 10 分鐘內：跟以前一樣直接用（那一天正在回補主力時版本一直在變，不能每個請求都重算）。
+    # 往日的 10～30 分鐘：版本、股期清單來源都沒變才繼續用；最新一天照舊只記 10 分鐘。
+    age = now - hit[1] if hit and hit[0] == base_key else None
+    if age is not None and (age < CACHE_SECONDS or (past and age < CACHE_SECONDS_PAST and hit[3] == (tokens, source))):
         facts = hit[2]
     else:
         # 2026-12-11 例行檢查：收盤後快取失效時 7 個請求同時各算一次（每個 90 秒）→ 同一份只算一次，其他的等它
+        # （single_flight 的 key 不帶版本：算到一半版本變了，後面來的照樣等同一份，不會同一天兩份一起算）
         def build() -> dict[str, Any]:
             built = _facts(day, dates)
             with _lock:
-                _cache[day] = (keyed(built["futSource"]), time.time(), built)   # 記的是這一份實際用到的股期清單來源
+                _cache[day] = (base_key, time.time(), built, (tokens, built["futSource"]))   # 記的是這一份實際用到的股期清單來源
             return built
 
-        facts = single_flight(("screener", key), build)
+        facts = single_flight(("screener", base_key), build)
     sword = None
     if p["sword"] is not None:
         sword = (set(facts["maOrder"][:p["sword"]]), set(facts["chipOrder"][:p["sword"]]))

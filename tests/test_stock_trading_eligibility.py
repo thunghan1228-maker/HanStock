@@ -787,10 +787,12 @@ class FuturesKindsTests(unittest.TestCase):
         self.assertEqual(module.stock_futures_kinds("9102"), {"regular": True, "mini": False})
         self.assertEqual(module.stock_futures_kinds("9103"), {"regular": False, "mini": False})
         # 下一輪期交所還是抓不到：照樣報頂著用的那份（不再讀資料庫）
+        reads = []
         with patch.dict(os.environ, {"SHIOAJI_FUTURES_ENABLED": "false"}):
             status = module.refresh_futures_kinds(service=SimpleNamespace(api=None), force=True, taifex_contracts=self._taifex_down,
-                                                  stored_contracts=lambda: self.fail("手上有了就不用再讀資料庫"))
+                                                  stored_contracts=lambda: reads.append(1) or stored)
         self.assertEqual((status["source"], status["underlyings"], status["mini"]), ("stored", 2, 1))
+        self.assertEqual(reads, [])                                 # 手上有了就不用再讀資料庫
         # 期交所回來：整份換掉
         live = {"CDF": {"code": "9101", "name": "甲", "shares": 2000}, "ZZF": {"code": "9103", "name": "丙", "shares": 100}}
         status = module.refresh_futures_kinds(force=True, taifex_contracts=lambda: live, stored_contracts=lambda: stored)
@@ -849,8 +851,38 @@ class CreditRefreshIntervalTests(unittest.TestCase):
     def setUp(self):
         module._credit_cache.clear()
         module._credit_last_run = None
+        module._credit_status.update({"lastRunAt": None, "resolved": 0, "batches": 0, "missing": 0, "emptyBatches": 0, "error": None})
 
     tearDown = setUp
+
+    def test_half_answered_round_is_asked_again_in_thirty_minutes(self):
+        """重新啟動剛好在假日、第一輪有一批整批沒回：手上雖然有東西，還是照 30 分鐘再問（不能等 6 小時）。"""
+        from datetime import datetime
+        from types import SimpleNamespace
+
+        saturday = datetime(2026, 12, 26, 11, 0, tzinfo=module.TW_TZ)
+        calls = []
+
+        class Api:
+            def credit_enquires(self, batch, timeout=None):
+                calls.append(len(batch))
+                if lost["on"] and len(calls) == 2:
+                    return []
+                return [SimpleNamespace(stock_id=c.code, margin_loan_ratio=0.6, short_margin_ratio=0.9) for c in batch]
+
+        lost = {"on": True}
+        codes = [str(9000 + i) for i in range(module.CREDIT_BATCH_SIZE * 2)]
+        service = SimpleNamespace(api=Api())
+        with patch.object(module, "_resolve_stock_contract", lambda _s, code: SimpleNamespace(code=code)):
+            status = module.refresh_credit_flags(codes, service=service, force=True)
+            self.assertEqual((status["resolved"], status["emptyBatches"]), (module.CREDIT_BATCH_SIZE, 1))
+            self.assertEqual(module._credit_refresh_seconds(saturday), module.CREDIT_REFRESH_SECONDS)
+            lost["on"] = False                                       # 下一輪兩批都回了 → 才放 6 小時
+            status = module.refresh_credit_flags(codes, service=service, force=True)
+            self.assertEqual((status["resolved"], status["emptyBatches"]), (module.CREDIT_BATCH_SIZE * 2, 0))
+            self.assertEqual(module._credit_refresh_seconds(saturday), module.CREDIT_REFRESH_CLOSED_SECONDS)
+        module._credit_status["error"] = "TimeoutError: x"           # 上一輪出錯：一樣 30 分鐘
+        self.assertEqual(module._credit_refresh_seconds(saturday), module.CREDIT_REFRESH_SECONDS)
 
     def test_interval_depends_on_trading_day_and_cache(self):
         from datetime import datetime
