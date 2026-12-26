@@ -134,7 +134,7 @@ def _shioaji_day_bars(service: Any, code: str, day: str, now_ms: int) -> list[di
         raise LookupError(f"找不到股票合約：{code}")
     # 一次只抓一天（多天一起抓的 kbars 以前每天都少收盤撮合那根）；13:30 那分鐘留著併進 13:25
     kbars = api.kbars(contract=contract, start=day, end=day)
-    bars_1m = normalize_kbars_1m(kbars, trade_date=day, include_current=False, now_ms=now_ms, keep_close_match=True)
+    bars_1m = normalize_kbars_1m(kbars, trade_date=day, include_current=False, now_ms=now_ms, keep_close_match=True, drop_untraded_open=True)
     return aggregate_1m_to_5m(bars_1m, include_current=False, now_ms=now_ms)
 
 

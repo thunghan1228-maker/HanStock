@@ -82,6 +82,33 @@ class OtcIndexHelperTests(unittest.TestCase):
         )
         self.assertEqual([row["ts"] for row in rows], [tpe_ms(9, 0), tpe_ms(9, 1)])
 
+    def test_untraded_minutes_before_first_trade_do_not_become_the_open(self) -> None:
+        """冷門股 09:03 才有第一筆：永豐補的 09:00～09:02（昨收、量 0）不能變成 09:00 那根的開盤、最低（2026-12-27）。"""
+        next_day = date(2026, 8, 10)
+        raw = [(9, 1, 12.45, 12.45, 0), (9, 2, 12.45, 12.45, 0), (9, 3, 12.65, 12.7, 2), (9, 4, 12.7, 12.7, 0), (9, 7, 12.7, 12.7, 0), (9, 8, 12.6, 12.6, 1)]
+        whole_quiet = [(9, 1, 12.6, 12.6, 0), (9, 2, 12.6, 12.6, 0)]       # 第二天到現在一筆都沒成交：不知道第一筆在哪，照舊留著
+        kbars = {
+            "ts": [shioaji_wall_ns(h, m) for h, m, *_ in raw] + [shioaji_wall_ns(h, m, day=next_day) for h, m, *_ in whole_quiet],
+            "Open": [r[2] for r in raw + whole_quiet], "High": [r[3] for r in raw + whole_quiet],
+            "Low": [r[2] for r in raw + whole_quiet], "Close": [r[3] for r in raw + whole_quiet],
+            "Volume": [r[4] for r in raw + whole_quiet],
+        }
+        now = tpe_ms(14, 0, day=next_day)
+        rows = normalize_kbars_1m(kbars, now_ms=now, drop_untraded_open=True)
+        self.assertEqual([row["ts"] for row in rows], [tpe_ms(9, 2), tpe_ms(9, 3), tpe_ms(9, 6), tpe_ms(9, 7),
+                                                       tpe_ms(9, 0, day=next_day), tpe_ms(9, 1, day=next_day)])
+        bars = aggregate_1m_to_5m(rows, now_ms=now)
+        self.assertEqual([(b["open"], b["high"], b["low"], b["close"], b["volume"]) for b in bars[:2]],
+                         [(12.65, 12.7, 12.65, 12.7, 2), (12.7, 12.7, 12.6, 12.6, 1)])
+        self.assertEqual(len(normalize_kbars_1m(kbars, now_ms=now)), 8)     # 沒指定（櫃買指數沒有量）照舊全留
+        self.assertEqual(len(normalize_kbars_1m({**kbars, "Volume": None}, now_ms=now, drop_untraded_open=True)), 8)  # 沒有量那欄分不出來
+
+    def test_first_minute_with_real_price_move_is_kept_even_without_volume(self) -> None:
+        kbars = {"ts": [shioaji_wall_ns(9, 1), shioaji_wall_ns(9, 2)], "Open": [10.0, 10.5], "High": [10.5, 10.6],
+                 "Low": [10.0, 10.5], "Close": [10.5, 10.6], "Volume": [0, 3]}
+        rows = normalize_kbars_1m(kbars, now_ms=tpe_ms(14, 0), drop_untraded_open=True)
+        self.assertEqual([row["open"] for row in rows], [10.0, 10.5])
+
     def test_third_five_minute_bucket_starts_at_0910(self) -> None:
         # Shioaji 09:01~09:15 close labels 應還原成 09:00~09:14 bar starts，
         # 聚合後前三根必須是 09:00、09:05、09:10。

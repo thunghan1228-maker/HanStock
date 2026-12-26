@@ -234,7 +234,7 @@ def _fetch_history_once(
         # 一檔股票一天只做一次多日 kbars 查詢；normalize 不指定 trade_date，保留整段正式盤資料。
         kbars = api.kbars(contract=contract, start=start_date, end=trade_date)
         # keep_close_match：13:30 那根（收盤撮合）也留著，併進 13:25 那根（2026-12-11 例行檢查）
-        bars_1m = normalize_kbars_1m(kbars, trade_date=None, include_current=False, now_ms=now_ms, keep_close_match=True)
+        bars_1m = normalize_kbars_1m(kbars, trade_date=None, include_current=False, now_ms=now_ms, keep_close_match=True, drop_untraded_open=True)
         bars_5m = aggregate_1m_to_5m(bars_1m, include_current=False, now_ms=now_ms)
     except Exception as exc:  # noqa: BLE001
         logger.warning("[Stock History5m] %s 多日 Kbars 失敗: %s", code, exc)
@@ -446,7 +446,7 @@ def _fetch_today_gap_once(
         return failed(f"找不到股票合約：{code}")
     try:
         kbars = api.kbars(contract=contract, start=trade_date, end=trade_date)
-        bars_1m = normalize_kbars_1m(kbars, trade_date=trade_date, include_current=False, now_ms=now_ms, keep_close_match=True)
+        bars_1m = normalize_kbars_1m(kbars, trade_date=trade_date, include_current=False, now_ms=now_ms, keep_close_match=True, drop_untraded_open=True)
         bars_5m = aggregate_1m_to_5m(bars_1m, include_current=False, now_ms=now_ms)
     except Exception as exc:  # noqa: BLE001
         logger.warning("[Stock History5m] %s 今日缺口 kbars 失敗: %s", code, exc)
