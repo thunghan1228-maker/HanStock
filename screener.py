@@ -41,6 +41,11 @@ logger = logging.getLogger(__name__)
 TW_TZ = timezone(timedelta(hours=8))
 
 CACHE_SECONDS = 600.0
+# 2026-12-26 例行檢查：首頁一開就要 12 個往日的名單，每個現算 0.5～0.9 秒，整台後端同一時間只做得了一件事——
+# 超過 10 分鐘沒人開，下一個開首頁的人就等這 12 個算完（別的請求一起被拖到 2.5～4 秒）。
+# 往日的不會再有新的日K，會改的只有：主力回補（看 main_force_store.day_version）、日K整表重寫（看 heilong_backtest.rebuild_version）、
+# 股期清單換來源（看 futSource）、多出新的一天（原本的 key 就有）；其他（法人更正、處置…）晚 30 分鐘看到，跟盤後籌碼排行往日那份一樣。
+CACHE_SECONDS_PAST = 1800.0
 LIST_DATES = 60                 # 回測可以選最近幾個交易日
 CHIP_BUY_MIN = 4.0              # 籌碼暴增買超榜門檻（跟雷達一樣）
 SWORD_MA_DAYS, SWORD_MA_TOP = 20, 10
@@ -314,7 +319,7 @@ def _facts(day: str, dates: list[str]) -> dict[str, Any]:
         margin = {}
     try:
         from main_force_store import load_daily_main_force_net_map
-        mfmap = load_daily_main_force_net_map(day)      # 今天主力（盤中大單）累計淨買超（張）；舊日期／沒追蹤到的沒有
+        mfmap = load_daily_main_force_net_map(day, codes=list(rows))      # 今天主力（盤中大單）累計淨買超（張）；舊日期／沒追蹤到的沒有
     except Exception:  # noqa: BLE001
         logger.exception("screener: 讀主力淨量失敗")
         mfmap = {}
@@ -451,6 +456,17 @@ def _live_scores() -> tuple[dict[str, int] | None, dict[str, Any] | None]:
     return {c: r["sum"] for c, r in recs.items() if r.get("sum") is not None}, {"date": day, "asOf": live.get("liveAt")}
 
 
+def _past_tokens(day: str) -> tuple[Any, ...]:
+    """往日名單記著的時候要對的兩個版本：那一天的主力 5 分K、日K整表。拿不到就當沒有（只靠時間）。"""
+    try:
+        from heilong_backtest import rebuild_version
+        from main_force_store import day_version
+
+        return (day_version(day), rebuild_version())
+    except Exception:  # noqa: BLE001
+        return ()
+
+
 def screen(raw: dict[str, Any] | None = None, date: str | None = None, *, in_universe: bool = True) -> dict[str, Any]:
     """照條件篩出名單。date＝資料日（YYYY-MM-DD，不給＝最新一天）；回 rows（照均線分數高到低）與用到的資料日期。
     in_universe＝只列篩選範圍內的（個股完整彙整查單檔時不限）。"""
@@ -462,17 +478,25 @@ def screen(raw: dict[str, Any] | None = None, date: str | None = None, *, in_uni
     day = date or dates[-1]
     if day not in dates:
         raise LookupError(f"{day} 沒有資料（只能選最近 {len(dates)} 個交易日）")
-    key = f"{day}|{dates[-1]}|{len(dates)}"
+    past = day != dates[-1]
+    base_key = f"{day}|{dates[-1]}|{len(dates)}"
+    if past:
+        base_key += f"|{_past_tokens(day)}"     # 版本要在算之前拿
+
+    def keyed(source: Any) -> str:
+        return f"{base_key}|{source}" if past else base_key
+
     with _lock:
         hit = _cache.get(day)
-    if hit and hit[0] == key and time.time() - hit[1] < CACHE_SECONDS:
+        key = keyed(_futures["source"])
+    if hit and hit[0] == key and time.time() - hit[1] < (CACHE_SECONDS_PAST if past else CACHE_SECONDS):
         facts = hit[2]
     else:
         # 2026-12-11 例行檢查：收盤後快取失效時 7 個請求同時各算一次（每個 90 秒）→ 同一份只算一次，其他的等它
         def build() -> dict[str, Any]:
             built = _facts(day, dates)
             with _lock:
-                _cache[day] = (key, time.time(), built)
+                _cache[day] = (keyed(built["futSource"]), time.time(), built)   # 記的是這一份實際用到的股期清單來源
             return built
 
         facts = single_flight(("screener", key), build)

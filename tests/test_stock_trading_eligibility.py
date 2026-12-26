@@ -770,6 +770,130 @@ class FuturesKindsTests(unittest.TestCase):
         self.assertIn("未登入", status["error"])
         self.assertIsNone(module.stock_futures_kinds("2330"))
 
+    def test_stored_list_fills_in_while_taifex_is_down(self):
+        """2026-12-26：重新啟動後期交所抓不到 → 用資料庫存的股期清單頂著；期交所回來就換掉，已經有期交所那份就不動。"""
+        import os
+        from types import SimpleNamespace
+
+        stored = {"CDF": {"code": "9101", "name": "甲", "shares": 2000}, "QFF": {"code": "9101", "name": "甲", "shares": 100},
+                  "DHF": {"code": "9102", "name": "乙", "shares": 2000}}
+        with patch.dict(os.environ, {"SHIOAJI_FUTURES_ENABLED": "false"}):
+            status = module.refresh_futures_kinds(service=SimpleNamespace(api=None), force=True, taifex_contracts=self._taifex_down,
+                                                  stored_contracts=lambda: stored)
+        self.assertEqual((status["source"], status["underlyings"], status["mini"]), ("stored", 2, 1))
+        self.assertIn("期交所", status["error"])                    # 錯誤訊息留著：看得出來現在是頂著用的
+        self.assertIsNone(module._futures_kinds_last_run)           # 不算查過：期交所照原本的步調繼續試
+        self.assertEqual(module.stock_futures_kinds("9101"), {"regular": True, "mini": True})
+        self.assertEqual(module.stock_futures_kinds("9102"), {"regular": True, "mini": False})
+        self.assertEqual(module.stock_futures_kinds("9103"), {"regular": False, "mini": False})
+        # 下一輪期交所還是抓不到：照樣報頂著用的那份（不再讀資料庫）
+        with patch.dict(os.environ, {"SHIOAJI_FUTURES_ENABLED": "false"}):
+            status = module.refresh_futures_kinds(service=SimpleNamespace(api=None), force=True, taifex_contracts=self._taifex_down,
+                                                  stored_contracts=lambda: self.fail("手上有了就不用再讀資料庫"))
+        self.assertEqual((status["source"], status["underlyings"], status["mini"]), ("stored", 2, 1))
+        # 期交所回來：整份換掉
+        live = {"CDF": {"code": "9101", "name": "甲", "shares": 2000}, "ZZF": {"code": "9103", "name": "丙", "shares": 100}}
+        status = module.refresh_futures_kinds(force=True, taifex_contracts=lambda: live, stored_contracts=lambda: stored)
+        self.assertEqual((status["source"], status["underlyings"], status["error"]), ("taifex", 2, None))
+        self.assertEqual(module.stock_futures_kinds("9101"), {"regular": True, "mini": False})
+        self.assertEqual(module.stock_futures_kinds("9103"), {"regular": False, "mini": True})
+        # 已經有期交所那份，之後又抓不到：留著期交所那份，不拿資料庫的蓋掉
+        with patch.dict(os.environ, {"SHIOAJI_FUTURES_ENABLED": "false"}):
+            module.refresh_futures_kinds(service=SimpleNamespace(api=None), force=True, taifex_contracts=self._taifex_down,
+                                         stored_contracts=lambda: stored)
+        self.assertEqual(module.stock_futures_kinds("9103"), {"regular": False, "mini": True})
+
+    def test_stored_list_failure_or_empty_stays_unknown(self):
+        import os
+        from types import SimpleNamespace
+
+        def broken():
+            raise RuntimeError("資料庫讀不到")
+
+        for loader in (broken, lambda: {}):
+            with patch.dict(os.environ, {"SHIOAJI_FUTURES_ENABLED": "false"}):
+                status = module.refresh_futures_kinds(service=SimpleNamespace(api=None), force=True, taifex_contracts=self._taifex_down,
+                                                      stored_contracts=loader)
+            self.assertIn("期交所", status["error"])
+            self.assertIsNone(module.stock_futures_kinds("9101"))
+
+    def test_stored_contracts_merge_the_last_few_days(self):
+        import tempfile
+        from pathlib import Path
+
+        import database
+        import stock_futures_rank
+
+        def row(contract, code, shares):
+            return {"contract": contract, "code": code, "name": "甲", "shares": shares, "volume": 1, "night": 0, "oi": 1, "near": None}
+
+        with tempfile.TemporaryDirectory() as folder, patch.object(database, "DATABASE_PATH", Path(folder) / "test.db"):
+            database.initialize_database()
+            self.assertEqual(module._stored_futures_contracts(), {})                 # 還沒收過：空的
+            stock_futures_rank.save("2026-12-23", [row("CDF", "9101", 2000), row("QFF", "9101", 100)])
+            stock_futures_rank.save("2026-12-24", [row("CDF", "9101", 2000), row("DHF", "9102", 2000)])   # 小型那一口這天沒交易
+            for day in ("2026-12-10", "2026-12-11", "2026-12-14", "2026-12-15"):        # 第 6 天以前的不算
+                stock_futures_rank.save(day, [row("OLD", "9109", 2000)])
+            stock_futures_rank.save("2026-12-22", [row("CDF", "9101", 2000)])
+            mapping = module._stored_futures_contracts()
+        self.assertEqual(sorted(mapping), ["CDF", "DHF", "OLD", "QFF"])               # 最近 5 天：12/24、23、22、15、14
+        self.assertEqual(mapping["QFF"], {"code": "9101", "name": "甲", "shares": 100})
+        kinds = module._kinds_from_taifex(mapping)
+        self.assertEqual(kinds["9101"], {"regular": True, "mini": True})
+        self.assertEqual(kinds["9102"], {"regular": True, "mini": False})
+
+
+class CreditRefreshIntervalTests(unittest.TestCase):
+    """2026-12-26：沒開盤的日子信用額度 6 小時查一輪（以前照樣每 30 分鐘 12 批）。"""
+
+    def setUp(self):
+        module._credit_cache.clear()
+        module._credit_last_run = None
+
+    tearDown = setUp
+
+    def test_interval_depends_on_trading_day_and_cache(self):
+        from datetime import datetime
+
+        saturday = datetime(2026, 12, 26, 11, 0, tzinfo=module.TW_TZ)
+        holiday = datetime(2026, 12, 25, 11, 0, tzinfo=module.TW_TZ)
+        monday = datetime(2026, 12, 28, 7, 0, tzinfo=module.TW_TZ)
+        self.assertEqual(module._credit_refresh_seconds(saturday), module.CREDIT_REFRESH_SECONDS)    # 還沒查到東西：照舊
+        module._credit_cache["9101"] = {"marginable": True, "shortable": True, "updatedAt": "x"}
+        self.assertEqual(module._credit_refresh_seconds(saturday), module.CREDIT_REFRESH_CLOSED_SECONDS)
+        self.assertEqual(module._credit_refresh_seconds(holiday), module.CREDIT_REFRESH_CLOSED_SECONDS)
+        self.assertEqual(module._credit_refresh_seconds(monday), module.CREDIT_REFRESH_SECONDS)      # 開盤日（開盤前也算）照舊 30 分鐘
+        self.assertGreaterEqual(module.CREDIT_REFRESH_CLOSED_SECONDS, 6 * 3600)
+        with patch("trading_days.is_trading_day", side_effect=RuntimeError("日曆讀不到")):
+            self.assertEqual(module._credit_refresh_seconds(saturday), module.CREDIT_REFRESH_SECONDS)
+
+    def test_closed_day_skips_rounds_inside_six_hours(self):
+        from types import SimpleNamespace
+
+        calls = []
+
+        class Api:
+            def credit_enquires(self, batch, timeout=None):
+                calls.append(len(batch))
+                return [SimpleNamespace(stock_id=c.code, margin_loan_ratio=0.6, short_margin_ratio=0.9) for c in batch]
+
+        service = SimpleNamespace(api=Api(), _resolve_stock_contract=lambda code: SimpleNamespace(code=code))
+        clock = {"t": 1000.0}
+        with patch.object(module, "_resolve_stock_contract", lambda svc, code: SimpleNamespace(code=code)), \
+                patch.object(module.time, "monotonic", lambda: clock["t"]):
+            with patch.object(module, "_credit_refresh_seconds", lambda now_tw=None: module.CREDIT_REFRESH_CLOSED_SECONDS):
+                module.refresh_credit_flags(["9101"], service=service)                 # 第一輪照樣馬上查
+                clock["t"] += 3600
+                module.refresh_credit_flags(["9101"], service=service)                 # 1 小時後：不查
+                self.assertEqual(len(calls), 1)
+                clock["t"] += 6 * 3600
+                module.refresh_credit_flags(["9101"], service=service)                 # 過了 6 小時：查
+                self.assertEqual(len(calls), 2)
+            with patch.object(module, "_credit_refresh_seconds", lambda now_tw=None: module.CREDIT_REFRESH_SECONDS):
+                clock["t"] += 1801
+                module.refresh_credit_flags(["9101"], service=service)                 # 換成開盤日：30 分鐘就查
+                self.assertEqual(len(calls), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

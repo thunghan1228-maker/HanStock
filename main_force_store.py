@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 import threading
+import time
 from typing import Any, Iterable
 
 import database
@@ -24,6 +25,8 @@ FULL_SESSION_BARS = {"1m": 270, "5m": 54}
 # 2026-12-24：哪一天的 5 分K 有沒有被動過。盤後籌碼每次都要把 30 天的主力重新加總（正式站 1.7～5 秒），
 # 其實過去的日子不會變——照這個版本決定要不要重算：每寫一次那天就加一，刪資料時全部換版。
 _version_lock = threading.Lock()
+LATEST_DATE_MEMO_SECONDS = 6 * 3600.0
+_latest_date_memo: dict[tuple[str, str], tuple[Any, float, str | None]] = {}   # (哪一天以前, 週期) → (版本, 記的時間, 答案)
 _day_versions: dict[tuple[str, str], int] = {}   # (資料庫, 日期) → 寫過幾次
 _epoch = 0
 
@@ -635,17 +638,29 @@ def load_daily_main_force_net(stock_code: str, interval: str = "5m") -> dict[str
     return {row["trade_date"]: int(row["net_volume"] or 0) for row in rows}
 
 
-def load_daily_main_force_net_map(trade_date: str, interval: str = "5m") -> dict[str, int]:
+def load_daily_main_force_net_map(trade_date: str, interval: str = "5m", codes: Iterable[str] | None = None) -> dict[str, int]:
     """某一天全市場每檔的主力累計淨量（張，正＝買超）：{代號: 淨量}（系統選股「大單淨買」條件用，2026-11-04 使用者）。
-    只涵蓋資料保留天數內（prune_old_bars 預設 30 個交易日）、而且有被收集器追蹤到的股票；沒資料的代號不在裡面。"""
+    只涵蓋資料保留天數內（prune_old_bars 預設 30 個交易日）、而且有被收集器追蹤到的股票；沒資料的代號不在裡面。
+    codes＝只要這些代號：不給的話要掃整張表（索引都是代號開頭，沒有日期開頭的），給了就一批一批用索引查，結果一樣、快幾十倍。"""
     if interval not in {"1m", "5m"}:
         raise ValueError(f"不支援 interval: {interval}")
     _ensure_table()
     with database.get_connection() as connection:
-        rows = connection.execute(
-            "SELECT stock_code, SUM(main_net_volume) AS net_volume FROM main_force_bars WHERE trade_date = ? AND interval = ? GROUP BY stock_code",
-            (trade_date, interval),
-        ).fetchall()
+        if codes is None:
+            rows = connection.execute(
+                "SELECT stock_code, SUM(main_net_volume) AS net_volume FROM main_force_bars WHERE trade_date = ? AND interval = ? GROUP BY stock_code",
+                (trade_date, interval),
+            ).fetchall()
+        else:
+            wanted = sorted({str(code).strip().upper() for code in codes if str(code).strip()})
+            rows = []
+            for start in range(0, len(wanted), 400):
+                chunk = wanted[start:start + 400]
+                rows.extend(connection.execute(
+                    f"SELECT stock_code, SUM(main_net_volume) AS net_volume FROM main_force_bars "
+                    f"WHERE stock_code IN ({','.join('?' for _ in chunk)}) AND interval = ? AND trade_date = ? GROUP BY stock_code",
+                    (*chunk, interval, trade_date),
+                ).fetchall())
     return {str(row["stock_code"]).upper(): int(row["net_volume"] or 0) for row in rows}
 
 
@@ -740,12 +755,28 @@ def latest_trade_date_with_data(before_date: str, interval: str = "5m") -> str |
     if interval not in {"1m", "5m"}:
         raise ValueError(f"不支援 interval: {interval}")
     _ensure_table()
+    # 這一句要掃整張表（沒有哪個索引是日期開頭的，正式站 0.15 秒、冷的時候更久），週末、假日、開盤前每個排行／大戶力請求都會跑一次。
+    # 答案只有「多出一個以前沒有的日子」或「刪過資料」才會變——dates_version() 正好就是這兩件事，所以照版本記著。
+    # 只記 5 分K：版本只跟著 5 分K 的寫入走（_touched）。
+    memo_key = (before_date, interval) if interval == "5m" else None
+    version = dates_version() if memo_key else None   # 查之前先拿
+    if memo_key:
+        with _version_lock:
+            entry = _latest_date_memo.get(memo_key)
+        if entry and entry[0] == version and time.monotonic() - entry[1] < LATEST_DATE_MEMO_SECONDS:
+            return entry[2]
     with database.get_connection() as connection:
         row = connection.execute(
             "SELECT MAX(trade_date) AS trade_date FROM main_force_bars WHERE interval = ? AND trade_date < ?",
             (interval, before_date),
         ).fetchone()
-    return row["trade_date"] if row and row["trade_date"] else None
+    found = row["trade_date"] if row and row["trade_date"] else None
+    if memo_key:
+        with _version_lock:
+            if len(_latest_date_memo) >= 8:
+                _latest_date_memo.clear()
+            _latest_date_memo[memo_key] = (version, time.monotonic(), found)
+    return found
 
 
 def list_tracked_stock_codes(trade_date: str, interval: str = "1m") -> list[str]:
