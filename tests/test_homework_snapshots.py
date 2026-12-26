@@ -144,3 +144,15 @@ def test_unquoted_codes_capped_and_type_checked():
     assert homework_snapshots.MAX_NQ == 100
     assert homework_snapshots.clean_payload({"nq": "1718,2489"})["nq"] == []          # 不是清單：不收
     assert homework_snapshots.clean_payload({"nq": {"1718": 1}})["nq"] == []
+
+
+def test_newer_rules_replace_an_old_tabs_record():
+    """2026-12-26：改規則前就開著的舊分頁先送了舊規則那份，新規則的可以換掉；反過來、同版本都照舊不覆蓋。"""
+    first = save_snapshot(_payload(rv=1, nq=["9901"]), now=NOW)
+    assert first["saved"]
+    assert save_snapshot(_payload(rv=2, nq=["9902"]), now=NOW)["saved"]
+    snap = homework_snapshots.load_snapshots(first["date"])["slots"][first["slot"]]
+    assert (snap["rv"], snap["nq"]) == (2, ["9902"])
+    for later in (_payload(rv=1, nq=["9903"]), _payload(rv=2, nq=["9904"]), _payload(nq=["9905"])):
+        assert not save_snapshot(later, now=NOW)["saved"]
+    assert homework_snapshots.load_snapshots(first["date"])["slots"][first["slot"]]["nq"] == ["9902"]

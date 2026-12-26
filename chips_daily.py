@@ -23,6 +23,7 @@ import urllib.request
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable
 
+import day_base
 import main_force_store
 from database import get_connection, initialize_database
 from packed_rows import fetch_rows
@@ -461,7 +462,7 @@ def _main_force_dates(limit: int) -> list[str]:
 
 
 def daily_quotes(trade_date: str, codes: list[str]) -> dict[str, dict[str, Any]]:
-    """{代號: {close, prevClose, changePct, volume(張)}}：那天的日K與前一根。"""
+    """{代號: {close, prevClose, changePct, volume(張)}}：那天的日K與前一根；除權息、減資那天的 prevClose 是交易所的基準價（day_base）。"""
     if not codes:
         return {}
     initialize_database()
@@ -481,11 +482,12 @@ def daily_quotes(trade_date: str, codes: list[str]) -> dict[str, dict[str, Any]]
             for row in rows:
                 bars.setdefault(str(row["stock_code"]).upper(), []).append((str(row["d"]), float(row["close"]), int(row["volume"] or 0)))
     out: dict[str, dict[str, Any]] = {}
+    bases = day_base.load(since, trade_date)
     for code, series in bars.items():
         if not series or series[-1][0] != trade_date:
             continue
         close, volume = series[-1][1], series[-1][2]
-        prev = series[-2][1] if len(series) >= 2 else None
+        prev = day_base.base_price(bases.get(code), series[-2][0], series[-2][1], trade_date) if len(series) >= 2 else None
         out[code] = {"close": close, "prevClose": prev, "volume": volume,
                      "changePct": round((close / prev - 1) * 100, 2) if prev else None}
     return out

@@ -153,6 +153,24 @@ class FinancialsTests(unittest.TestCase):
         with self.assertRaises(LookupError):
             module.eps_board("2025Q1")
 
+    def test_eps_board_is_kept_until_something_changes(self) -> None:
+        import day_versions
+
+        self.load7()
+        first = module.eps_board()
+        with patch("revenue_rank._closes", side_effect=AssertionError("不該重算")):
+            self.assertIs(module.eps_board(), first)
+        day_versions.bars_1d.touched(["2026-10-01"])                 # 公布日 12 天以前的日K：用不到
+        self.assertIs(module.eps_board(), first)
+        day_versions.bars_1d.touched(["2026-10-29"])                 # 用得到的日K 有寫進新的
+        second = module.eps_board()
+        self.assertIsNot(second, first)
+        self.assertEqual(second, first)
+        _, rows = module.parse_season(payload7("2026Q3"))
+        module.save_season("2026Q3", [r for r in rows], "later")     # 財報有更新
+        module._cache.update({"key": None, "singles": None})
+        self.assertIsNot(module.eps_board(), second)
+
     def test_eps_board_endpoint(self) -> None:
         from fastapi.testclient import TestClient
 

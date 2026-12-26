@@ -53,6 +53,11 @@ class HoldRuleTests(unittest.TestCase):
 
 
 class ComputeSnapshotTests(unittest.TestCase):
+    def setUp(self) -> None:
+        base = patch.object(module.day_base, "load", return_value={})   # 這裡的日K是假的，不讀真的除權息表
+        base.start()
+        self.addCleanup(base.stop)
+
     def test_sunday_snapshot_uses_last_two_market_dates(self) -> None:
         with patch.object(module, "STOCK_GROUPS", FAKE_GROUPS), patch.object(module, "_load_recent_bars", lambda codes, today: _bars()):
             result = module.compute_session_close(SUNDAY)

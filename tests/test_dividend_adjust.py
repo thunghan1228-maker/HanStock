@@ -103,6 +103,21 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(module.recent_events("2026-07-30"), {})                                                             # 太久以前的不給
         self.assertEqual(module.event_counts()["tpex"]["base"], 1)
 
+    def test_very_large_stock_dividend_needs_a_matching_base_price(self) -> None:
+        # 2026-12-26：配股配到參考價只剩兩成四是真的有過；只有交易所的開盤基準價也對得上才收
+        fields = ["除權息日期", "代號", "名稱", "除權息前收盤價", "除權息參考價", "權值", "息值", "權值+息值", "權/息", "漲停價", "跌停價", "開始交易基準價", "減除股利參考價"]
+
+        def parse(ref: str, base: str) -> list[dict]:
+            row = ["115/07/10", "9102", "測試", "400.00", ref, "0", "0.00", "0", "除權", "0", "0", base, base]
+            return module.parse_table({"fields": fields, "data": [row]}, source="tpex")
+
+        good = parse("96.00", "96.10")
+        self.assertEqual([(e["factor"], e["basePrice"]) for e in good], [(0.24, 96.1)])
+        for ref, base in (("96.00", "--"), ("96.00", "120.00"), ("30.00", "30.00")):       # 沒有基準價、對不上、低到不可能
+            self.assertEqual(parse(ref, base), [], (ref, base))
+        module.save_events(good)
+        self.assertEqual(module.load_events(["9102"], include_rights=True), {"9102": [("2026-07-10", 0.24)]})
+
     def test_a_database_from_before_the_base_price_gets_the_column(self) -> None:
         with database.get_connection() as connection:
             connection.execute("""CREATE TABLE dividend_events (stock_code TEXT NOT NULL, ex_date TEXT NOT NULL, prev_close REAL NOT NULL, ref_price REAL NOT NULL, factor REAL NOT NULL,

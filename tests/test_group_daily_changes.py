@@ -33,6 +33,9 @@ FAKE_GROUPS = {"半導體": [("2330", "台積電"), ("2317", "鴻海")], "水泥
 class GroupDailyChangesTests(unittest.TestCase):
     def setUp(self) -> None:
         module._cache.update({"key": None, "at": 0.0, "value": None})
+        base = patch.object(module.day_base, "load", return_value={})   # 這裡的日K是假的，不讀真的除權息表
+        base.start()
+        self.addCleanup(base.stop)
 
     def test_averages_ranks_and_market_dates(self) -> None:
         with patch.object(module, "STOCK_GROUPS", FAKE_GROUPS), patch.object(module, "_load_rows", lambda codes, today: _rows()):

@@ -186,7 +186,7 @@ class OtcMirrorTests(BaseCase):
         with patch.object(module, "market_days", return_value=["2026-10-06", "2026-10-19", "2026-10-20"]):
             result = module.repair_otc_from_mirror(date(2026, 10, 20), raw=raw)
         self.assertIsNone(result["error"])
-        self.assertEqual(result["filledDays"], {"2026-10-19": 1, "2026-10-20": 1})   # 今天 10/20 跟前一天鏡像（10/19）的價格不同 → 也補
+        self.assertEqual(result["filledDays"], {"2026-10-19": 2, "2026-10-20": 1})   # 今天 10/20 跟前一天鏡像（10/19）的價格不同 → 也補
         with database.get_connection() as c:
             rows = {r[0][:10]: tuple(r[1:]) for r in c.execute(
                 "SELECT bar_time, open, high, low, close, volume FROM bars_1d WHERE stock_code = '6173' ORDER BY bar_time").fetchall()}
@@ -194,8 +194,36 @@ class OtcMirrorTests(BaseCase):
         self.assertEqual(rows["2026-10-19"], (271.5, 271.5, 271.5, 271.5, 5))
         self.assertEqual(rows["2026-10-20"], (281.0, 283.5, 279.5, 282.5, 738))
         self.assertNotIn("2026-10-21", rows)                              # 市場沒開盤的日子不補
-        self.assertEqual(unknown, 0)                                      # 沒存過的股票交給 import
+        self.assertEqual(unknown, 1)                                      # 沒存過的普通股也補（2026-12-26：新上櫃的一根日K都沒有）
         self.assertEqual(module.repair_otc_from_mirror(date(2026, 10, 20), raw=raw)["filled"], 0)   # 補過就不再補
+
+    def test_repair_picks_up_new_listings_and_renamed_companies(self) -> None:
+        # 2026-12-26 例行檢查：新上櫃的股票一根日K都沒有；改過名的公司還是舊名
+        from official_daily_bars import _save_day
+
+        def bar(code: str, name: str, market: str) -> dict:
+            return {"stock_code": code, "stock_name": name, "market": market, "time": datetime(2026, 10, 16, tzinfo=UTC),
+                    "open": 10.0, "high": 10.0, "low": 10.0, "close": 10.0, "volume": 1}
+
+        _save_day([bar("9901", "舊名字", "OTC"), bar("9902", "轉上市", "TSE"), bar("9903", "沒改名", "OTC")])
+        quote = [10.0, 10.0, 10.0, 10.0, 0.0, 5000]
+        month = {"month": "2026-10", "days": {
+            "2026-10-16": [["9901", "舊名字", *quote], ["9903", "沒改名", *quote]],
+            "2026-10-19": [["9901", "新名字*", *quote], ["9902", "轉上市", *quote], ["9903", "沒改名", *quote], ["9904", "新上櫃", *quote],
+                           ["99041", "可轉債", *quote], ["990401", "權證", *quote], ["0099", "ETF", *quote]],
+        }}
+        with patch.object(module, "market_days", return_value=["2026-10-16", "2026-10-19"]):
+            result = module.repair_otc_from_mirror(date(2026, 10, 20), raw=self.mirror({"2026-10": month}))
+        self.assertEqual((result["filledDays"], result["renamed"]), ({"2026-10-19": 3}, 1))     # 9901、9903、新上櫃的 9904
+        with database.get_connection() as c:
+            stocks = {r[0]: (r[1], r[2]) for r in c.execute("SELECT stock_code, stock_name, market FROM stocks").fetchall()}
+            days = {r[0]: r[1] for r in c.execute("SELECT stock_code, COUNT(*) FROM bars_1d GROUP BY stock_code").fetchall()}
+        self.assertEqual(stocks["9901"], ("新名字", "OTC"))
+        self.assertEqual(stocks["9904"], ("新上櫃", "OTC"))
+        self.assertEqual(days, {"9901": 2, "9902": 1, "9903": 2, "9904": 1})                     # 上市的、可轉債、權證、ETF 都不動
+        with patch.object(module, "market_days", return_value=["2026-10-16", "2026-10-19"]):
+            again = module.repair_otc_from_mirror(date(2026, 10, 20), raw=self.mirror({"2026-10": month}))
+        self.assertEqual((again["filled"], again.get("renamed")), (0, None))
 
     def test_repair_does_not_fill_todays_row_when_it_equals_yesterdays_quote(self) -> None:
         from official_daily_bars import _save_day

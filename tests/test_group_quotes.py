@@ -220,6 +220,27 @@ class GroupQuotesTests(unittest.TestCase):
             self.assertEqual(got["quotes"][code], before[code])
         self.assertEqual((got["realtimeTicks"], got["quoteTime"]), (1, "09:46:10"))
 
+    def test_day_high_and_low(self) -> None:
+        # 2026-12-26 例行檢查：283「今天最高漲幅」要用最高價，後端代抓的報價原本沒有這兩欄
+        base = mis_fetcher()
+
+        def fetch(url: str):
+            out = base(url)
+            for item in out["msgArray"]:
+                if item["c"] != "1002":
+                    item.update({"h": "108", "l": "99.5"})
+            return out
+
+        payload = module.group_quotes_payload("1000,1001,1002", fetcher=fetch)
+        edges = {c: (q["high"], q["low"]) for c, q in payload["quotes"].items()}
+        self.assertEqual(edges, {"1000": (108.0, 99.5), "1001": (108.0, 99.5), "1002": (None, None)})
+        ticks = {"1000": self._tick("1000", 103.5, 830, high=109.0, low=99.0), "1002": self._tick("1002", 103.5, 830)}
+        got = module.overlay_realtime_ticks(payload, ticks)["quotes"]
+        self.assertEqual([(got[c]["high"], got[c]["low"]) for c in ("1000", "1001", "1002")], [(109.0, 99.0), (108.0, 99.5), (103.5, 103.5)])
+        trial = module.overlay_realtime_ticks(payload, {"1000": self._sim("1000", 104.0, 4.0)}, now=self._at(8, 45))["quotes"]
+        self.assertEqual((trial["1000"]["high"], trial["1000"]["low"]), (None, None))      # 盤前是試撮，還沒有最高最低
+        self.assertEqual(module._day_edge(max, None, 0, "x"), None)
+
     def test_overlay_skips_auction_odd_lot_and_off_hours(self) -> None:
         payload = module.group_quotes_payload("1000,1001,1002", fetcher=mis_fetcher())
         ticks = {

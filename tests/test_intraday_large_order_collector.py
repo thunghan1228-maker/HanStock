@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -31,7 +32,11 @@ class FakeService:
 def reset_state():
     module._prepared_at = None
     module._last_recovery_at = float("-inf")
+    module._preopen_done = ""
+    module._subscribed_at = None
     yield
+    module._preopen_done = ""
+    module._subscribed_at = None
     module._prepared_at = None
     module._last_recovery_at = float("-inf")
 
@@ -133,3 +138,47 @@ def test_after_close_stale_ticks_do_not_trigger_recovery():
         module._prepared_at -= module.STALE_SECONDS + 1
         module._recover_if_stock_ticks_stale(FakeService(age=280.0), {"prepared": True})
     assert calls == []
+
+
+# 2026-12-26 例行檢查：週末部署後 Session 斷掉，開盤 90 秒後才發現；08:45 先看一次試撮有沒有進來
+def preopen(now, age, subs=402, triggered=True, settled=True):
+    calls = []
+    if settled:                                                            # 登入、訂閱已經兩分鐘以上
+        module._subscribed_at = time.monotonic() - module.PREOPEN_SETTLE_SECONDS - 1
+    quote = SimpleNamespace(trigger_stale_stock_recovery=lambda svc, reason: calls.append(reason) or triggered)
+    with patch.object(module, "get_intraday_large_order_monitor", return_value=FakeMonitor()), \
+            patch.object(stock_futures_service, "get_stock_futures_quote_service", return_value=quote):
+        done = module._check_preopen_session(FakeService(age=age, subs=subs), now)
+    return done, len(calls)
+
+
+def test_preopen_without_any_trial_tick_reconnects_once():
+    assert preopen(tw(2026, 12, 21, 8, 45, 5), None) == (True, 1)
+    assert preopen(tw(2026, 12, 21, 8, 46), None) == (False, 0)            # 一天最多一次
+    assert preopen(tw(2026, 12, 22, 8, 45), None) == (True, 1)             # 隔天再看一次
+
+
+def test_preopen_leaves_a_session_that_has_worked_before_alone():
+    """昨天收過報價、今天試撮還沒有：永豐的試撮有時候只有一兩檔，不為了這個重連整套，照舊交給開盤後的檢查。"""
+    assert preopen(tw(2026, 12, 22, 8, 45), 60000.0) == (False, 0)
+
+
+def test_preopen_waits_for_a_fresh_start_to_settle():
+    """08:45 剛好重新啟動：訂閱還不到兩分鐘，不能把剛連好的又拆掉。"""
+    assert preopen(tw(2026, 12, 21, 8, 46, 15), None, settled=False) == (False, 0)
+    assert module._subscribed_at is not None                                # 從第一次看到訂閱開始算
+    module._subscribed_at -= module.PREOPEN_SETTLE_SECONDS
+    assert preopen(tw(2026, 12, 21, 8, 48, 20), None, settled=False) == (True, 1)
+
+
+def test_preopen_with_trial_ticks_is_left_alone():
+    assert preopen(tw(2026, 12, 21, 8, 45), 600.0) == (False, 0)           # 08:35 有試撮
+    assert preopen(tw(2026, 12, 21, 8, 49), None) == (False, 0)            # 看過正常了，今天不再看
+
+
+def test_preopen_check_only_runs_in_its_window_and_with_subscriptions():
+    for now in (tw(2026, 12, 21, 8, 44, 59), tw(2026, 12, 21, 8, 50), tw(2026, 12, 21, 9, 0), tw(2026, 12, 20, 8, 46), tw(2026, 12, 25, 8, 46)):
+        assert preopen(now, None) == (False, 0), now
+    assert preopen(tw(2026, 12, 21, 8, 46), None, subs=0) == (False, 0)
+    assert preopen(tw(2026, 12, 21, 8, 46), None, triggered=False) == (False, 1)   # 剛好在重連／冷卻中：下一輪再試
+    assert preopen(tw(2026, 12, 21, 8, 46, 15), None) == (True, 1)

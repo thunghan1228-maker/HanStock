@@ -49,7 +49,7 @@ SF_DAY_KEY = "sf_day_quotes"
 SF_DAY_FROM, SF_DAY_UNTIL = "08:45", "15:00"
 SF_DAY_SAVE_FROM = "13:25"     # 快收盤才存資料庫（之前只記在記憶體，不用每分鐘寫）
 SF_DAY_SAVE_EVERY = 120.0
-_sf_day: dict[str, Any] = {"date": None, "quotes": {}, "loaded": False, "savedAt": float("-inf")}
+_sf_day: dict[str, Any] = {"date": None, "quotes": {}, "seen": "", "none": [], "loaded": False, "savedAt": float("-inf")}   # seen＝最後一次真的抓到白天盤的時間（HH:MM）；none＝那次也沒有報價的
 
 
 def _meta_schema(connection) -> None:
@@ -116,26 +116,30 @@ def _load_meta(key: str) -> Any:
         return None
 
 
-def _with_day_close(quotes: dict[str, Any], clock: datetime, mono: float) -> dict[str, Any]:
+def _with_day_close(quotes: dict[str, Any], clock: datetime, mono: float, asked: Iterable[str] = ()) -> dict[str, Any]:
     """白天盤時間：記下每檔白天盤最新一筆、照樣回現在的；收盤後（15:00 起）到隔天 08:45、休市日：回記下來的白天盤收盤。"""
     from trading_days import is_trading_day
 
     hm, day = clock.strftime("%H:%M"), clock.date().isoformat()
     if is_trading_day(clock) and SF_DAY_FROM <= hm < SF_DAY_UNTIL:
         if _sf_day["date"] != day:
-            _sf_day.update({"date": day, "quotes": {}})
+            _sf_day.update({"date": day, "quotes": {}, "seen": "", "none": []})
+        got = False
         for code, quote in quotes.items():
             if quote.get("session") == "day" and str(quote.get("time") or "")[:10] == day:
                 _sf_day["quotes"][code] = dict(quote)
+                got = True
+        if got:
+            _sf_day.update({"seen": hm, "none": sorted(set(asked) - set(_sf_day["quotes"]))})
         _sf_day["loaded"] = True
         if hm >= SF_DAY_SAVE_FROM and _sf_day["quotes"] and mono - _sf_day["savedAt"] >= SF_DAY_SAVE_EVERY:
-            _save_meta(SF_DAY_KEY, {"date": day, "quotes": _sf_day["quotes"]})
+            _save_meta(SF_DAY_KEY, {key: _sf_day[key] for key in ("date", "quotes", "seen", "none")})
             _sf_day["savedAt"] = mono
         return quotes
     if not _sf_day["quotes"] and not _sf_day["loaded"]:
         saved = _load_meta(SF_DAY_KEY)
         if isinstance(saved, dict) and isinstance(saved.get("quotes"), dict):
-            _sf_day.update({"date": saved.get("date"), "quotes": saved["quotes"]})
+            _sf_day.update({"date": saved.get("date"), "quotes": saved["quotes"], "seen": saved.get("seen") or "", "none": saved.get("none") or []})
         _sf_day["loaded"] = True
     if not _sf_day["quotes"]:
         return quotes
@@ -422,6 +426,38 @@ def _pick_tx(quote: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
     return quote
 
 
+CLOSE_SEEN_AT = "13:45"   # 白天盤 13:45 收盤：要在這之後抓到過一次，記下來的才算是收盤那一份（成交時間 13:44 的不一定是最後一筆）
+
+
+def closed_day_board(codes: Iterable[str], clock: datetime, *, contracts_of: Optional[Callable[[], dict[str, dict[str, Any]]]] = None) -> Optional[dict[str, Any]]:
+    """15:00～隔天 08:45、週末、休市日：最近一個交易日的白天盤收盤已經整份記好，就直接用，不問期交所和 Yahoo（2026-12-26 例行檢查：
+    休市日每次重算要 2.9 秒，算出來還是記下來的那一份）。記的不是那一天、收盤後沒抓到過、或有哪一檔是收盤後才加進來的 → None，照原本的去抓。"""
+    from trading_days import is_trading_day, previous_trading_day
+
+    hm, today = clock.strftime("%H:%M"), clock.date()
+    if is_trading_day(clock) and hm >= SF_DAY_FROM:
+        if hm < SF_DAY_UNTIL:
+            return None
+        last = today.isoformat()
+    else:
+        last = previous_trading_day(today).isoformat()
+    _with_day_close({}, clock, time.monotonic())   # 記憶體沒有就從資料庫讀回來
+    tx = _pick_tx(None)
+    if _sf_day["date"] != last or str(_sf_day["seen"] or "") < CLOSE_SEEN_AT:
+        return None
+    if tx is None or str(tx.get("time") or "")[:10] != last or str(tx.get("time") or "")[11:16] < "13:44":
+        return None
+    wanted = [str(c).strip().upper() for c in codes]
+    mapping = _contract_map(contracts_of)
+    cid_of = {code: mapping[code] for code in wanted if code in mapping}
+    quotes = {code: dict(quote, session="day-close") for code, quote in _sf_day["quotes"].items()}
+    no_quote = {code: cid for code, cid in cid_of.items() if code not in quotes}
+    if not cid_of or set(no_quote) - set(_sf_day["none"]):
+        return None
+    return {"status": "ok", "requested": len(wanted), "resolved": len(cid_of), "count": len(quotes), "noQuote": no_quote, "quotes": quotes, "tx": tx,
+            "source": "taifex_mis", "dayClose": last, "generatedAt": datetime.now(TW_TZ).isoformat(timespec="seconds")}
+
+
 def compute_board(
     codes: Iterable[str],
     *,
@@ -478,7 +514,7 @@ def compute_board(
     no_quote = {code: cid for code, cid in cid_of.items() if code not in quotes}
     if no_quote and live is not None:
         logger.info("[Futures Board] 有股期、沒報價：%s", no_quote)
-    quotes = _with_day_close(quotes, clock, time.monotonic())
+    quotes = _with_day_close(quotes, clock, time.monotonic(), cid_of)
     if live is None and not quotes:
         raise RuntimeError("期交所股期報價全部抓不到：" + "; ".join(errors))
     return {
@@ -563,7 +599,8 @@ def get_stock_futures_board() -> dict[str, Any]:
             raise RuntimeError(failed)
         # 2026-12-11：期交所 MIS，不再拿永豐共享連線（snapshot_api）抓股期 Snapshot
         try:
-            value = compute_board(board_underlyings())
+            codes = board_underlyings()
+            value = closed_day_board(codes, datetime.now(TW_TZ)) or compute_board(codes)
         except Exception as exc:
             # 2026-12-11 審查：MIS、Yahoo 都讀不到 → 給上一份好的（stale＝True，generatedAt 是那一份算的時間），一樣快取 60 秒；
             # 連上一份都沒有才往上丟（端點回 503），記下失敗時間，60 秒內不重算

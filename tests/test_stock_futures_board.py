@@ -51,7 +51,7 @@ class StockFuturesBoardTests(unittest.TestCase):
         module._map_state.update({"map": None, "failedAt": float("-inf")})
         module._cache.update({"at": 0.0, "value": None, "good": None, "failedAt": float("-inf"), "error": ""})
         module._tx_day.update({"quote": None, "loaded": False})
-        module._sf_day.update({"date": None, "quotes": {}, "loaded": False, "savedAt": float("-inf")})
+        module._sf_day.update({"date": None, "quotes": {}, "seen": "", "none": [], "loaded": False, "savedAt": float("-inf")})
         module._yahoo_state["failedAt"] = float("-inf")
         # 預設 Yahoo 什麼都沒有（測試不能真的連網路）；要 Yahoo 的測試自己給 yahoo=
         self.yahoo_calls: list[list[str]] = []
@@ -135,6 +135,46 @@ class StockFuturesBoardTests(unittest.TestCase):
         board(["2330", "2317"], quotes, live("TXF", 36554.0, 38968.0, -6.19, time="10:00:02"), now=at(11, 10, 0),
               yahoo=lambda cids, clock: asked.append(list(cids)) or {})
         self.assertEqual(asked, [["DHF"]])
+
+    def test_closed_day_uses_the_saved_close(self) -> None:
+        """2026-12-26 例行檢查：休市日、晚上的看板就是記下來的白天盤收盤，整份都記好就不用再問期交所和 Yahoo。"""
+        def closed(day: int, h: int, m: int, codes=("2330", "2317")):
+            return module.closed_day_board(codes, datetime(2026, 12, day, h, m, tzinfo=module.TW_TZ), contracts_of=lambda: CONTRACTS)
+
+        self.assertIsNone(closed(11, 15, 1))                                                  # 還沒記過
+        quotes = {"CDF": live("CDF", 2010.0, 2008.0, 0.1), "DHF": live("DHF", 250.0, 248.0, 0.81)}
+        board(["2330", "2317"], quotes, live("TXF", 36554.0, 38968.0, -6.19), now=at(11, 13, 46))
+        saved = closed(11, 15, 1)
+        full = board(["2330", "2317"], quotes, live("TXF", 36554.0, 38968.0, -6.19), now=at(11, 15, 1))
+        for key in ("status", "requested", "resolved", "count", "noQuote", "quotes", "tx", "source"):
+            self.assertEqual(saved[key], full[key], key)
+        self.assertEqual((saved["dayClose"], saved["quotes"]["2330"]["session"]), ("2026-12-11", "day-close"))
+        self.assertIsNone(closed(11, 14, 59))                                                 # 還在白天盤時間：照原本的抓
+        self.assertIsNotNone(closed(13, 10, 0))                                               # 星期日
+        self.assertIsNotNone(closed(14, 8, 44))                                               # 星期一開盤前
+        self.assertIsNone(closed(14, 8, 45))
+        self.assertIsNone(closed(14, 15, 0))                                                  # 星期一沒有記到：不能拿星期五的
+        self.assertIsNone(closed(11, 20, 0, codes=("2330", "2317", "2327")))                  # 收盤後才加進來的那檔沒記到：照原本的去抓
+        module._sf_day.update({"date": None, "quotes": {}, "seen": "", "none": [], "loaded": False, "savedAt": float("-inf")})
+        module._tx_day.update({"quote": None, "loaded": False})
+        self.assertIsNotNone(closed(12, 9, 0))                                                # 重新啟動：從資料庫讀回來
+
+    def test_closed_day_needs_the_real_close(self) -> None:
+        quotes = {"CDF": live("CDF", 2010.0, 2008.0, 0.1, time="13:29:59")}
+        board(["2330"], quotes, live("TXF", 36554.0, 38968.0, -6.19, time="13:30:01"), now=at(11, 13, 30))   # 後端 13:30 以後沒在跑
+        clock = datetime(2026, 12, 11, 20, 0, tzinfo=module.TW_TZ)
+        self.assertIsNone(module.closed_day_board(["2330"], clock, contracts_of=lambda: CONTRACTS))
+
+    def test_closed_day_not_seen_after_the_bell(self) -> None:
+        """13:44 記的那份還不是收盤：之後都抓不到的話不能整晚用它。收盤那次就沒有報價的那檔，不用每次為了它重抓。"""
+        clock = datetime(2026, 12, 11, 20, 0, tzinfo=module.TW_TZ)
+        quotes = {"CDF": live("CDF", 2010.0, 2008.0, 0.1, time="13:44:10")}
+        tx = live("TXF", 36554.0, 38968.0, -6.19, time="13:44:12")
+        board(["2330", "2317"], quotes, tx, now=at(11, 13, 44))
+        self.assertIsNone(module.closed_day_board(["2330", "2317"], clock, contracts_of=lambda: CONTRACTS))
+        board(["2330", "2317"], quotes, tx, now=at(11, 13, 46))
+        saved = module.closed_day_board(["2330", "2317"], clock, contracts_of=lambda: CONTRACTS)
+        self.assertEqual((saved["count"], list(saved["noQuote"])), (1, ["2317"]))
 
     def test_parse_yahoo_only_day_session(self) -> None:
         """Yahoo 只給最新那一盤：夜盤時段的是夜盤價（看板要白天盤）不收；時間在未來的（Yahoo 夜盤日期往後挪）不收；名單外的不收。"""

@@ -479,7 +479,9 @@ def run_collect(market: str, now: Optional[datetime] = None) -> dict[str, Any]:
     clock = now or datetime.now(TW_TZ)
     try:
         result = collect_session(market, now=clock)
-        _collector.update({"lastRunAt": clock.isoformat(timespec="seconds"), "lastResult": result, "lastError": None})
+        # 2026-12-26 例行檢查：期交所整批回 403、一根都沒收到，狀態卻寫沒有錯誤。沒收齊就把原因寫出來
+        failed = None if collect_ok(result) else ("；".join(f"{k}：{v}" for k, v in list((result.get("errors") or {}).items())[:3]) or "找不到近月")[:300]
+        _collector.update({"lastRunAt": clock.isoformat(timespec="seconds"), "lastResult": result, "lastError": failed})
         logger.info("[Futures MIS] %s盤 1 分K 收好：%s 個商品，略過 %s，錯誤 %s", "夜" if market == "1" else "日",
                     len(result["stored"]), len(result["skipped"]), result["errors"] or "無")
         return result

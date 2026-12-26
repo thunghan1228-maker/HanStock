@@ -17,6 +17,7 @@ import gzip
 import json
 import logging
 import os
+import re
 import threading
 import time
 import urllib.request
@@ -39,6 +40,7 @@ TWSE_PAUSE_AFTER_FAILURES = 3
 TWSE_MAX_FAILURES = 12
 POLL_SECONDS = 6 * 60 * 60
 BULK_INSERTED = 5000      # 這一輪補進這麼多根日K＝補了一大段歷史：黑龍表整張重算（以前歷史不夠的日子分數是空的）
+NEW_STOCK_CODE = re.compile(r"[1-9]\d{3}\Z")   # 普通股（含 KY）；ETF 是 0 開頭，權證、可轉債是 5～6 碼
 OTC_REPAIR_MONTHS = 4     # 每輪拿鏡像核對最近幾個月的上櫃日K
 OTC_DAY_COMPLETE_RATIO = 0.9
 TWSE_REDUCTION_URL = "https://www.twse.com.tw/rwd/zh/reducation/TWTAUU"
@@ -328,10 +330,19 @@ def repair_otc_from_mirror(today: date, *, months: int = OTC_REPAIR_MONTHS, raw:
         return result
     # 2026-10-20：信昌電（6173）日K停在 10/06（鏡像裡 10/19、10/20 有、DB 沒有），方土霖、全譜、泰霖也是；
     # 那幾天上櫃整體已經算收齊（import 只補「整天沒收齊」的日子），個別漏掉的股票就永遠沒人補。
-    # 已經存過的上櫃股票、在市場有開盤的日子，鏡像有而 DB 沒有的，這裡補進去（沒存過的股票還是交給 import）。
+    # 已經存過的上櫃股票、在市場有開盤的日子，鏡像有而 DB 沒有的，這裡補進去。
+    # 2026-12-26 例行檢查：9 月以後新上櫃的 15 檔一根日K都沒有——沒存過的股票原本說「交給 import」，但 import 只補「整天沒收齊」的
+    # 日子，平常的日子不會跑到。所以從來沒存過的 4 碼股票（權證、債券、ETF 不是 4 碼）也在這裡補。
     trading = set(market_days(TSE_DAY_COMPLETE_MIN))
     with get_connection() as connection:
-        known_otc = {str(r["stock_code"]).strip().upper() for r in connection.execute("SELECT stock_code FROM stocks WHERE market = 'OTC'").fetchall()}
+        markets = {str(r["stock_code"]).strip().upper(): (r["market"], r["stock_name"])
+                   for r in connection.execute("SELECT stock_code, market, stock_name FROM stocks").fetchall()}
+    known_otc = {code for code, (market, _n) in markets.items() if market == "OTC"}
+
+    def wanted_code(code: str) -> bool:
+        return code in known_otc or (NEW_STOCK_CODE.match(code) is not None and markets.get(code, ("", ""))[0] not in ("TSE", "OTC"))
+
+    newest_names: dict[str, str] = {}   # 鏡像最新一天的名稱（改名的跟著改）
     cursor = today.replace(day=1)
     wanted = []
     for _ in range(max(1, months)):
@@ -349,6 +360,7 @@ def repair_otc_from_mirror(today: date, *, months: int = OTC_REPAIR_MONTHS, raw:
         for position, (day, rows) in enumerate(month_days):
             if day > today.isoformat():
                 continue
+            newest_names = {str(r[0]).strip().upper(): str(r[1] or "").strip().rstrip("*") for r in rows if len(r) > 1} or newest_names
             # 今天的行情鏡像 16:50 才更新、可能拿到前一天的（不核對、不覆蓋）；缺的股票只在「跟前一天鏡像裡那檔的開高低收不一樣」時才補
             is_today = day == today.isoformat()
             previous: dict[str, tuple] = {}
@@ -375,7 +387,7 @@ def repair_otc_from_mirror(today: date, *, months: int = OTC_REPAIR_MONTHS, raw:
                     except (TypeError, ValueError):
                         continue
                     old = have.get(str(code).strip().upper())
-                    if (old is None and min(prices) > 0 and str(code).strip().upper() in known_otc and day in trading
+                    if (old is None and min(prices) > 0 and wanted_code(str(code).strip().upper()) and day in trading
                             and (not is_today or (previous and previous.get(str(code).strip().upper()) != prices))):
                         missing.append({"stock_code": str(code).strip().upper(), "stock_name": str(_name or code), "market": "OTC",
                                         "time": datetime.combine(date.fromisoformat(day), datetime.min.time(), tzinfo=UTC),
@@ -403,6 +415,13 @@ def repair_otc_from_mirror(today: date, *, months: int = OTC_REPAIR_MONTHS, raw:
             if missing:
                 result["filled"] += _save_day(missing)
                 result["filledDays"][day] = len(missing)
+    # 2026-12-26 例行檢查：櫃買改過名的公司（例 5381、2740、6241）在有些名單還是舊名——最近的日K是 Yahoo 補的，沒有名稱，
+    # 一直把存過的舊名寫回去。照鏡像最新一天的名稱改。
+    renamed = [(name, code) for code, name in newest_names.items() if code in known_otc and name and name != markets[code][1]]
+    if renamed:
+        with get_connection() as connection:
+            connection.executemany("UPDATE stocks SET stock_name = ? WHERE stock_code = ? AND market = 'OTC'", renamed)
+        result["renamed"] = len(renamed)
     return result
 
 
