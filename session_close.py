@@ -68,11 +68,20 @@ def limit_prices(prev_close: float) -> tuple[float, float]:
     return round(up, 2), round(down, 2)
 
 
-def _load_recent_bars(codes: list[str], *, today: str) -> dict[str, dict[str, tuple[float, int]]]:
-    """{代號: {日期: (收盤, 成交量張)}}，只取 today 之前、最近 LOOKBACK_CALENDAR_DAYS 天內的日K。"""
+def _price(value: Any) -> float | None:
+    """日K欄位的價格；沒有、0 都當成沒有（不要讓前端拿 0 去比）。"""
+    try:
+        price = float(value)
+    except (TypeError, ValueError):
+        return None
+    return price if price > 0 else None
+
+
+def _load_recent_bars(codes: list[str], *, today: str) -> dict[str, dict[str, tuple]]:
+    """{代號: {日期: (收盤, 成交量張, 開盤, 最高, 最低)}}，只取 today 之前、最近 LOOKBACK_CALENDAR_DAYS 天內的日K。"""
     initialize_database()
     since = (datetime.strptime(today, "%Y-%m-%d") - timedelta(days=LOOKBACK_CALENDAR_DAYS)).strftime("%Y-%m-%d")
-    out: dict[str, dict[str, tuple[float, int]]] = {}
+    out: dict[str, dict[str, tuple]] = {}
     with get_connection() as connection:
         for start in range(0, len(codes), 400):
             batch = codes[start:start + 400]
@@ -80,7 +89,7 @@ def _load_recent_bars(codes: list[str], *, today: str) -> dict[str, dict[str, tu
             rows = fetch_rows(
                 connection,
                 f"""
-                SELECT stock_code, substr(bar_time, 1, 10) AS d, close, volume FROM bars_1d
+                SELECT stock_code, substr(bar_time, 1, 10) AS d, open, high, low, close, volume FROM bars_1d
                 WHERE stock_code IN ({placeholders}) AND bar_time < ? AND bar_time >= ?
                 """,
                 (*batch, today, since),
@@ -89,13 +98,15 @@ def _load_recent_bars(codes: list[str], *, today: str) -> dict[str, dict[str, tu
             for row in rows:
                 close = float(row["close"])
                 if close > 0:
-                    out.setdefault(str(row["stock_code"]), {})[str(row["d"])] = (close, int(row["volume"] or 0))
+                    out.setdefault(str(row["stock_code"]), {})[str(row["d"])] = (
+                        close, int(row["volume"] or 0), _price(row["open"]), _price(row["high"]), _price(row["low"]))
     return out
 
 
 def compute_session_close(now: datetime | None = None) -> dict[str, Any]:
     """回 {held, tradingDay, today, session, prevSession, stocks: {代號: {close, prevClose, change, pct, volume,
-    limitUp, limitDown}}}；session＝today 之前最新一個有日K的交易日，prevSession＝再前一個（全市場日期，
+    limitUp, limitDown, open, high, low}}}（開高低 2026-12-26 加：休市日「現價不高於開盤價」「盤中最高」這些
+    條件才算得出來，跟收盤當天看到的一樣；沒有就是 None）；session＝today 之前最新一個有日K的交易日，prevSession＝再前一個（全市場日期，
     個股那兩天缺任何一天就沒有 pct／change，worker 會退回即時報價）。"""
     now = now or _now()
     today = now.strftime("%Y-%m-%d")
@@ -110,12 +121,13 @@ def compute_session_close(now: datetime | None = None) -> dict[str, Any]:
             bar = by_day.get(session)
             if not bar:
                 continue
-            close, volume = bar
+            close, volume, day_open, day_high, day_low = (*bar, None, None, None)[:5]
             prev_bar = by_day.get(prev_session) if prev_session else None
             prev_close = prev_bar[0] if prev_bar else None
             entry: dict[str, Any] = {
                 "close": close, "prevClose": prev_close, "change": None, "pct": None,
                 "volume": volume, "limitUp": False, "limitDown": False,
+                "open": day_open, "high": day_high, "low": day_low,
             }
             if prev_close:
                 up, down = limit_prices(prev_close)
