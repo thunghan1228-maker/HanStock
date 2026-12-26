@@ -357,7 +357,9 @@ class DayBarsBatchTests(unittest.TestCase):
         for code, volume in (("9201", 265), ("9202", 300)):
             self._day(code, skip=20)
             self._daily(code, {"2026-09-23": (99.0, 101.0, 98.0, 100.0), "2026-09-24": (100.0, 102.0, 99.0, 100.53)}, volume)
-        got = day_bars_batch("2026-09-24", ["9201", "9202"])
+        why: dict[str, str] = {}
+        got = day_bars_batch("2026-09-24", ["9201", "9202", "9203"], why)
+        self.assertEqual(why, {"9202": "53 根，量 265／官方 300", "9203": "沒有 5 分K"})
         self.assertEqual(list(got), ["9201"])
         self.assertEqual([i for i, bar in enumerate(got["9201"]["m5"]) if bar is None], [20])
         self.assertEqual((len(got["9201"]["m5"]), got["9201"]["m5"][21][3]), (54, 100.21))
