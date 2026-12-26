@@ -2791,15 +2791,16 @@ def get_strategy_history_5m(
 @app.get("/api/hub/day-bars")
 def get_day_bars(date: str = Query(..., pattern=r"^\d{4}-\d{2}-\d{2}$"), codes: str = Query(..., max_length=2400)) -> dict[str, Any]:
     """一天、很多檔的 5 分K＋前幾根日K 一次給（首頁 905／1+2 突破、跌破那幾欄，2026-12-26）。只讀資料庫：不訂閱、不抓永豐。
-    沒列出來的＝那天存的 5 分K 還會變、漏收（或沒有），前端改問單檔的 history5m。"""
+    沒列出來的＝那天存的 5 分K 還會變、漏收（或沒有），前端改問單檔的 history5m；原因在 skipped。"""
     from stock_bars_5m_store import day_bars_batch
 
+    skipped: dict[str, str] = {}
     try:
-        stocks = day_bars_batch(date, codes.split(","))
+        stocks = day_bars_batch(date, codes.split(","), skipped)
     except ValueError as exc:
         from fastapi import HTTPException
         raise HTTPException(status_code=422, detail="date 必須是 YYYY-MM-DD") from exc
-    return {"status": "ok", "date": date, "stocks": stocks}
+    return {"status": "ok", "date": date, "stocks": stocks, "skipped": skipped}
 
 
 @app.get("/api/hub/history1m/{stock_code}")
