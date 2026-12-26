@@ -200,12 +200,14 @@ def normalize_kbars_1m(
     include_current: bool = False,
     now_ms: Optional[int] = None,
     keep_close_match: bool = False,
+    drop_untraded_open: bool = False,
 ) -> list[dict[str, Any]]:
     """把 Shioaji KBars 物件正規化成正式交易時段、bar-start 1 分 K。
 
     支援物件屬性（kbars.ts / Open ...）或 Mapping。
     keep_close_match=True（只給個股用）：多留 13:30 那根（收盤撮合），aggregate_1m_to_5m 會把它併進 13:25 那根
     （2026-12-11 例行檢查：台積電 5 分K 每天少最後一根）。櫃買指數照舊不留。
+    drop_untraded_open=True（只給個股用）：每天第一筆成交以前、量是 0 的平盤那幾分鐘不要（見 drop_untraded_open_minutes）。
     """
     if kbars is None:
         return []
@@ -266,7 +268,28 @@ def normalize_kbars_1m(
             "tick_count": 1,
         }
 
-    return [rows[key] for key in sorted(rows)]
+    result = [rows[key] for key in sorted(rows)]
+    # 沒有量那一欄就分不出來哪幾分鐘沒成交，照舊全留
+    return drop_untraded_open_minutes(result) if drop_untraded_open and volumes else result
+
+
+def drop_untraded_open_minutes(bars_1m: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """個股每天「第一筆成交以前」那幾分鐘（量 0、開高低收同一個價）不要（2026-12-27 例行檢查）。
+
+    永豐 kbars 會把沒成交的分鐘也補一根，價格用前一筆成交價；開盤還沒成交時就是前一天的收盤價。冷門股 09:03 才開出第一筆，
+    聚合成 5 分K 以後 09:00 那根的開盤變成昨收、高低也被昨收拉開：905 高／低、1+2、收盤後重播的 K 線訊號基準全部算錯
+    （12/24 首頁 124 檔有 26 檔這樣），跟即時路徑（只收真的成交）也不一樣。盤中後來沒成交的分鐘照舊留著（那是當天的價格）。
+    那一天整天都沒有量（還沒成交、或那天真的沒成交）：不知道第一筆在哪，照舊全留。"""
+    first_trade: dict[str, int] = {}
+    for bar in bars_1m:
+        if _safe_int(bar.get("volume")) > 0:
+            first_trade.setdefault(taipei_trade_date(int(bar["ts"])), int(bar["ts"]))
+    return [
+        bar for bar in bars_1m
+        if _safe_int(bar.get("volume")) > 0
+        or int(bar["ts"]) >= first_trade.get(taipei_trade_date(int(bar["ts"])), 0)
+        or not (bar["open"] == bar["high"] == bar["low"] == bar["close"])
+    ]
 
 
 def aggregate_1m_to_5m(

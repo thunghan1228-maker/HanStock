@@ -381,7 +381,10 @@ def _day_problem(bars: list[dict[str, Any]], official: dict[str, float], volume:
     而且加起來的量有官方的 98%（官方還多算盤後定價，本來就會多一點）才算；差更多的是真的漏收，讓單檔那支去補。"""
     report = check_day_bars_5m(bars, official)
     if report["structureOk"]:
-        return "" if report["complete"] else "、".join(report["problems"])
+        if report["complete"]:
+            return ""
+        quiet = sum(1 for b in bars if not b["volume"])      # 補出來的（沒成交）有幾根、09:00 那根有沒有成交：查原因用
+        return "、".join(report["problems"]) + f"（量 0 的 {quiet} 根，09:00 量 {bars[0]['volume']}）"
     pairs = ((bars[0]["open"], "open"), (bars[-1]["close"], "close"), (max(b["high"] for b in bars), "high"), (min(b["low"] for b in bars), "low"))
     wrong = [key for value, key in pairs if not prices_match(value, official[key])]
     traded = sum(b["volume"] for b in bars)
@@ -395,9 +398,10 @@ def day_bars_batch(trade_date: str, codes: Any, skipped: dict[str, str] | None =
 
     2026-12-26 例行檢查：首頁 905／1+2 突破、跌破四欄開網頁要一檔一檔問 124 檔 × 2 次，23 秒才列完；
     而且單檔那支（/api/hub/history5m）每問一次就去訂閱那檔、背景抓永豐的歷史 kbars。
-    只給不會再變的：官方日K 已經出來、5 分K 對得上（見 _day_problem），而且前一個交易日的日K 也在（昨高、昨低、昨收靠它）。
-    其他的（盤中、剛收盤、漏收、停牌過）都不列，前端照舊問單檔；有給 skipped 就把沒列的原因寫進去。
-    回 {代號: {"m5": [[開, 高, 低, 收] 或 null（那 5 分鐘沒成交） × 54（09:00 起每 5 分鐘）], "d1": [[日期, 開, 高, 低, 收], …舊到新]}}。"""
+    日K：前一個交易日的那根在才給（昨高、昨低、昨收靠它），不在的整檔不列，前端改問單檔。
+    5 分K：只給不會再變的——官方日K 已經出來、對得上（見 _day_problem）；其他的（盤中、剛收盤、漏收）m5 是 null，前端只問單檔的 5 分K。
+    有給 skipped 就把少給的原因寫進去。
+    回 {代號: {"m5": [[開, 高, 低, 收] 或 null（那 5 分鐘沒成交） × 54（09:00 起每 5 分鐘）], "d1": [[日期, 開, 高, 低, 收], …舊到新]}}（m5 整個是 null＝沒得給）。"""
     day = date.fromisoformat(str(trade_date)[:10])
     wanted = list(dict.fromkeys(str(code).strip().upper() for code in codes))
     wanted = [code for code in wanted if code and code != OTC_INDEX_HUB_CODE][:DAY_BATCH_MAX_CODES]
@@ -445,19 +449,23 @@ def day_bars_batch(trade_date: str, codes: Any, skipped: dict[str, str] | None =
     open_ts = int(datetime(day.year, day.month, day.day, *SESSION_OPEN, tzinfo=TW_TZ).timestamp() * 1000)
     out: dict[str, dict[str, Any]] = {}
     for code in wanted:
-        mine = bars.get(code)
-        why = ("沒有 5 分K" if not mine else "官方日K 還沒有" if code not in official
-               else "前一天沒有日K" if (before.get(code) or [[""]])[-1][0] != yesterday else _day_problem(mine, *official[code]))
+        mine, prev = bars.get(code), before.get(code)
+        if not prev or prev[-1][0] != yesterday:
+            if skipped is not None:
+                skipped[code] = "前一天沒有日K"
+            continue
+        why = "沒有 5 分K" if not mine else "官方日K 還沒有" if code not in official else _day_problem(mine, *official[code])
+        slots: list[Any] | None = None
         if why:
             if skipped is not None:
                 skipped[code] = why
-            continue
-        slots: list[Any] = [None] * FULL_SESSION_BAR_COUNT
-        for bar in mine:
-            slot, rest = divmod(bar["ts"] - open_ts, FULL_SESSION_BAR_SECONDS * 1000)
-            if rest == 0 and 0 <= slot < FULL_SESSION_BAR_COUNT:
-                slots[slot] = [bar["open"], bar["high"], bar["low"], bar["close"]]
-        out[code] = {"m5": slots, "d1": before[code][-DAY_BATCH_PREV_DAYS:]}
+        else:
+            slots = [None] * FULL_SESSION_BAR_COUNT
+            for bar in mine or []:
+                slot, rest = divmod(bar["ts"] - open_ts, FULL_SESSION_BAR_SECONDS * 1000)
+                if rest == 0 and 0 <= slot < FULL_SESSION_BAR_COUNT:
+                    slots[slot] = [bar["open"], bar["high"], bar["low"], bar["close"]]
+        out[code] = {"m5": slots, "d1": prev[-DAY_BATCH_PREV_DAYS:]}
     return out
 
 

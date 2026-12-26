@@ -350,7 +350,12 @@ class DayBarsBatchTests(unittest.TestCase):
             self._daily(code, same)
         self._daily("9102", {"2026-09-24": (110.0, 112.0, 99.0, 100.53)})
         self._daily("9103", {"2026-09-22": (1.0, 1.0, 1.0, 1.0)})
-        self.assertEqual(list(day_bars_batch("2026-09-24", ["9101", "9102", "9103", "9104", "9105"])), ["9105"])
+        why: dict[str, str] = {}
+        got = day_bars_batch("2026-09-24", ["9101", "9102", "9103", "9104", "9105"], why)
+        self.assertEqual(why["9102"], "09:00 開盤 100，官方 110、最高 102，官方 112（量 0 的 0 根，09:00 量 5）")
+        self.assertEqual(list(got), ["9101", "9102", "9104", "9105"])       # 日K 不會變，照給
+        self.assertEqual([code for code, row in got.items() if row["m5"]], ["9105"])
+        self.assertEqual(got["9104"]["d1"], [["2026-09-23", 99.0, 101.0, 98.0, 100.0]])
 
     def test_quiet_five_minutes_are_not_missing_data(self) -> None:
         """冷門股某 5 分鐘沒成交：開高低收對得上、量也沒少 → 給，那一格是 null；量少太多＝漏收，不給。"""
@@ -359,8 +364,8 @@ class DayBarsBatchTests(unittest.TestCase):
             self._daily(code, {"2026-09-23": (99.0, 101.0, 98.0, 100.0), "2026-09-24": (100.0, 102.0, 99.0, 100.53)}, volume)
         why: dict[str, str] = {}
         got = day_bars_batch("2026-09-24", ["9201", "9202", "9203"], why)
-        self.assertEqual(why, {"9202": "53 根，量 265／官方 300", "9203": "沒有 5 分K"})
-        self.assertEqual(list(got), ["9201"])
+        self.assertEqual(why, {"9202": "53 根，量 265／官方 300", "9203": "前一天沒有日K"})
+        self.assertEqual({code: bool(row["m5"]) for code, row in got.items()}, {"9201": True, "9202": False})
         self.assertEqual([i for i, bar in enumerate(got["9201"]["m5"]) if bar is None], [20])
         self.assertEqual((len(got["9201"]["m5"]), got["9201"]["m5"][21][3]), (54, 100.21))
 

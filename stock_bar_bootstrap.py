@@ -511,7 +511,7 @@ def _fast_current_bars(
             return stale_1m, stale_5m, False
         try:
             kbars = api.kbars(contract=contract, start=trade_date, end=trade_date)
-            bars_1m = normalize_kbars_1m(kbars, trade_date=trade_date, include_current=True, now_ms=now_ms)
+            bars_1m = normalize_kbars_1m(kbars, trade_date=trade_date, include_current=True, now_ms=now_ms, drop_untraded_open=True)
             bars_5m = aggregate_1m_to_5m(bars_1m, include_current=True, now_ms=now_ms)
         except Exception as exc:  # noqa: BLE001
             logger.warning("[Stock KBar] %s 盤中快速 kbars 失敗: %s", code, exc)
@@ -638,6 +638,7 @@ def _bootstrap_history_once(
             trade_date=trade_date,
             include_current=False,
             now_ms=now_ms,
+            drop_untraded_open=True,
         )
         main_force_ok = False
         main_force_error: Optional[str] = None
