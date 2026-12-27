@@ -7,6 +7,10 @@
   - 上櫃：櫃買中心開放資料只有「最新一天」，而且擋我們的主機；改由 tw-groups 的排程工作流程（GitHub 的
     runner）每天 16:40 抓下來推到 tw-groups 的 data 分支，後端再從 GitHub 拉回來（HANSTOCK_TPEX_MIRROR_BASE），
     順便留每一天的檔案讓後端補缺的日子。後端仍會先試直接抓，哪天不擋了就不用繞。
+- 自營商避險買賣超（2026-12-27，選股頁條件「權證」：有人買權證，發行商就要買現股避險）：跟三大法人同一張表，另外存一張
+  dealer_hedge_daily，跟著上面那份一起存、不多抓一次。以前的日子（最近 12 個交易日）收盤後慢慢補。
+  上櫃的開放資料、鏡像 3insti-*.json 沒有分自行買賣和避險，只有網站報表（dailyTrade）有；主機被擋的時候要靠鏡像
+  dailytrade-<日期>.json（網站報表的原始 JSON，日期清單 dailytrade-index.json）。
 單位：資料庫存「股」（官方原始單位），端點回「張」（÷1000）。
 """
 
@@ -45,11 +49,22 @@ PUBLISH_MINUTE = 15 * 60          # 證交所三大法人約 15:00 後公布；�
 BACKFILL_DAYS = int(os.getenv("HANSTOCK_CHIPS_BACKFILL_DAYS", "12"))   # 回補最近幾個交易日
 POLL_SECONDS = 15 * 60
 STREAK_DAYS = 30
+HEDGE_FIELD, SELF_FIELD = "自營商買賣超股數(避險)", "自營商買賣超股數(自行買賣)"
+HEDGE_KEEP_DAYS = 120                  # 日曆天
+HEDGE_PER_RUN = 3                      # 補以前的避險：一輪（15 分鐘）一個市場最多抓幾天
+HEDGE_PAUSE = 6.0
+HEDGE_MAX_TRIES = 4                    # 同一天的表，同一市場一天最多試幾次（隔天重算：一晚剛好連不上，不要就一直缺那天）
+HEDGE_QUIET = (8 * 60, 14 * 60)        # 交易日這段時間不補
+HEDGE_INDEX, HEDGE_DAY = "dailytrade-index.json", "dailytrade-{day}.json"
 
 _started = False
 _lock = threading.Lock()
 _state: dict[str, Any] = {"lastRunAt": None, "lastResult": None, "lastError": None}
 _daily_trade_blocked_until = 0.0
+_hedge_state: dict[str, Any] = {"lastRunAt": None, "lastResult": None}
+_hedge_tries: dict[tuple[str, str], int] = {}
+_hedge_tries_on = ""                   # 上面那些次數是哪一天試的
+_hedge_index_blocked_until = 0.0
 
 
 def _enabled() -> bool:
@@ -78,6 +93,17 @@ def _schema(connection) -> None:
     # 開 K 線圖按代號查（stock_models.daily_extras）：主鍵以日期開頭用不上，沒有這個會整張掃
     connection.execute("CREATE INDEX IF NOT EXISTS idx_institutional_daily_code ON institutional_daily (stock_code, trade_date, foreign_net, trust_net, dealer_net)")
     connection.execute("CREATE TABLE IF NOT EXISTS chips_daily_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    connection.execute(
+        """CREATE TABLE IF NOT EXISTS dealer_hedge_daily (
+            trade_date TEXT NOT NULL,
+            stock_code TEXT NOT NULL,
+            market TEXT NOT NULL,
+            hedge_net INTEGER NOT NULL,
+            source TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (trade_date, stock_code)
+        )"""
+    )
 
 
 _INSERT_INSTITUTIONAL = ("INSERT OR REPLACE INTO institutional_daily (trade_date, stock_code, market, stock_name, foreign_net, trust_net, dealer_net, "
@@ -166,6 +192,53 @@ def save_if_changed(trade_date: str, market: str, rows: list[dict[str, Any]], so
     return changed
 
 
+def save_hedge(trade_date: str, market: str, rows: list[dict[str, Any]], source: str) -> int:
+    """存一天一個市場的自營商避險買賣超（股）。這份資料沒有分避險（開放資料、鏡像）、或跟存的一樣就不動；回存了幾檔。
+    自行買賣＋避險跟自營商合計對不上的超過 5%＝欄位可能換了，丟錯不存。"""
+    fresh = {str(r["code"]).upper(): int(r["hedge"]) for r in rows if r.get("hedge") is not None}
+    if not fresh:
+        return 0
+    wrong = sum(1 for r in rows if r.get("hedge") is not None and r.get("self") is not None and int(r["self"]) + int(r["hedge"]) != int(r["dealer"]))
+    if wrong > len(fresh) * 0.05:
+        raise RuntimeError(f"{market} {trade_date} 自行買賣＋避險跟自營商合計對不起來：{len(fresh)} 檔有 {wrong} 檔")
+    initialize_database()
+    now = datetime.now(TW_TZ)
+    oldest = min((now - timedelta(days=HEDGE_KEEP_DAYS)).date().isoformat(), trade_date)
+    with get_connection() as connection:
+        _schema(connection)
+        old = {str(r[0]): int(r[1]) for r in connection.execute(
+            "SELECT stock_code, hedge_net FROM dealer_hedge_daily WHERE trade_date = ? AND market = ?", (trade_date, market)).fetchall()}
+        if old == fresh or len(fresh) < len(old) * 0.5:
+            return 0
+        connection.execute("DELETE FROM dealer_hedge_daily WHERE (trade_date = ? AND market = ?) OR trade_date < ?", (trade_date, market, oldest))
+        connection.executemany("INSERT OR REPLACE INTO dealer_hedge_daily (trade_date, stock_code, market, hedge_net, source, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                               [(trade_date, code, market, net, source, now.isoformat(timespec="seconds")) for code, net in fresh.items()])
+    return len(fresh)
+
+
+def hedge_days(limit: int = 12) -> dict[str, dict[str, int]]:
+    """{日期: {市場: 檔數}}，新到舊。"""
+    initialize_database()
+    with get_connection() as connection:
+        _schema(connection)
+        rows = connection.execute("SELECT trade_date, market, COUNT(*) FROM dealer_hedge_daily GROUP BY trade_date, market ORDER BY trade_date DESC LIMIT ?",
+                                  (limit * 2,)).fetchall()
+    out: dict[str, dict[str, int]] = {}
+    for day, market, count in rows:
+        out.setdefault(str(day), {})[str(market)] = int(count)
+    return out
+
+
+def _keep_hedge(result: dict[str, Any], trade_date: str, market: str, rows: list[dict[str, Any]], source: str) -> None:
+    """跟著三大法人那份順便存避險；存不了只記下來，不影響三大法人。"""
+    try:
+        saved = save_hedge(trade_date, market, rows, source)
+        if saved:
+            result.setdefault("hedge", []).append({"date": trade_date, "market": market, "rows": saved, "source": source})
+    except Exception as error:  # noqa: BLE001
+        result.setdefault("hedgeErrors", []).append(f"{market} {trade_date}: {type(error).__name__}: {error}"[:200])
+
+
 def _meta_get(key: str) -> str | None:
     initialize_database()
     with get_connection() as connection:
@@ -222,6 +295,8 @@ def parse_twse_t86(payload: Any) -> tuple[str | None, list[dict[str, Any]]]:
             "trust": col(row, "投信買賣超股數"),
             "dealer": col(row, "自營商買賣超股數"),
             "total": col(row, "三大法人買賣超股數"),
+            "self": col(row, SELF_FIELD) if SELF_FIELD in idx else None,
+            "hedge": col(row, HEDGE_FIELD) if HEDGE_FIELD in idx and SELF_FIELD in idx else None,      # 沒有這兩欄＝不知道，不是 0
         })
     return trade_date, rows
 
@@ -317,7 +392,8 @@ def parse_tpex_daily_trade(payload: Any) -> tuple[str | None, list[dict[str, Any
         if not code:
             continue
         rows.append({"code": code, "name": str(row[1]).strip(), "date": trade_date,
-                     "foreign": _num(row[10]), "trust": _num(row[13]), "dealer": _num(row[22]), "total": _num(row[23])})
+                     "foreign": _num(row[10]), "trust": _num(row[13]), "dealer": _num(row[22]), "total": _num(row[23]),
+                     "self": _num(row[16]), "hedge": _num(row[19])})
     return trade_date, rows
 
 
@@ -849,6 +925,7 @@ def collect_once(now: datetime | None = None, fetcher: Callable[[str], Any] | No
         if rows:
             save_institutional(day, "TSE", rows, "twse")
             result["twse"].append({"date": day, "rows": len(rows)})
+            _keep_hedge(result, day, "TSE", rows, "twse")
         else:
             result["twse"].append({"date": day, "rows": 0, "note": "尚未公布或休市"})
         time.sleep(delay)
@@ -865,6 +942,7 @@ def collect_once(now: datetime | None = None, fetcher: Callable[[str], Any] | No
             changed = save_if_changed(day, "OTC", rows, source)
             if changed:
                 result["tpex"].append({"date": day, "rows": len(rows), "source": source, **({} if fresh else {"changed": changed})})
+            _keep_hedge(result, day, "OTC", rows, source)
     except Exception as error:  # noqa: BLE001
         result["errors"].append(f"OTC latest: {type(error).__name__}: {error}"[:200])
     # 上櫃：缺的日子問鏡像（先看鏡像的日期清單，沒有的日子不用一個個試）
@@ -906,14 +984,77 @@ def recheck_recent_otc(days: list[str], fetcher: Callable[[str], Any] | None = N
         changed = save_if_changed(day, "OTC", rows, source) if rows else 0
         if changed:
             out["changed"][day] = changed
+        _keep_hedge(out, day, "OTC", rows or [], source)
     if not out["error"]:
         _meta_set(OTC_RECHECK_KEY, json.dumps({**out, "at": datetime.now(TW_TZ).isoformat(timespec="seconds")}, ensure_ascii=False))
     logger.info("上櫃法人核對最近幾天：%s", out)
     return out
 
 
+def _hedge_from_mirror(day: str, call: Callable[[str], Any]) -> list[dict[str, Any]]:
+    got, rows = parse_tpex_daily_trade(call(_mirror_url(HEDGE_DAY.format(day=day), volatile=False)))
+    return rows if got == day else []
+
+
+def backfill_hedge(now: datetime | None = None, fetcher: Callable[[str], Any] | None = None, *, pause: float = HEDGE_PAUSE,
+                   sleep: Callable[[float], None] = time.sleep) -> dict[str, Any]:
+    """補最近 BACKFILL_DAYS 個交易日缺的自營商避險（那天的三大法人早就存了、只是沒存避險）：一個市場一輪最多 HEDGE_PER_RUN 天，出錯就停。
+    上市用同一張 T86；上櫃先直接問網站報表，被擋就看鏡像有沒有那天的報表。補不到就放著。"""
+    global _hedge_index_blocked_until, _hedge_tries_on
+    now = now or datetime.now(TW_TZ)
+    call = fetcher or _default_fetcher
+    result: dict[str, Any] = {"at": now.isoformat(timespec="seconds"), "errors": []}
+    if is_trading_day(now) and HEDGE_QUIET[0] <= now.hour * 60 + now.minute < HEDGE_QUIET[1]:
+        return {**result, "note": "盤中不補"}
+    if _hedge_tries_on != now.date().isoformat():
+        _hedge_tries_on = now.date().isoformat()
+        _hedge_tries.clear()
+    have, asked = hedge_days(BACKFILL_DAYS * 2), 0
+
+    def ask(day: str, market: str, get: Callable[[], list[dict[str, Any]] | None]) -> list[dict[str, Any]] | None:
+        nonlocal asked
+        if asked:
+            sleep(pause)
+        asked += 1
+        _hedge_tries[(day, market)] = _hedge_tries.get((day, market), 0) + 1
+        return get()
+
+    for market in ("TSE", "OTC"):
+        missing = [d for d in _recent_trading_days(now, BACKFILL_DAYS)
+                   if market not in have.get(d, {}) and _hedge_tries.get((d, market), 0) < HEDGE_MAX_TRIES and has_market(d, market)]
+        listed: list[str] = []
+        try:
+            if market == "OTC" and missing and time.time() < _daily_trade_blocked_until:
+                if time.time() < _hedge_index_blocked_until:
+                    continue
+                try:
+                    raw = call(_mirror_url(HEDGE_INDEX, volatile=True))
+                    listed = [str(d) for d in raw] if isinstance(raw, list) else []
+                except Exception as error:  # noqa: BLE001 - 還沒有這份鏡像：6 小時後再看
+                    _hedge_index_blocked_until = time.time() + DAILY_TRADE_BACKOFF_SECONDS
+                    result["errors"].append(f"OTC 鏡像清單: {type(error).__name__}: {error}"[:200])
+                    continue
+                missing = [d for d in missing if d in listed]
+            for day in missing[:HEDGE_PER_RUN]:
+                if market == "TSE":
+                    rows, source = ask(day, market, lambda d=day: fetch_twse_t86(d, call)), "twse"
+                elif day in listed:
+                    rows, source = ask(day, market, lambda d=day: _hedge_from_mirror(d, call)), "mirror"
+                else:
+                    rows, source = ask(day, market, lambda d=day: fetch_tpex_daily_trade(d, call)), "tpex-daily"
+                    if rows is None:                                     # 剛被擋：這一輪不再問，下一輪改看鏡像
+                        break
+                if rows and all(r.get("hedge") is None for r in rows):
+                    raise RuntimeError(f"{day} 的表沒有「{HEDGE_FIELD}」欄")
+                _keep_hedge(result, day, market, rows or [], source)
+        except Exception as error:  # noqa: BLE001
+            result["errors"].append(f"{market}: {type(error).__name__}: {error}"[:200])
+    return result
+
+
 def collector_status() -> dict[str, Any]:
-    return {"enabled": _enabled(), "pollSeconds": POLL_SECONDS, "backfillDays": BACKFILL_DAYS, "mirrorBase": TPEX_MIRROR_BASE, **_state}
+    return {"enabled": _enabled(), "pollSeconds": POLL_SECONDS, "backfillDays": BACKFILL_DAYS, "mirrorBase": TPEX_MIRROR_BASE, **_state,
+            "hedge": {**_hedge_state, "days": hedge_days(BACKFILL_DAYS)}}
 
 
 def run_collect() -> dict[str, Any]:
@@ -928,10 +1069,22 @@ def run_collect() -> dict[str, Any]:
     return result
 
 
+def run_hedge_backfill() -> dict[str, Any]:
+    now = datetime.now(TW_TZ)
+    try:
+        result = backfill_hedge(now)
+    except Exception as error:  # noqa: BLE001
+        logger.exception("自營商避險回補失敗")
+        result = {"errors": [f"{type(error).__name__}: {error}"[:300]]}
+    _hedge_state.update({"lastRunAt": now.isoformat(timespec="seconds"), "lastResult": result})
+    return result
+
+
 def _loop() -> None:
     while True:
         run_collect()
         time.sleep(POLL_SECONDS)
+        run_hedge_backfill()              # 開機 15 分鐘後才開始補，之後每一輪補幾天
 
 
 def start_chips_collector() -> bool:
