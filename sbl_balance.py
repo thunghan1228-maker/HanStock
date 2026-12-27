@@ -9,7 +9,7 @@
   2. 前日餘額＋賣出－還券＋調整＝當日餘額，對不上的超過 5% 就不收。
   3. 單位：表上有寫「單位：股／張」就照寫的。
   4. 同一張表的融券餘額，加起來要跟 margin_daily（融資融券表，張）對得上：差約 1000 倍＝股、差不多＝張；都不是就不收。
-慢、有上限：開機 12 分鐘後才開始、盤中不抓、最多往回補 6 個交易日、每次之間停幾秒、同一天同一市場最多試 8 次；抓不到就放著，
+慢、有上限：開機 12 分鐘後才開始、盤中不抓、最多往回補 6 個交易日、每次之間停幾秒、同一天的表同一市場一天最多試 8 次；抓不到就放著，
 用到它的條件會寫「沒有資料」，不影響別的。
 """
 
@@ -41,7 +41,7 @@ KEEP_DAYS = 120                       # 日曆天
 START_DELAY_SECONDS = 12 * 60
 POLL_SECONDS = 30 * 60
 REQUEST_PAUSE = 6.0
-MAX_TRIES = 8                         # 同一天同一市場最多試幾次（重新啟動會重算）
+MAX_TRIES = 8                         # 同一天的表，同一市場一天最多試幾次（隔天、重新啟動重算：一晚剛好連不上，不要就一直缺那天）
 BLOCKED_SECONDS = 12 * 3600           # 櫃買直接抓不到、鏡像沒有清單：隔這麼久才再試
 QUIET = (8 * 60, 14 * 60)             # 交易日這段時間不抓
 MARKETS = ("TSE", "OTC")
@@ -50,6 +50,7 @@ _started = False
 _lock = threading.Lock()
 _state: dict[str, Any] = {"lastRunAt": None, "lastResult": None, "lastError": None}
 _tries: dict[tuple[str, str], int] = {}
+_tries_on = ""                        # 上面那些次數是哪一天試的
 _blocked: dict[str, float] = {}
 
 
@@ -241,11 +242,15 @@ def quiet_time(now: datetime) -> bool:
 def collect_once(now: datetime | None = None, fetcher: Callable[[str], Any] | None = None, *, pause: float = REQUEST_PAUSE,
                  sleep: Callable[[float], None] = time.sleep) -> dict[str, Any]:
     """補最近 BACKFILL_DAYS 個交易日還沒存的（新的先）。一個市場出錯就停那個市場，下一輪再試。"""
+    global _tries_on
     now = now or datetime.now(TW_TZ)
     call = fetcher or _default_fetcher
     result: dict[str, Any] = {"at": now.isoformat(timespec="seconds"), "saved": [], "empty": [], "errors": []}
     if quiet_time(now):
         return {**result, "note": "盤中不抓"}
+    if _tries_on != now.date().isoformat():
+        _tries_on = now.date().isoformat()
+        _tries.clear()
     days = margin_balance._recent_trading_days(now, BACKFILL_DAYS)      # 21:00 以後才算今天的（跟融資融券表同一個時間公布）
     have = stored(BACKFILL_DAYS * 2)
     listed: list[str] | None = None

@@ -46,6 +46,7 @@ RETRY_SECONDS = 30 * 60            # 算失敗的隔這麼久再試
 PAUSE_EVERY, PAUSE_SECONDS = 5, 0.01
 QUIET = (8 * 60 + 25, 13 * 60 + 35)
 LISTING_DAYS = 5                   # 新上市前五個交易日沒有漲跌幅限制
+ABLE_PART = 0.2                    # 名單裡不到兩成的股票 K 棒夠算＝那一條不列（月線剛好差幾根的，只會列出幾檔常常沒成交、日K才拉得比較久的）
 NOTE = "每一條條件符合的股票（codes 的索引）；_u＝多方、_d＝空方。只是名單，不是買賣訊號。"
 
 _started = False
@@ -76,7 +77,7 @@ def _schema(connection: Any) -> None:
 
 
 def _save(day: str, part: str, version: str, payload: dict[str, Any]) -> None:
-    """part＝d／w／m（技術類）、c（籌碼）。"""
+    """part＝d／w／m（技術類）、c（籌碼；裡面記著它照哪一份 codes 排的）。"""
     blob = gzip.compress(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), 6)
     with get_connection() as connection:
         _schema(connection)
@@ -163,6 +164,8 @@ class _Sheet:
                 why = "週線、月線沒有漲停、跌停"
             elif not self.able[k]:
                 why = f"要 {rules.NEED.get(key, 2)} 根{FRAME_LABEL[frame]}K，現在最多只有 {self.most} 根"
+            elif self.able[k] < len(self.codes) * ABLE_PART:
+                why = f"要 {rules.NEED.get(key, 2)} 根{FRAME_LABEL[frame]}K，現在大部分股票都不夠"
             for suffix, hits in (("u", self.up[k]), ("d", self.down[k])):
                 if why:
                     none[f"{key}_{suffix}"] = why
@@ -384,14 +387,22 @@ class Watcher:
         try:
             tech = _read(day, "d") or {}
             with get_connection() as connection:
-                _save(day, "c", version, chips.build(connection, day, tech.get("codes") or [], days))
+                codes = tech.get("codes") or []
+                _save(day, "c", version, {**chips.build(connection, day, codes, days), "codes": codes})
         except Exception as error:  # noqa: BLE001
             logger.exception("條件名單：%s 的籌碼算不出來", day)
-            _state["lastError"] = f"{type(error).__name__}: {error}"[:300]
+            _state["lastError"] = f"籌碼 {day}：{type(error).__name__}: {error}"[:300]
             self.retry["chips:" + day] = (version, time.monotonic() + RETRY_SECONDS)
             return False
         _state["lastChips"] = {"at": now.isoformat(timespec="seconds"), "day": day}
+        _fixed(f"籌碼 {day}")
         return True
+
+
+def _fixed(what: str) -> None:
+    """上次的錯誤是這一件、這次好了：清掉，狀態端點不要一直掛著舊的。"""
+    if str(_state["lastError"] or "").startswith(what):
+        _state["lastError"] = None
 
 
 # ------------------------------------------------------------------ 回應
@@ -412,7 +423,7 @@ def _merge(day: str, frame: str) -> dict[str, Any]:
         out["none"].update({f"{k}_{s}": why for k in chips.KEYS for s in ("u", "d")})
         return out
     part = _read(day, "c")
-    if part is None:
+    if part is None or part.get("codes") != tech["codes"]:      # 名單剛換過（上櫃晚到），籌碼那份的索引還是舊名單的：拿來用會指到別檔
         out["none"].update({f"{k}_{s}": "籌碼還在算，等一下再看" for k in chips.KEYS for s in ("u", "d")})
         return out
     as_of.update(part["asOf"])
@@ -489,8 +500,9 @@ def _loop() -> None:
             with _run_lock:
                 did = watcher.look()
             _state["lastLook"] = {"at": _now().isoformat(timespec="seconds"), "did": did}
+            _fixed("這一輪")
         except Exception as error:  # noqa: BLE001 - 資料庫剛好讀不到：下一輪再看
-            _state["lastError"] = f"{type(error).__name__}: {error}"[:300]
+            _state["lastError"] = f"這一輪：{type(error).__name__}: {error}"[:300]
             logger.warning("條件名單：這一輪失敗", exc_info=True)
         time.sleep(LOOP_SECONDS)
 

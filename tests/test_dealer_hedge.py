@@ -174,6 +174,8 @@ class HedgeTests(unittest.TestCase):
         for _ in range(8):
             self._backfill([("T86", table)])
         self.assertEqual(len(self.urls), module.HEDGE_MAX_TRIES)                 # 一直不行就不要一直問
+        self._backfill([("T86", self._t86_of)], EVENING.replace(day=24))         # 隔天重新算次數：昨晚一直不行的那天補得回來
+        self.assertEqual(self._nets(), {"9101": ("TSE", 2000)})
 
     def test_status_shows_which_days_are_in(self):
         module.save_hedge(DAY, "TSE", [{"code": "9101", "dealer": 1, "self": 0, "hedge": 1}], "twse")

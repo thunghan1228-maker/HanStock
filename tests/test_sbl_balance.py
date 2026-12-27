@@ -162,6 +162,9 @@ class CollectTests(unittest.TestCase):
         for _ in range(12):
             self._run()
         self.assertEqual(sum("20261223" in u for u in self.urls), module.MAX_TRIES)
+        self.tse = twse                                                                    # 隔天重新算次數：昨晚一直連不上的那天補得回來
+        self._run(datetime(2026, 12, 24, 15, 0, tzinfo=module.TW_TZ))
+        self.assertIn("TSE", module.stored()[DAYS[0]])
 
     def test_wrong_day_or_wrong_unit_is_not_stored(self):
         self.tse = lambda day: twse("2026-12-01")

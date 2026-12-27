@@ -53,7 +53,7 @@ HEDGE_FIELD, SELF_FIELD = "自營商買賣超股數(避險)", "自營商買賣�
 HEDGE_KEEP_DAYS = 120                  # 日曆天
 HEDGE_PER_RUN = 3                      # 補以前的避險：一輪（15 分鐘）一個市場最多抓幾天
 HEDGE_PAUSE = 6.0
-HEDGE_MAX_TRIES = 4                    # 同一天同一市場最多試幾次
+HEDGE_MAX_TRIES = 4                    # 同一天的表，同一市場一天最多試幾次（隔天重算：一晚剛好連不上，不要就一直缺那天）
 HEDGE_QUIET = (8 * 60, 14 * 60)        # 交易日這段時間不補
 HEDGE_INDEX, HEDGE_DAY = "dailytrade-index.json", "dailytrade-{day}.json"
 
@@ -63,6 +63,7 @@ _state: dict[str, Any] = {"lastRunAt": None, "lastResult": None, "lastError": No
 _daily_trade_blocked_until = 0.0
 _hedge_state: dict[str, Any] = {"lastRunAt": None, "lastResult": None}
 _hedge_tries: dict[tuple[str, str], int] = {}
+_hedge_tries_on = ""                   # 上面那些次數是哪一天試的
 _hedge_index_blocked_until = 0.0
 
 
@@ -999,12 +1000,15 @@ def backfill_hedge(now: datetime | None = None, fetcher: Callable[[str], Any] | 
                    sleep: Callable[[float], None] = time.sleep) -> dict[str, Any]:
     """補最近 BACKFILL_DAYS 個交易日缺的自營商避險（那天的三大法人早就存了、只是沒存避險）：一個市場一輪最多 HEDGE_PER_RUN 天，出錯就停。
     上市用同一張 T86；上櫃先直接問網站報表，被擋就看鏡像有沒有那天的報表。補不到就放著。"""
-    global _hedge_index_blocked_until
+    global _hedge_index_blocked_until, _hedge_tries_on
     now = now or datetime.now(TW_TZ)
     call = fetcher or _default_fetcher
     result: dict[str, Any] = {"at": now.isoformat(timespec="seconds"), "errors": []}
     if is_trading_day(now) and HEDGE_QUIET[0] <= now.hour * 60 + now.minute < HEDGE_QUIET[1]:
         return {**result, "note": "盤中不補"}
+    if _hedge_tries_on != now.date().isoformat():
+        _hedge_tries_on = now.date().isoformat()
+        _hedge_tries.clear()
     have, asked = hedge_days(BACKFILL_DAYS * 2), 0
 
     def ask(day: str, market: str, get: Callable[[], list[dict[str, Any]] | None]) -> list[dict[str, Any]] | None:

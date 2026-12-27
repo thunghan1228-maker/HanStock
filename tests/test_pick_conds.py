@@ -148,6 +148,9 @@ class MarketTests(DbCase):
         self.assertIn("ma_on120_u", out["conds"])                                      # 有一檔夠就算得出來；不夠的那檔只是不在裡面
         self.assertEqual(out["conds"]["ma_tight_u"], [0])
         week, month = pc.payload(None, "w"), pc.payload(None, "m")
+        with patch.object(pc, "ABLE_PART", 0.6):                                       # 兩檔只有一檔夠：不到門檻就整條不列，不要只剩幾檔
+            built = pc.build_day([DAY], pause=0)[DAY]["d"]
+        self.assertEqual((built["none"]["ma_on120_u"], "ma_on20_u" in built["conds"]), ("要 120 根日K，現在大部分股票都不夠", True))
         self.assertIn("根週K", week["none"]["ma_on60_d"])
         self.assertIn("根月K", month["none"]["ma_on10_u"])
         self.assertEqual((week["none"]["limit_u"], week["none"]["v_boom_u"], week["none"]["fi_3_u"]),
@@ -474,6 +477,25 @@ class ServiceTests(DbCase):
             self.assertEqual(pc.Watcher().look(EVENING, pause=0), "chips")
         out = pc.payload()
         self.assertEqual((out["asOf"]["inst"], self._names(out, "in_all_u")), (DAY, ["9101", "9102"]))
+
+    def test_chips_never_point_at_another_stock(self):
+        """名單換過（晚到的那幾檔排在前面）、籌碼還沒重算好：那幾秒籌碼要說還在算，不能拿舊的索引指到別檔。"""
+        self._bars_in(end=WEEKDAYS[1])
+        _insert([r for k in range(5, 10) for r in _bars(f"{9101 + k}", _flat(1), end=DAY)])                    # 今天先到 9106～9110
+        for market, code in (("TSE", "9106"), ("OTC", "9107")):
+            chips_daily.save_institutional(DAY, market, [{"code": code, "foreign": 1000, "trust": 1000, "dealer": 1000, "total": 3000}], "x")
+        w = pc.Watcher()
+        with patch.object(pc, "PARTIAL_WAIT_SECONDS", 0):
+            self._run(w)
+        self.assertEqual(self._names(pc.payload(), "in_all_u"), ["9106", "9107"])
+        _insert([r for k in range(5) for r in _bars(f"{9101 + k}", _flat(1), end=DAY)])
+        with patch.object(chips, "build", side_effect=ValueError("壞了")):
+            self._run(w)
+        out = pc.payload()
+        self.assertEqual((len(out["codes"]), "in_all_u" in out["conds"], out["none"]["in_all_u"]), (10, False, "籌碼還在算，等一下再看"))
+        self.assertIn("籌碼 " + DAY, pc._state["lastError"])
+        self._run()
+        self.assertEqual((self._names(pc.payload(), "in_all_u"), pc._state["lastError"]), (["9106", "9107"], None))
 
     def test_a_failure_is_not_retried_every_minute(self):
         self._bars_in()
