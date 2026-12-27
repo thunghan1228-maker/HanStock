@@ -13,6 +13,8 @@
 - xq:<代號>：XQ 細產業指標（tw-groups 的 public/xq-ic.json）。等權：成分股開高低收對前一天收盤的比值直接平均，
   當天要有一半以上的成分股有資料才算；檔案裡有「某天收盤幾點」就對到那個點數。
 - grp:<族群名稱 sha1 前 8 碼>：網站自己的族群（stock_groups.py），跟產業一樣市值加權、1000 點起算。
+同一天稍晚使用者：泡泡圖要能只看「4 樓梯呈多方」的族群、也要看 5 日 → 每天多記一欄 stairs（四樓梯：13／21／34／55 根四組，
+最後一次亮天燈的那組 +1、亮地燈的 −1，加起來 +4＝四組都是多方、−4＝四組都是空方；規則跟個股同一份，lamp4.stair_sums）。
 """
 
 from __future__ import annotations
@@ -45,6 +47,8 @@ SIG_TTL_SECONDS = 60
 HISTORY_DAYS = 400          # 往回讀幾天日K（日K只留一年）
 BASE_LEVEL = 1000.0
 VALUE_DAYS, VALUE_MIN_DAYS = 20, 5   # 20 日均成交值；不到 5 天不給
+# 那天、收盤、前一天收盤、成交值（億）、20 日均成交值、四樓梯（+4 都是多方、−4 都是空方）、4／5 個交易日前的收盤、最近 4／5 天成交值合計
+LEVEL_FIELDS = ("date", "close", "prevClose", "value", "value20", "stairs", "close4", "close5", "value4", "value5")
 DATES_KEPT = 60             # 回幾個交易日給前端選
 SUMMARY_CACHE_DAYS = 8      # 摘要留最近問過的幾個日期
 RATIO_MIN, RATIO_MAX = 0.3, 3.0   # 一天漲跌超過這個範圍當資料錯誤不算（台股有漲跌幅限制，新上市前五天也很少這樣）
@@ -88,6 +92,8 @@ def ensure_schema() -> None:
             );
             """
         )
+        if "stairs" not in {row["name"] for row in connection.execute("PRAGMA table_info(industry_index_daily)")}:
+            connection.execute("ALTER TABLE industry_index_daily ADD COLUMN stairs INTEGER")      # 舊的列先空著，重算那天會補上
 
 
 # ------------------------------------------------------------------ 分類
@@ -238,6 +244,7 @@ def _events(codes: list[str]) -> dict[str, list[tuple[str, float]]]:
 def compute(chain: dict[str, Any], xq: dict[str, Any] | None = None, *, today: date | None = None) -> dict[str, Any]:
     """從日K算全部族群（產業、細產業、XQ 細產業、網站族群）的指數，接著已存的點數寫回 industry_index_daily；回 {groups, days, rows}。"""
     from fundamentals_daily import shares_map
+    from lamp4 import stair_sums
     from price_adjust import adjust_bars
 
     ensure_schema()
@@ -338,20 +345,22 @@ def compute(chain: dict[str, Any], xq: dict[str, Any] | None = None, *, today: d
             if stored.get(key) and abs(factor - 1) > 1e-4:         # 對到的點數換了：這次算不到的更早那段一起平移，才不會斷開
                 rescale.append((factor, factor, factor, factor, key, dates[days[0]]))
         prev = BASE_LEVEL * scale
+        bars = []
         for i in days:
             ro, rh, rl, rc = ratio[i]
-            close = prev * rc
-            out_rows.append((key, dates[i], round(prev * ro, 4), round(prev * max(rh, ro, rc), 4), round(prev * min(rl, ro, rc), 4), round(close, 4),
-                             round(a[5][i], 1), round(a[6][i], 3), int(a[7][i])))
-            prev = close
+            bars.append({"open": prev * ro, "high": prev * max(rh, ro, rc), "low": prev * min(rl, ro, rc), "close": prev * rc})
+            prev *= rc
+        for i, b, stairs in zip(days, bars, stair_sums(bars)):
+            out_rows.append((key, dates[i], round(b["open"], 4), round(b["high"], 4), round(b["low"], 4), round(b["close"], 4),
+                             round(a[5][i], 1), round(a[6][i], 3), int(a[7][i]), stairs))
     with get_connection() as connection:
         connection.executemany(
             "UPDATE industry_index_daily SET open = open * ?, high = high * ?, low = low * ?, close = close * ? WHERE group_key = ? AND trade_date < ?", rescale)
         connection.executemany(
-            """INSERT INTO industry_index_daily (group_key, trade_date, open, high, low, close, volume, value, members)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """INSERT INTO industry_index_daily (group_key, trade_date, open, high, low, close, volume, value, members, stairs)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(group_key, trade_date) DO UPDATE SET open = excluded.open, high = excluded.high, low = excluded.low,
-                 close = excluded.close, volume = excluded.volume, value = excluded.value, members = excluded.members""",
+                 close = excluded.close, volume = excluded.volume, value = excluded.value, members = excluded.members, stairs = excluded.stairs""",
             out_rows,
         )
     return {"groups": n_groups, "xq": len(xq_groups), "days": n_days, "rows": len(out_rows), "from": dates[0] if dates else None, "to": dates[-1] if dates else None}
@@ -396,7 +405,7 @@ def ensure_fresh(*, background: bool = True) -> None:
 
 
 def _read_levels(day: str | None) -> tuple[str | None, dict[str, list[Any]], list[str]]:
-    """（日期、{key: [日期, 收盤, 前一天收盤, 成交值, 20 日均成交值]}、最近 60 個交易日）；day＝None 是最近一天，沒有那一天就回空的。"""
+    """（日期、{key: 一列（欄位見 LEVEL_FIELDS）}、最近 60 個交易日）；day＝None 是最近一天，沒有那一天就回空的。"""
     ensure_schema()
     with get_connection() as connection:
         dates = [r["d"] for r in connection.execute("SELECT DISTINCT trade_date AS d FROM industry_index_daily ORDER BY d DESC LIMIT ?", (DATES_KEPT,))]
@@ -410,18 +419,24 @@ def _read_levels(day: str | None) -> tuple[str | None, dict[str, list[Any]], lis
         # 沒指定日期：那天剛好沒有資料的組給它自己最近一天（20 天內）；指定日期就只給那一天的
         oldest = last if day else (date.fromisoformat(last) - timedelta(days=20)).isoformat()
         values: dict[str, list[float]] = {}
-        for key, d, close, value in map(tuple, fetch_rows(
+        closes: dict[str, list[float]] = {}
+        for key, d, close, value, stairs in map(tuple, fetch_rows(
             connection,
-            "SELECT group_key, trade_date, close, value FROM industry_index_daily WHERE trade_date >= ? AND trade_date <= ? ORDER BY group_key, trade_date",
+            "SELECT group_key, trade_date, close, value, stairs FROM industry_index_daily WHERE trade_date >= ? AND trade_date <= ? ORDER BY group_key, trade_date",
             (window[-1], last), by="group_key",
         )):
             cur = levels.get(key)
-            levels[key] = [d, round(float(close), 2), cur[1] if cur else None, round(float(value), 2), None]
+            levels[key] = [d, round(float(close), 2), cur[1] if cur else None, round(float(value), 2), None, stairs]
             values.setdefault(key, []).append(float(value))
+            closes.setdefault(key, []).append(round(float(close), 2))
     levels = {key: cur for key, cur in levels.items() if cur[0] >= oldest}
     for key, cur in levels.items():
         if len(values[key]) >= VALUE_MIN_DAYS:
             cur[4] = round(sum(values[key]) / len(values[key]), 2)
+        for back in (4, 5):                              # 5 日：盤中那根接在後面時，要用的是「再往前 4 天」的收盤和最近 4 天的成交值
+            cur.append(closes[key][-1 - back] if len(closes[key]) > back else None)
+        for back in (4, 5):
+            cur.append(round(sum(values[key][-back:]), 2) if len(values[key]) >= back else None)
     return last, levels, dates
 
 
@@ -444,7 +459,7 @@ def summary_payload(day: str | None = None, *, start: bool = True) -> dict[str, 
             while len(cache) > SUMMARY_CACHE_DAYS:
                 cache.popitem(last=False)
         live = {k: _state[k] for k in ("building", "builtAt", "error")}
-    return {"status": "ok" if levels else "empty", "date": last, **live, "fields": ["date", "close", "prevClose", "value", "value20"], "levels": levels,
+    return {"status": "ok" if levels else "empty", "date": last, **live, "fields": list(LEVEL_FIELDS), "levels": levels,
             "extra": [{"key": key, "name": g["name"], "codes": g["codes"]} for key, g in site_groups().items()], "dates": dates}
 
 

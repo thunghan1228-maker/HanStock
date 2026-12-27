@@ -253,23 +253,40 @@ class IndustryIndexTests(unittest.TestCase):
         """直接寫 n 個交易日，成交值 1、2、3…（億），收盤 101、102…"""
         days = [(date(2026, 6, 1) + timedelta(days=i)).isoformat() for i in range(n)]
         with database.get_connection() as connection:
-            connection.executemany("INSERT INTO industry_index_daily VALUES (?, ?, 1, 1, 1, ?, 1, ?, 1)", [(key, d, 101.0 + i, i + 1.0) for i, d in enumerate(days)])
+            connection.executemany("INSERT INTO industry_index_daily VALUES (?, ?, 1, 1, 1, ?, 1, ?, 1, ?)", [(key, d, 101.0 + i, i + 1.0, i % 9 - 4) for i, d in enumerate(days)])
         return days
 
     def test_value20_and_date(self) -> None:
         days = self.fill_days("node:A100", 70)
         self.fill_days("node:A200", 4)
         out = ii.summary_payload(start=False)
-        self.assertEqual(out["fields"], ["date", "close", "prevClose", "value", "value20"])
-        self.assertEqual(out["levels"], {"node:A100": [days[69], 170.0, 169.0, 70.0, 60.5]})       # 51～70 的平均
+        self.assertEqual(out["fields"], ["date", "close", "prevClose", "value", "value20", "stairs", "close4", "close5", "value4", "value5"])
+        self.assertEqual(out["levels"], {"node:A100": [days[69], 170.0, 169.0, 70.0, 60.5, 2, 166.0, 165.0, 274.0, 340.0]})       # 51～70 的平均；4、5 天前的收盤；最近 4、5 天合計
         self.assertEqual(out["dates"], days[:9:-1])                                               # 最近 60 個交易日，新到舊
         self.assertEqual(out["extra"], [{"key": SITE_KEY, "name": "虛構族群", "codes": ["1111", "2222"]}])
-        self.assertEqual(ii.summary_payload(days[29], start=False)["levels"]["node:A100"], [days[29], 130.0, 129.0, 30.0, 20.5])
+        self.assertEqual(ii.summary_payload(days[29], start=False)["levels"]["node:A100"], [days[29], 130.0, 129.0, 30.0, 20.5, -2, 126.0, 125.0, 114.0, 140.0])
         early = ii.summary_payload(days[3], start=False)["levels"]
-        self.assertEqual(early["node:A200"], [days[3], 104.0, 103.0, 4.0, None])                  # 不到 5 天不給
+        self.assertEqual(early["node:A200"], [days[3], 104.0, 103.0, 4.0, None, -1, None, None, 10.0, None])   # 不到 5 天不給
         fifth = ii.summary_payload(days[4], start=False)["levels"]
-        self.assertEqual(fifth, {"node:A100": [days[4], 105.0, 104.0, 5.0, 3.0]})                 # 指定日期只給那一天有資料的
+        self.assertEqual(fifth, {"node:A100": [days[4], 105.0, 104.0, 5.0, 3.0, 0, 101.0, None, 14.0, 15.0]})   # 指定日期只給那一天有資料的
         self.assertIsNone(ii.summary_payload(days[0], start=False)["levels"]["node:A100"][2])
+
+    def test_stairs_column_added_to_old_table_and_filled(self) -> None:
+        with database.get_connection() as connection:                                             # 線上那張舊表沒有這一欄
+            connection.execute("ALTER TABLE industry_index_daily DROP COLUMN stairs")
+        ii.ensure_schema()
+        self.assertIsNone(ii.summary_payload(start=False)["date"])
+        start = date(2026, 6, 1)
+        up = [bar("1111", (start + timedelta(days=i)).isoformat(), 100 + i, 100 + i, 100 + i, 100 + i, 100) for i in range(60)]
+        down = [bar("3333", (start + timedelta(days=i)).isoformat(), 200 - i, 200 - i, 200 - i, 200 - i, 100) for i in range(60)]
+        with database.get_connection() as connection:
+            connection.execute("DELETE FROM bars_1d")
+            connection.executemany("INSERT INTO bars_1d (stock_code, bar_time, open, high, low, close, volume) VALUES (?, ?, ?, ?, ?, ?, ?)", up + down)
+        ii.compute(CHAIN, None, today=start + timedelta(days=61))
+        day = lambda n: (start + timedelta(days=n)).isoformat()
+        stairs = lambda n, key: ii.summary_payload(day(n), start=False)["levels"][key][5]
+        self.assertEqual([stairs(n, "sub:A100:A110") for n in (13, 14, 22, 35, 56, 59)], [0, 1, 2, 3, 4, 4])   # 第一根是 6/2；13、21、34、55 組一組一組亮
+        self.assertEqual(stairs(59, "node:A200"), -4)
 
     def test_unknown_date_is_empty(self) -> None:
         days = self.fill_days("node:A100", 6)

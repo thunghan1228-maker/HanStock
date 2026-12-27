@@ -55,6 +55,14 @@ class LampCountTests(unittest.TestCase):
         bars = _quiet(60) + [_b(100, 97, 99.0 * (1 - 5e-10))]
         self.assertEqual(lamp4.counts(bars)[-1], 0)
 
+    def test_stair_sums_match_the_single_stock_sides(self):
+        bars = [{"high": 100 + (i * 37) % 23 + i / 3, "low": 90 + (i * 29) % 19 + i / 3, "close": 95 + (i * 41) % 27 + i / 3, "volume": 1} for i in range(140)]
+        sums = lamp4.stair_sums(bars)
+        for end in (1, 14, 40, 70, 139, 140):                        # 每一根都要跟「把那一根當成最後一根」的 st 同一邊
+            st = lamp4.summarize(bars[:end])["st"]
+            self.assertEqual(sums[end - 1], sum((x > 0) - (x < 0) for x in st))
+        self.assertEqual(lamp4.stair_sums([]), [])
+
     def test_every_bar_gets_its_own_count(self):
         bars = _quiet(55) + [_b(103, 100, 102), _b(103, 101, 102.5), _b(106, 102, 105)]
         self.assertEqual(lamp4.counts(bars)[-3:], [4, 0, 4])        # 中間那根收 102.5 沒過前一根高點 103
