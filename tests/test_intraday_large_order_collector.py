@@ -21,11 +21,16 @@ class FakeMonitor:
 
 
 class FakeService:
-    def __init__(self, age, subs=445) -> None:
-        self.age, self.subs = age, subs
+    def __init__(self, age, subs=445, main_silent=False, recovered=True) -> None:
+        self.age, self.subs, self.main_silent, self.recovered = age, subs, main_silent, recovered
+        self.main_recoveries: list[str] = []
 
     def get_stock_health(self) -> dict:
-        return {"stock_quote_age_seconds": self.age, "active_subscription_count": self.subs, "cached_quote_count": 0}
+        return {"stock_quote_age_seconds": self.age, "active_subscription_count": self.subs, "cached_quote_count": 0, "main_connection_never_ticked": self.main_silent}
+
+    def recover_transient_p2p_session(self, reason: str) -> bool:
+        self.main_recoveries.append(reason)
+        return self.recovered
 
 
 @pytest.fixture(autouse=True)
@@ -141,14 +146,14 @@ def test_after_close_stale_ticks_do_not_trigger_recovery():
 
 
 # 2026-12-26 例行檢查：週末部署後 Session 斷掉，開盤 90 秒後才發現；08:45 先看一次試撮有沒有進來
-def preopen(now, age, subs=402, triggered=True, settled=True):
+def preopen(now, age, subs=402, triggered=True, settled=True, service=None):
     calls = []
     if settled:                                                            # 登入、訂閱已經兩分鐘以上
         module._subscribed_at = time.monotonic() - module.PREOPEN_SETTLE_SECONDS - 1
     quote = SimpleNamespace(trigger_stale_stock_recovery=lambda svc, reason: calls.append(reason) or triggered)
     with patch.object(module, "get_intraday_large_order_monitor", return_value=FakeMonitor()), \
             patch.object(stock_futures_service, "get_stock_futures_quote_service", return_value=quote):
-        done = module._check_preopen_session(FakeService(age=age, subs=subs), now)
+        done = module._check_preopen_session(service or FakeService(age=age, subs=subs), now)
     return done, len(calls)
 
 
@@ -182,3 +187,31 @@ def test_preopen_check_only_runs_in_its_window_and_with_subscriptions():
     assert preopen(tw(2026, 12, 21, 8, 46), None, subs=0) == (False, 0)
     assert preopen(tw(2026, 12, 21, 8, 46), None, triggered=False) == (False, 1)   # 剛好在重連／冷卻中：下一輪再試
     assert preopen(tw(2026, 12, 21, 8, 46, 15), None) == (True, 1)
+
+
+# 2026-12-27：共享連線有試撮、主連線啟動後一筆都沒有（兩條合起來看不出來）
+def test_preopen_silent_main_connection_reconnects_only_the_main_one():
+    for age in (600.0, 60000.0):                                            # 共享連線今天有試撮、或上一個交易日收過
+        service = FakeService(age=age, main_silent=True)
+        assert preopen(tw(2026, 12, 21, 8, 45, 5), None, service=service) == (True, 0)   # 共享連線不重建
+        assert preopen(tw(2026, 12, 21, 8, 46), None, service=service) == (False, 0)     # 一天最多一次
+        assert len(service.main_recoveries) == 1
+        module._preopen_done = ""
+
+
+def test_preopen_silent_main_connection_keeps_the_same_limits():
+    fresh = FakeService(age=600.0, main_silent=True)
+    assert preopen(tw(2026, 12, 21, 8, 46), None, settled=False, service=fresh) == (False, 0)
+    for now in (tw(2026, 12, 21, 8, 44), tw(2026, 12, 21, 8, 51), tw(2026, 12, 20, 8, 46), tw(2026, 12, 25, 8, 46)):
+        assert preopen(now, None, service=fresh) == (False, 0), now
+    assert fresh.main_recoveries == []
+    cooling = FakeService(age=600.0, main_silent=True, recovered=False)     # 剛重連過（冷卻中）：下一輪再試
+    assert preopen(tw(2026, 12, 21, 8, 46), None, service=cooling) == (False, 0)
+    cooling.recovered = True
+    assert preopen(tw(2026, 12, 21, 8, 46, 15), None, service=cooling) == (True, 0)
+
+
+def test_silent_main_connection_is_left_to_the_connection_monitor_during_the_session():
+    """盤中共享連線有成交：這裡的恢復會連共享連線一起重建，不能用；只記狀態，重連交給 reconnect_monitor（只動主連線）。"""
+    status, calls = run(FakeService(age=2.0, main_silent=True), {"prepared": True})
+    assert calls == [] and status["watchdogState"] == "healthy" and status["mainConnectionNeverTicked"] is True

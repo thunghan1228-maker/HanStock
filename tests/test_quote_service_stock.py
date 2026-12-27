@@ -286,6 +286,22 @@ class QuoteServiceStockTests(unittest.TestCase):
         self.assertFalse(self.service.state.quote_connected)
         self.assertIsNotNone(self.service.get_stock_quote("2330"))
 
+    def test_main_connection_status_ignores_shared_ticks(self):
+        """共享連線一直有成交、主連線從啟動到現在一筆都沒有：合起來的健康看不出來，要看主連線自己的（2026-12-27）。"""
+        self.assertFalse(self.service.get_stock_health()["main_connection_never_ticked"])            # 還沒訂閱：不算
+        self.assertEqual(self.service.main_connection_status(), {"logged_in": True, "subscriptions": 0, "never_ticked": True, "reconnecting": False})
+        self.service.ensure_stock_subscriptions(["9101", "9102"])
+        with patch.object(module, "get_market_data_hub", return_value=types.SimpleNamespace(on_stock_tick=lambda _tick: None)):
+            self.service._handle_shared_stock_tick(FakeExchange.TSE, FakeTick())
+        health = self.service.get_stock_health()
+        self.assertLess(health["stock_quote_age_seconds"], 5)
+        self.assertTrue(health["main_connection_never_ticked"])
+        self.assertEqual(self.service.main_connection_status(), {"logged_in": True, "subscriptions": 2, "never_ticked": True, "reconnecting": False})
+        with patch.object(module, "get_market_data_hub", return_value=types.SimpleNamespace(on_stock_tick=lambda _tick: None)):
+            self.service._handle_stock_tick(FakeExchange.TSE, FakeTick(), primary_connection=True)
+        self.assertFalse(self.service.get_stock_health()["main_connection_never_ticked"])
+        self.assertFalse(self.service.main_connection_status()["never_ticked"])
+
     def test_primary_stock_tick_refreshes_primary_connection_health(self):
         """主連線現貨 Tick 可證明 Session 健康，不必等待台指期成交。"""
         self.service.state.quote_connected = False
