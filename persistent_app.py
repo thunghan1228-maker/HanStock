@@ -11,7 +11,7 @@ from datetime import datetime, timedelta
 from typing import Any, Callable
 
 from fastapi import Body, Query, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
 from hanstock_app import app, _normalize_stock_code
 from main_force_collector import start_main_force_collector
@@ -199,6 +199,12 @@ async def _persistent_lifespan(fastapi_app):
 
             start_list_cache_warmer()  # 形態選股、融資斷頭線：日K進來後先算好，選股頁打開不用等（2026-12-24 使用者）
             start_margin_collector()  # 個股融資餘額：上市證交所直抓、上櫃走鏡像，融資斷頭線看那檔融資還剩多少（2026-10-23 使用者）
+            from sbl_balance import start_sbl_collector
+
+            start_sbl_collector()  # 借券賣出餘額：上市證交所直抓、上櫃走鏡像，開機 12 分鐘後才開始、盤中不抓（2026-12-27）
+            from pick_conds import start_pick_conds
+
+            start_pick_conds()  # 選股頁條件分頁：均線、K線、指標、籌碼每一條全市場哪幾檔符合，收盤資料到了算一次存起來（2026-12-27）
             start_margin_maintenance_collector()  # 大盤融資維持率：證交所融資融券彙總×收盤價，每天 21:00 後（首頁融資那塊最上面，2026-11-21 使用者）
             start_stock_futures_collector()  # 股票期貨成交量排行：期交所每日行情，收盤後 13:50 起每 20 分鐘看（2026-11-22 使用者）
             from fund_umbrella import start_fund_umbrella_collector
@@ -813,6 +819,24 @@ def get_band_board(date: str | None = Query(None)) -> dict[str, Any]:
     from band_board import payload
 
     return payload(date=_day_param(date))
+
+
+@app.get("/api/hub/pick-conds")
+def get_pick_conds(date: str | None = Query(None), tf: str = Query("d", pattern="^[dwm]$")) -> Response:
+    """選股頁條件分頁（2026-12-27；pick_conds.py）：均線、K線、指標、萬紫千紅、量、籌碼每一條全市場哪幾檔符合。
+    收盤資料到了在背景算一次、存在資料庫，這裡只讀；盤中不重算、不問永豐。codes＝名單範圍（跟 lamp4 一樣），conds＝每一條符合的 codes 索引，
+    none＝算不出來的和原因。date（YYYY-MM-DD）＝要前一、兩個交易日的，不是那幾天回 status none；tf＝d 日線、w 週線、m 月線（只有技術類）。"""
+    from pick_conds import body
+
+    return Response(content=body(_day_param(date), tf), media_type="application/json")
+
+
+@app.get("/api/hub/pick-conds/status")
+def get_pick_conds_status() -> dict[str, Any]:
+    """選股頁條件分頁：算好哪幾天、哪幾條算不出來和原因、自營商避險和借券賣出餘額各收到哪幾天、最後一次抓的結果。"""
+    from pick_conds import status
+
+    return {"status": "ok", **status()}
 
 
 @app.get("/api/hub/tick-runs")

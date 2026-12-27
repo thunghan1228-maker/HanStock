@@ -44,11 +44,12 @@ _lock = threading.Lock()
 
 def reach(bars: Sequence[dict[str, Any]]) -> list[int]:
     """每一根：收盤連續高過前面幾根的最高價（正）、或連續低過前面幾根的最低價（負），最多數到 55 根；都沒有＝0。"""
-    highs = [float(b["high"]) for b in bars]
-    lows = [float(b["low"]) for b in bars]
+    return reach_of([float(b["high"]) for b in bars], [float(b["low"]) for b in bars], [float(b["close"]) for b in bars])
+
+
+def reach_of(highs: Sequence[float], lows: Sequence[float], closes: Sequence[float]) -> list[int]:
     out: list[int] = []
-    for i, b in enumerate(bars):
-        close = float(b["close"])
+    for i, close in enumerate(closes):
         stop = max(i - MAX_WINDOW, 0)
         top, j = close / (1 + EPS), i - 1
         while j >= stop and highs[j] < top:
