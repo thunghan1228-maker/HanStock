@@ -786,6 +786,15 @@ def get_lamp4(date: str | None = Query(None)) -> dict[str, Any]:
     return payload(date=date)
 
 
+@app.get("/api/hub/stair-streak")
+def get_stair_streak() -> dict[str, Any]:
+    """四樓梯＋外資連買 3 天以上（網頁的「老師連三買／連三賣」）最近兩週每天有哪些股票上榜、每天的還原收盤（2026-12-27 使用者：上榜次數排行）。
+    只讀記憶體裡的還原日K和法人日資料（stair_streak.py），不問永豐。"""
+    from stair_streak import payload
+
+    return payload()
+
+
 def _day_param(date: str | None) -> str | None:
     if date is None:
         return None
