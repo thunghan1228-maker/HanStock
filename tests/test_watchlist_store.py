@@ -50,7 +50,8 @@ class WatchlistStoreTests(unittest.TestCase):
             ]},
             {"id": "hold", "name": "", "items": [{"code": "3707", "ma": 7, "lots": 2, "name": " 漢磊 "}]},   # id 重複、名字空白
             "garbage",
-        ], "settings": {"notifyLaunch": True, "bad key": 1, "level": 3, "tag": "x" * 80, "obj": {"a": 1}}}
+        ], "settings": {"notifyLaunch": True, "bad key": 1, "level": 3, "tag": "x" * 80, "obj": {"a": 1},
+                        "trkMuted": ["2330", " 2317 ", "2330", "", None, {"x": 1}, True] + [str(5000 + i) for i in range(300)]}}
         clean = module.sanitize(raw)
         first, second = clean["groups"]
         self.assertEqual((first["id"], first["name"]), ("hold", "持股"))
@@ -58,15 +59,19 @@ class WatchlistStoreTests(unittest.TestCase):
         self.assertEqual(first["items"][0], {"code": "2330", "note": "長抱", "addedAt": "2026-10-05", "above": 1500.0, "ma": 10})
         self.assertNotEqual(second["id"], "hold")
         self.assertEqual((second["name"], second["items"]), ("自選", [{"code": "3707", "name": "漢磊", "lots": 2.0}]))   # ma 7 不在選項裡
+        muted = clean["settings"].pop("trkMuted")                 # 一串代號：重複、空的、不是字的拿掉，太長的切掉（以前整串丟掉，「關閉訊號」一同步就失效）
+        self.assertEqual(muted[:3], ["2330", "2317", "5000"])
+        self.assertLessEqual(len(muted), module.MAX_SETTING_LIST)
+        self.assertEqual(module.sanitize({"groups": [], "settings": {"mineGroups": []}})["settings"], {"mineGroups": []})   # 全部不勾也要記得
         self.assertEqual(clean["settings"], {"notifyLaunch": True, "level": 3, "tag": "x" * 50})
         with self.assertRaises(module.WatchlistError):
             module.sanitize({"groups": "not a list"})
-        many_groups = module.sanitize({"groups": [{"name": f"g{i}", "items": [{"code": "2330"}]} for i in range(25)]})
+        many_groups = module.sanitize({"groups": [{"name": f"g{i}", "items": [{"code": "2330"}]} for i in range(module.MAX_GROUPS + 5)]})
         self.assertEqual(len(many_groups["groups"]), module.MAX_GROUPS)
-        many_items = module.sanitize({"groups": [{"name": "g", "items": [{"code": f"{1000 + j}"} for j in range(250)]}]})
+        many_items = module.sanitize({"groups": [{"name": "g", "items": [{"code": f"{1000 + j}"} for j in range(module.MAX_ITEMS + 50)]}]})
         self.assertEqual(len(many_items["groups"][0]["items"]), module.MAX_ITEMS)
-        with self.assertRaises(module.WatchlistError):              # 備註寫太多，整份超過 64KB
-            module.sanitize({"groups": [{"name": "g", "items": [{"code": f"{1000 + j}", "note": "長" * 200} for j in range(200)]}]})
+        with self.assertRaises(module.WatchlistError):              # 備註寫太多，整份超過 256KB
+            module.sanitize({"groups": [{"name": "g", "items": [{"code": f"{1000 + j}", "note": "長" * 200} for j in range(400)]} for _ in range(2)]})
 
     def test_save_load_and_version_conflict(self) -> None:
         empty = module.load("judy-2026")
