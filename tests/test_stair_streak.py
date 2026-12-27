@@ -163,9 +163,23 @@ class StairStreakTests(unittest.TestCase):
         _inst("9408", [0] * 24, trust=-3000)
         self._main({"9401": last + [1, 1, 0], "9404": last[:-1] + [5, 0, 5, 5], "9405": [9] * 24, "9406": [9] * 24, "9407": [9] * 24, "9408": [-9] * 24, "9410": [9] * 21 + [None, 9, 9]})
         out = self._out()                                                        # 9401 主力只連買 2 天、9404 中間斷一天、9405 沒站上四樓梯、9406 只有 499 張、9409 沒有主力資料、9410 有一天沒收到
-        self.assertEqual({r[0]: (r[2][-1], r[6][-1]) for r in out["rows"]}, {"9408": (0, -1)})
+        self.assertEqual({r[0]: (r[2][-1], r[6][-1]) for r in out["rows"] if r[2][-1] or r[6][-1]}, {"9408": (0, -1)})
         self._main({"9401": last[:-1] + [1, 1, 1, 0], "9410": [9] * 24})
         self.assertEqual({r[0]: (r[2][-1], r[6][-1]) for r in self._out()["rows"]}, {"9401": (0, 1), "9410": (0, 1)})
+
+    def test_main_buying_alone_is_its_own_mark_whatever_foreign_and_trust_do(self):
+        """欄位 k：只看主力；外資、投信有沒有買都不影響。跟外資同一天都有＝網頁的「主力＋外資」。"""
+        last = [0] * 21
+        _insert(_bars("9401", _flat(115) + [UP, HOLD, HOLD, HOLD, HOLD]) + _bars("9403", _flat(119) + [UP]) + _bars("9404", _flat(119) + [UP]) + _bars("9405", _flat(120)) + _bars("9406", _flat(119) + [(101.0, 104.0, 100.0, 103.0, 499)])
+                + _bars("9407", _flat(119) + [UP]) + _bars("9408", _flat(119) + [DOWN]) + _bars("9409", _flat(119) + [DOWN]) + _bars("9410", _flat(119) + [UP]))
+        _inst("9401", [-2000] * 24, trust=-3000)                                 # 外資、投信都在賣
+        _inst("9403", [2000] * 24)                                               # 外資也連買；9404 沒有法人資料
+        self._main({"9401": [-5] * 19 + [7, 7, 7, 7, -1], "9403": [9] * 24, "9404": [9] * 24, "9405": [9] * 24, "9406": [9] * 24, "9407": last + [1, 1, 0], "9408": [-9] * 24, "9409": [9] * 24, "9410": last[:-1] + [None, 9, 9, 9]})
+        out = self._out()                                                        # 9405 沒站上四樓梯、9406 只有 499 張、9407 只連買 2 天、9409 主力買可是在空方那邊、9410 到前一天才買 2 天
+        row = self._row(out, "9401")
+        self.assertEqual((row["m"], row["t"], row["k"]), ([0] * 11, [0] * 11, [0] * 9 + [1, 1]))     # 倒數第 2 天：到前一天連買 3 天；最後一天：當天的主力不看
+        self.assertEqual({r[0]: (r[2][-1], r[6][-1], r[7][-1]) for r in out["rows"]}, {"9401": (0, 0, 1), "9403": (1, 0, 1), "9404": (0, 0, 1), "9408": (0, 0, -1)})
+        self.assertEqual(out["fields"][-1], "k")
 
     def test_without_the_main_file_the_foreign_list_is_unchanged_and_the_days_say_so(self):
         _insert(_bars("9401", _flat(118) + [UP, HOLD]) + _bars("9404", _flat(118) + [UP, HOLD]))
@@ -174,13 +188,13 @@ class StairStreakTests(unittest.TestCase):
         self._main({"9401": [9] * 24, "9404": [9] * 24})
         good = self._out()
         self.assertEqual([d.get("main") for d in good["days"]], [None] + ["ok"] * 10)
-        self.assertEqual({r[0]: (r[2][-2:], r[6][-2:]) for r in good["rows"]}, {"9401": ([1, 1], [1, 1]), "9404": ([0, 0], [1, 1])})
+        self.assertEqual({r[0]: (r[2][-2:], r[6][-2:], r[7][-2:]) for r in good["rows"]}, {"9401": ([1, 1], [1, 1], [1, 1]), "9404": ([0, 0], [1, 1], [1, 1])})
         for bad in (None, {"status": "ok", "days": []}, {"status": "error"}, [1]):
             self._reset_main(bad)
             with self.assertLogs("stair_streak", level="WARNING"):
                 out = self._out()
             self.assertEqual([d.get("main") for d in out["days"]], [None] + ["none"] * 10)
-            self.assertEqual({r[0]: (r[2][-2:], r[6][-2:]) for r in out["rows"]}, {"9401": ([1, 1], [0, 0])})
+            self.assertEqual({r[0]: (r[2][-2:], r[6][-2:], r[7][-2:]) for r in out["rows"]}, {"9401": ([1, 1], [0, 0], [0, 0])})
             self.assertEqual(ss._cache["ttl"], ss.MAIN_RETRY)                    # 主力沒讀到：早一點重算
         self._reset_main({"status": "ok", "date": DAYS[-3], "days": DAYS[:-2], "rows": {"9401": [9] * 22, "9404": [9] * 22}})      # 主力還沒更新到前一個交易日
         out = self._out()

@@ -7,6 +7,8 @@
 第二類（欄位 t，2026-12-27 使用者：「主力加投信用我們自己的，也把它加進來」）＝四樓梯、量都一樣，外資那一項換成
 「主力、投信都到前一個交易日為止連買（空方：連賣）3 天以上」。主力＝分點主力（買超前 15 大分點合計 − 賣超前 15 大分點合計），
 用 tw-groups 每晚整理好的 broker-main/hist.json（跟網頁的分點主力同一份）；讀不到就只列外資那一類，days 裡的 main 會寫 none。
+第三類（欄位 k，同一天使用者：「再加主力加外資、只有主力」）＝四樓梯、量都一樣，外資那一項換成「主力到前一個交易日為止連買（連賣）3 天以上」，
+外資、投信有沒有買都算（跟外資那一類不看主力、投信一樣）。「主力＋外資」＝同一天 m、k 都有，網頁自己合。
 四樓梯跟量用翻轉直線那份記憶體裡的還原日K（lamp4.summarize 的 hist，最近 12 根），外資、投信用法人日資料表。只讀、不問永豐、不寫資料庫。
 
 漲跌網頁自己算：給的是每天的還原收盤（分割、減資、除權息都還原過），「上榜後」＝第一次上榜那天的收盤 → 最新收盤。
@@ -32,9 +34,10 @@ CACHE_SECONDS = 10 * 60            # 日K沒變也十分鐘重算一次（法人
 MAIN_FILE = "broker-main/hist.json"  # 每檔每天的分點主力（張）：{date, days: [日期…], rows: {代號: [跟 days 對齊；那天沒有＝null]}}
 MAIN_WAIT = 5                      # 抓主力那份最多等幾秒：卡住就先出外資那一類（網頁 20 秒就不等了），抓的那條繼續跑、下次用
 MAIN_RETRY = 2 * 60                # 主力那份讀不到時隔多久再試
-FIELDS = ["code", "name", "m", "a", "close", "last", "t"]
+FIELDS = ["code", "name", "m", "a", "close", "last", "t", "k"]
 NOTE = ("m＝每一天有沒有上榜（1＝四樓梯多方＋外資到前一個交易日連買 3 天以上＋當天 500 張以上，−1＝反過來的空方，0＝沒有），跟 days 一天對一天；"
         "t＝另一類，外資那一項換成主力（分點）、投信都到前一個交易日連買 3 天以上（days 的 main＝none 的那天沒有主力資料、排不出來）；"
+        "k＝只看主力（分點）到前一個交易日連買 3 天以上，外資、投信不管；"
         "a＝每一天的還原收盤（那天沒成交＝null；除權息事件還沒補的那檔整列 null）、close＝最新收盤（沒還原）、last＝那是哪一天。只是次數表，不是買賣訊號。")
 
 _cache: dict[str, Any] = {"key": None, "at": 0.0, "payload": None, "ttl": CACHE_SECONDS}
@@ -103,7 +106,7 @@ def _main_sign(main: dict[str, Any], before: str) -> dict[str, int] | None:
 
 def chip_streaks(days: list[str], main: dict[str, Any]) -> dict[str, dict[str, Any]]:
     """每一天 → {"prev": 用哪一天的法人, "state": ok／part（只有一個市場的）／none（前一個交易日的還沒有）, "sign": {代號: 1 外資連買夠／−1 連賣夠},
-    "main": ok／none（主力那天的還沒有）, "both": {代號: 1 主力、投信都連買夠／−1 都連賣夠}}。
+    "main": ok／none（主力那天的還沒有）, "both": {代號: 1 主力、投信都連買夠／−1 都連賣夠}, "held": {代號: 1 主力連買夠／−1 連賣夠}}。
     days＝交易日（舊到新），第一天只當「前一個交易日」用，不在回傳裡。連幾天＝有法人資料的日子往回數，跟 chips_daily._streak 一樣。
     外資、投信都不到半張（四捨五入成 0 張）的那天：族群股以外的在買賣超排行裡沒有那一列，網頁當成 0 天 → 這裡一樣不算。"""
     from chips_daily import _schema, stored_dates
@@ -130,7 +133,7 @@ def chip_streaks(days: list[str], main: dict[str, Any]) -> dict[str, dict[str, A
     for before, day in zip(days, days[1:]):
         window = [d for d in need if d <= before][-MIN_STREAK:]
         if before not in by_day or len(window) < MIN_STREAK:
-            out[day] = {"prev": None, "state": "none", "sign": {}, "main": "none", "both": {}}
+            out[day] = {"prev": None, "state": "none", "sign": {}, "main": "none", "both": {}, "held": {}}
             continue
         sign: dict[str, int] = {}
         both: dict[str, int] = {}
@@ -146,7 +149,7 @@ def chip_streaks(days: list[str], main: dict[str, Any]) -> dict[str, dict[str, A
                     sign[code] = s
                 elif held is not None and held.get(code) == s:
                     both[code] = s
-        out[day] = {"prev": before, "state": "ok" if len(markets[before]) > 1 else "part", "sign": sign, "main": "none" if held is None else "ok", "both": both}
+        out[day] = {"prev": before, "state": "ok" if len(markets[before]) > 1 else "part", "sign": sign, "main": "none" if held is None else "ok", "both": both, "held": held or {}}
     return out
 
 
@@ -183,11 +186,11 @@ def build(book: dict[str, Any], main: dict[str, Any]) -> dict[str, Any]:
     if len(days) < 2:
         return {"status": "none", "date": as_of, "days": [], "rows": [], "fields": FIELDS, "note": NOTE}
     streaks = chip_streaks(days, main)
-    marks: dict[str, dict[str, tuple[int, int]]] = {}           # 代號 → {哪一天: (外資那一類, 主力＋投信那一類)}
+    marks: dict[str, dict[str, tuple[int, ...]]] = {}          # 代號 → {哪一天: (外資, 主力＋投信, 主力)}
     for code, h in hists.items():
         for day, side, vol, _close, _adj in h:
             if side and vol >= lamp4.HIST_MIN_VOL and day in streaks:
-                hit = tuple(side if streaks[day][k].get(code) == side else 0 for k in ("sign", "both"))
+                hit = tuple(side if streaks[day][k].get(code) == side else 0 for k in ("sign", "both", "held"))
                 if any(hit):
                     marks.setdefault(code, {})[day] = hit
     # 除權息（減資）事件還沒補進來的：那天的還原價是錯的 → 那天不算上榜（跟 lamp4 的名單一樣），漲跌也不給
@@ -203,9 +206,9 @@ def build(book: dict[str, Any], main: dict[str, Any]) -> dict[str, Any]:
             continue
         h = hists[code]
         adj = {r[0]: r[4] for r in h}
-        foreign, both = ([marks[code].get(d, (0, 0))[i] for d in days] for i in (0, 1))
+        foreign, both, held = ([marks[code].get(d, (0, 0, 0))[i] for d in days] for i in range(3))
         rows.append([code, stocks[code].name or "", foreign,
-                     None if code in wrong else [round(adj[d], 4) if d in adj else None for d in days], h[-1][3], h[-1][0], both])
+                     None if code in wrong else [round(adj[d], 4) if d in adj else None for d in days], h[-1][3], h[-1][0], both, held])
     on_day = sum(1 for e in stocks.values() if e.last_date == as_of)
     return {"status": "ok", "date": as_of, "complete": bool(on_day) and on_day >= len(stocks) * flip_live.COMPLETE_RATIO,
             "days": [{"date": d, "chips": streaks[d]["prev"], "state": streaks[d]["state"], "main": streaks[d]["main"]} if d in streaks else {"date": d, "chips": None, "state": "base"} for d in days],
