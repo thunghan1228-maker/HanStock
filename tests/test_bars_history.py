@@ -302,8 +302,8 @@ class DividendRefreshTests(BaseCase):
     ROWS = {"202609": ["115年09月02日", "9101", "測試", "900.00", "300.00", "600.00", "權", "330.00", "270.00", "300.00"],
             "202612": ["115年12月03日", "9102", "測試", "50.00", "48.00", "2.00", "息", "52.80", "43.20", "48.00"]}
 
-    def refresh(self, today: date, *, broken: str = "", empty_otc: bool = False) -> tuple[dict, list[str], list[float]]:
-        """broken＝這個月證交所抓不到。回（結果, 問了哪幾個月, 每次停幾秒）。"""
+    def refresh(self, today: date, *, broken: str = "", empty: str = "", empty_otc: bool = False) -> tuple[dict, list[str], list[float]]:
+        """broken＝這個月證交所抓不到、empty＝這個月證交所回「沒有資料」。回（結果, 問了哪幾個月, 每次停幾秒）。"""
         months: list[str] = []
         naps: list[float] = []
 
@@ -312,7 +312,8 @@ class DividendRefreshTests(BaseCase):
             months.append(month)
             if month == broken:
                 raise RuntimeError("擋")
-            return {"fields": self.FIELDS, "data": [self.ROWS[month]] if month in self.ROWS else []}
+            other = [f"{int(month[:4]) - 1911}年{month[4:]}月05日", "9109", "測試", "50.00", "49.00", "1.00", "息", "53.90", "44.10", "49.00"]
+            return {"fields": self.FIELDS, "data": [] if month in (empty, "202701") else [self.ROWS.get(month, other)]}   # 過完的月份都有資料，下個月還沒公布
 
         def raw(url: str) -> bytes:
             row = ["115/07/09", "9201", "測試", "20.00", "19.00", "1.00", "除息"]
@@ -342,7 +343,7 @@ class DividendRefreshTests(BaseCase):
 
     def test_incomplete_reread_waits_until_the_next_day(self) -> None:
         self.old_database()
-        for trouble in ({"broken": "202605"}, {"empty_otc": True}):
+        for trouble in ({"broken": "202605"}, {"empty": "202605"}, {"empty_otc": True}):
             module._meta_set(module.DIVIDEND_FULL_META, "舊版")
             out, months, _ = self.refresh(date(2026, 12, 27), **trouble)
             self.assertEqual((len(months), out["full"]), (13, False), trouble)

@@ -480,7 +480,8 @@ def refresh_dividends(start: date, today: date, *, fetcher: Callable[..., Any] =
     out = dividend_adjust.refresh(begin, end, fetcher=fetcher, mirror=mirror, sleep=sleep, delay=TWSE_DELAY_SECONDS,
                                   current_year=today.year)   # 2026-12-11 例行檢查：明年的櫃買檔案 404＝還沒公布
     if full:
-        complete = not out["errors"] and out["twse"] and out["tpex"]
+        empty = [m for m in out.get("twseEmpty", []) if m < f"{today:%Y-%m}"]      # 過完的月份一筆都沒有＝證交所回了「沒有資料」，不算抓完整
+        complete = not out["errors"] and not empty and out["twse"] and out["tpex"]
         _meta_set(DIVIDEND_FULL_META, dividend_adjust.RULE_VERSION if complete else failed_today)
         out["full"] = bool(complete)
         out["oldCashChanged"] = cash_before is not None and cash_before != dividend_adjust.load_events()   # 除息事件補到舊的：均線分數要整張重算

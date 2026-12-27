@@ -24,6 +24,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import threading
 import time
 import urllib.request
@@ -93,7 +94,11 @@ def ensure_schema() -> None:
             """
         )
         if "stairs" not in {row["name"] for row in connection.execute("PRAGMA table_info(industry_index_daily)")}:
-            connection.execute("ALTER TABLE industry_index_daily ADD COLUMN stairs INTEGER")      # 舊的列先空著，重算那天會補上
+            try:
+                connection.execute("ALTER TABLE industry_index_daily ADD COLUMN stairs INTEGER")      # 舊的列先空著，重算那天會補上
+            except sqlite3.OperationalError as exc:            # 另一個請求剛好先加了
+                if "duplicate column" not in str(exc):
+                    raise
 
 
 # ------------------------------------------------------------------ 分類
@@ -386,6 +391,19 @@ def _build(sig: tuple[str | None, int]) -> None:
             _state["building"] = False
 
 
+def _retry_xq(sig: tuple[str | None, int]) -> None:
+    try:
+        got = load_xq()
+    except Exception:  # noqa: BLE001
+        logger.exception("XQ 細產業名單重抓失敗")
+        got = None
+    if got:
+        _build(sig)
+    else:
+        with _lock:
+            _state["building"] = False
+
+
 def ensure_fresh(*, background: bool = True) -> None:
     """官方日K的最新日期或檔數變了就重算（背景執行緒；同一時間只算一份）。"""
     ensure_schema()
@@ -395,9 +413,18 @@ def ensure_fresh(*, background: bool = True) -> None:
         _state["sigAt"] = time.monotonic()
     sig = _signature()
     with _lock:
-        if not sig[0] or sig == _state["built"] or _state["building"]:
+        if not sig[0] or _state["building"]:
+            return
+        retry_xq = sig == _state["built"] and (_state.get("info") or {}).get("xq") == 0 and time.monotonic() - _state["xqAt"] >= XQ_RETRY_SECONDS
+        if sig == _state["built"] and not retry_xq:
             return
         _state["building"] = True
+    if retry_xq:          # 上次重算時沒有 XQ 名單：隔 10 分鐘自己再抓，抓到就補算
+        if background:
+            threading.Thread(target=_retry_xq, args=(sig,), name="industry-index", daemon=True).start()
+        else:
+            _retry_xq(sig)
+        return
     if background:
         threading.Thread(target=_build, args=(sig,), name="industry-index", daemon=True).start()
     else:

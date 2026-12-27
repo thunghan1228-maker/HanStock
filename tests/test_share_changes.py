@@ -55,6 +55,7 @@ class LoadTests(BaseCase):
         self.rights("9104", "2026-09-02", 50.0, 44.0, note="除權息", shares=1.1)             # 櫃買公告了每仟股配幾股
         self.rights("9105", "2026-09-02", 50.0, 44.0, note="權息")                           # 證交所的除權息：只知道上限
         self.rights("9106", "2026-09-02", 50.0, 48.0, note="息")                             # 純除息
+        self.rights("9118", "2026-09-02", 100.0, 88.0)                                       # 舊資料庫沒有基準價：配股、現金增資分不出來
         self.split("9107", "2026-08-31", 10)
         self.split("9108", "2026-08-31", 0.5, "reduction", "彌補虧損")
         self.split("9109", "2026-08-31", 0.7, "reduction", "現金減資")
@@ -67,6 +68,7 @@ class LoadTests(BaseCase):
             "9105": [("2026-09-02", None, 1.1364, False)],
             "9107": [("2026-08-31", 10.0, 10.0, False)],
             "9108": [("2026-08-31", 0.5, 0.5, True)],
+            "9118": [("2026-09-02", None, 1.1364, False)],
         })
 
     def test_weekly_share_totals_tell_the_stock_part(self) -> None:
@@ -113,7 +115,7 @@ class RestateTests(BaseCase):
     def test_event_after_the_latest_report(self) -> None:
         """12 月才配股：最新財報（第 3 季）還是舊股數，單季數字跟財報一樣；拿現在的股價算本益比時才換。"""
         self.reports("9112", {"2025Q3": (3.0, 3e3), "2025Q4": (4.0, 4e3), "2026Q1": (1.0, 1e3), "2026Q2": (2.0, 2e3), "2026Q3": (3.0, 3e3)})
-        self.rights("9112", "2026-12-04", 100.0, 50.0)
+        self.rights("9112", "2026-12-04", 100.0, 50.0, base=50.0)
         singles = financials.all_singles()["9112"]
         self.assertEqual([s["eps"] for s in singles], [1.0, 1.0, 1.0, 1.0])
         self.assertEqual(financials.eps_now_factor(singles, "2026-12-03"), 1.0)
@@ -133,15 +135,27 @@ class RestateTests(BaseCase):
     def test_report_that_already_restated_is_not_restated_twice(self) -> None:
         """日期在界線附近、財報的反推股數清楚地在前一份就跳了：以財報為準。"""
         self.reports("9113", {"2026Q1": (3.0, 3e3), "2026Q2": (3.0, 6e3), "2026Q3": (4.5, 9e3)})   # 8/05 一股變兩股，半年報就已經是新股數
-        self.rights("9113", "2026-08-05", 100.0, 50.0)
+        self.rights("9113", "2026-08-05", 100.0, 50.0, base=50.0)
         self.assertEqual(self.eps("9113"), {"2026Q3": 1.5, "2026Q2": 1.5, "2026Q1": 1.5})
+
+    def test_neighbour_report_too_small_to_read(self) -> None:
+        """照日期的那一份清楚地沒有換股數，前一份因為第 1 季 EPS 太小看不出來：就是前一份換的。"""
+        self.reports("9119", {"2026Q1": (0.4, 0.4e3), "2026Q2": (3.0, 6e3), "2026Q3": (4.5, 9e3)})
+        self.rights("9119", "2026-08-05", 100.0, 50.0, base=50.0)
+        self.assertEqual(self.eps("9119"), {"2026Q3": 1.5, "2026Q2": 2.8, "2026Q1": 0.2})
+
+    def test_cash_issue_in_an_old_database_changes_nothing(self) -> None:
+        """整段重抓之前：純現金增資沒有基準價，季報的股數也沒有跟著跳，單季 EPS 不能動。"""
+        self.reports("9120", {"2026Q1": (1.0, 1e3), "2026Q2": (2.0, 2e3), "2026Q3": (3.0, 3e3)})
+        self.rights("9120", "2026-09-02", 100.0, 88.0)
+        self.assertEqual(self.eps("9120"), {"2026Q3": 1.0, "2026Q2": 1.0, "2026Q1": 1.0})
 
     def test_noisy_implied_shares_do_not_move_anything(self) -> None:
         """淨利含非控制權益的公司，反推股數每季亂跳：沒有事件就不動；有事件也照日期。"""
         cum = {"2026Q1": (1.0, 1.0e3), "2026Q2": (2.0, 4.0e3), "2026Q3": (3.0, 3.1e3)}
         self.reports("9114", cum)
         self.reports("9115", cum)
-        self.rights("9115", "2026-07-10", 110.0, 100.0)
+        self.rights("9115", "2026-07-10", 110.0, 100.0, base=100.0)
         self.assertEqual(self.eps("9114"), {"2026Q3": 1.0, "2026Q2": 1.0, "2026Q1": 1.0})
         self.assertEqual(self.eps("9115"), {"2026Q3": 1.0, "2026Q2": 1.09, "2026Q1": 0.91})
         self.assertNotIn("shareChanges", financials.all_singles()["9114"][0])
@@ -155,11 +169,11 @@ class RestateTests(BaseCase):
         self.assertEqual(self.eps("9117"), {"2025Q3": 0.8, "2025Q2": 1.1, "2025Q1": 1.1})
 
     def test_unreadable_events_keep_the_reports_available(self) -> None:
-        self.reports("9101", {"2026Q1": (1.0, 1e3), "2026Q2": (2.5, 2.5e3)})
+        self.reports("9101", {"2026Q1": (1.0, 1e3), "2026Q2": (1.25, 2.5e3)})                 # 7/02 一股變兩股：半年報已經是新股數
         with patch.object(module, "load", side_effect=RuntimeError("壞了")):
-            self.assertEqual(self.eps("9101"), {"2026Q2": 1.5, "2026Q1": 1.0})
-        self.rights("9101", "2026-07-02", 100.0, 50.0)
-        self.assertEqual(self.eps("9101"), {"2026Q2": 2.0, "2026Q1": 0.5})                    # 下次讀得到就換算
+            self.assertEqual(self.eps("9101"), {"2026Q2": 0.25, "2026Q1": 1.0})
+        self.rights("9101", "2026-07-02", 100.0, 50.0, base=50.0)
+        self.assertEqual(self.eps("9101"), {"2026Q2": 0.75, "2026Q1": 0.5})                   # 下次讀得到就換算
 
 
 if __name__ == "__main__":

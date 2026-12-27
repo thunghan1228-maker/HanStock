@@ -206,6 +206,9 @@ def _place(events: list[ShareChange], cum: dict[str, dict[str, Any]]) -> list[tu
             here = fit(home)
             if (abs(here) <= 0.35) if here is not None else (abs(math.log(ratio)) >= math.log(1.25)):
                 fits = [s for s in near if abs((fit(s) or 0) - 1) <= 0.2]
+                other = near[1] if event.loss else near[0]            # 日期在界線附近時真正可能的那一份
+                if not fits and here is not None and abs(here) <= 0.2 and fit(other) is None:
+                    fits = [other]        # 這一份清楚地沒有換股數，另一份 EPS 太小、看不出來：不是這一份就是那一份
                 if len(fits) == 1:
                     home = fits[0]
         homes[i] = home

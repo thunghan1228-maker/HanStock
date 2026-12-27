@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import tempfile
+import threading
 import unittest
 from datetime import date, timedelta
 from pathlib import Path
@@ -241,6 +242,43 @@ class IndustryIndexTests(unittest.TestCase):
             self.assertEqual(ii.load_xq(force=True), XQ)                        # 之後抓不到用存著的
             ii.compute(CHAIN, None, today=TODAY)                                # 沒有名單：存著的點數留著
         self.assertEqual(len(self.closes("xq:I099010")), 3)
+
+    def test_missing_xq_file_heals_by_itself(self) -> None:
+        """第一次抓不到、日K也沒再變：隔 10 分鐘自己重抓，抓到就補算；抓不到不重算。"""
+        with patch.object(ii, "_fetch_chain_body", return_value=json.dumps(CHAIN)), patch.object(ii, "compute", wraps=ii.compute) as spy:
+            with patch.object(ii, "_fetch_xq_body", side_effect=OSError("down")) as fetch:
+                ii.ensure_fresh(background=False)
+                ii._state["sigAt"] = 0.0
+                ii.ensure_fresh(background=False)
+                self.assertEqual((fetch.call_count, spy.call_count), (1, 1))    # 還沒到 10 分鐘
+                ii._state.update({"sigAt": 0.0, "xqAt": ii._state["xqAt"] - ii.XQ_RETRY_SECONDS})
+                ii.ensure_fresh(background=False)
+                self.assertEqual((fetch.call_count, spy.call_count, ii._state["building"]), (2, 1, False))
+            ii._state.update({"sigAt": 0.0, "xqAt": ii._state["xqAt"] - ii.XQ_RETRY_SECONDS})
+            ii.ensure_fresh(background=False)
+            self.assertIn("xq:I099010", ii.summary_payload(start=False)["levels"])
+            ii._state["sigAt"] = 0.0
+            ii.ensure_fresh(background=False)
+            self.assertEqual(spy.call_count, 2)                                 # 補好就停
+
+    def test_two_requests_add_the_new_column_at_once(self) -> None:
+        """別的請求剛好先加了 stairs 欄位：不能出錯。"""
+        with database.get_connection() as connection:
+            connection.execute("ALTER TABLE industry_index_daily DROP COLUMN stairs")
+        failures: list[BaseException] = []
+
+        def run() -> None:
+            try:
+                ii.ensure_schema()
+            except BaseException as exc:  # noqa: BLE001
+                failures.append(exc)
+
+        threads = [threading.Thread(target=run) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(failures, [])
 
     def test_restart_rebuilds_once_with_same_bars(self) -> None:
         with patch.object(ii, "_fetch_chain_body", return_value=json.dumps(CHAIN)), patch.object(ii, "compute", wraps=ii.compute) as spy:

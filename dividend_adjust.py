@@ -361,6 +361,8 @@ def refresh(start: date, end: date, *, fetcher: Callable[..., Any], mirror: Call
             rows = parse_table(fetcher(TWSE_DIVIDEND_URL, params), source="twse")
             events.extend(rows)
             out["twse"] += len(rows)
+            if not rows:
+                out.setdefault("twseEmpty", []).append(f"{first:%Y-%m}")
         except Exception as exc:  # noqa: BLE001
             out["errors"].append(f"TWSE 除權息 {first:%Y-%m}: {type(exc).__name__}: {exc}"[:200])
         sleep(delay)

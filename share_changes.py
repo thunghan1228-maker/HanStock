@@ -46,7 +46,8 @@ def _stock_part(prev: float, ref: float, base: float | None, exact: float | None
     if base and base >= prev:                      # 基準價沒有往下調：只有現金增資
         return 1.0, 1.0
     upper = prev / (base if base and base / ref - 1 > BASE_TICK else ref)
-    return (None if "息" in note else upper), upper
+    # 沒有基準價＝舊資料庫的舊事件（整段重抓完才有）：純現金增資也長這樣，不能當成配股，只記上限
+    return (None if "息" in note or not base else upper), upper
 
 
 def _listed_jump(weeks: list[tuple[str, int]], event: ShareChange) -> float | None:
