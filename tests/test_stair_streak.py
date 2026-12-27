@@ -1,5 +1,5 @@
 """四樓梯＋外資連買的上榜次數（stair_streak.py）：每一天照「四樓梯＋當天量 500 張以上＋外資到前一個交易日連買 3 天以上」算，
-跟網頁「老師連三買／連三賣」同一個規則；漲跌用還原收盤；只讀、不問永豐。代號都是編的。"""
+跟網頁「老師連三買／連三賣」同一個規則；另一類把外資換成主力（分點）、投信都連買；漲跌用還原收盤；只讀、不問永豐。代號都是編的。"""
 from __future__ import annotations
 
 import tempfile
@@ -34,12 +34,25 @@ def _inst(code, nets, *, market="TSE", trust=0, end=PREV):
 
 
 class StairStreakTests(unittest.TestCase):
+    def _fetch(self, url, timeout=30):
+        self.asked.append(url)
+        if self.main is None:
+            raise OSError("測試：主力那份讀不到")
+        return self.main
+
+    def _main(self, rows, *, end=PREV):
+        """rows＝{代號: 分點主力每天幾張，舊到新，最後一個是 end 那天}。"""
+        n = len(next(iter(rows.values())))
+        self.main = {"status": "ok", "date": end, "days": _weekdays(end, n), "rows": rows}
+
     def setUp(self):
+        self.main, self.asked = {"status": "ok", "date": PREV, "days": DAYS, "rows": {"9491": [0] * 24}}, []
         self.temp_dir = tempfile.TemporaryDirectory()
         self.patches = [patch.object(database, "DATABASE_PATH", Path(self.temp_dir.name) / "test.db"),
                         patch.object(fv, "_names", lambda: (lambda code: "名" + code)),
                         patch("stock_groups.industry_group_codes", return_value={"9402"}),
                         patch("stock_groups.TICK_ADD_CODES", frozenset()),
+                        patch("chips_daily._default_fetcher", self._fetch),
                         patch.object(md, "_snapshot_quotes", side_effect=AssertionError("不該問永豐 Snapshot")),
                         patch("pick_list_preview.live_quotes", side_effect=AssertionError("不該問永豐／證交所"))]
         for p in self.patches:
@@ -61,10 +74,12 @@ class StairStreakTests(unittest.TestCase):
         fv._table_ready = False
         fv._book = None
         lamp4._cache.update({"key": None, "payload": None})
-        ss._cache.update({"key": None, "at": 0.0, "payload": None})
+        ss._cache.update({"key": None, "at": 0.0, "payload": None, "ttl": ss.CACHE_SECONDS})
+        ss._main.update({"at": None, "ok": False, "days": [], "rows": {}})
 
     def _out(self):
         ss._cache.update({"key": None, "at": 0.0, "payload": None})
+        ss._main["at"] = None
         if fv._book is None:
             self.assertIsNotNone(fv.rebuild("test"))
         return ss.payload()
@@ -126,6 +141,69 @@ class StairStreakTests(unittest.TestCase):
         _inst("9404", [5000] * 22 + [400, 0], trust=3000)                        # 投信有買：排行裡有這一列
         out = self._out()
         self.assertEqual([r[0] for r in out["rows"] if r[2][-1]], ["9402", "9404"])
+
+    def test_main_and_trust_buying_three_days_is_its_own_mark(self):
+        _insert(_bars("9401", _flat(115) + [UP, HOLD, HOLD, HOLD, HOLD]))        # 倒數第 5 天站上四樓梯
+        _inst("9401", [-2000] * 24, trust=3000)                                  # 外資一直賣、投信一直買
+        self._main({"9401": [-5] * 19 + [7, 7, 7, 7, -1]})                       # 主力從倒數第 5 天開始買，最後一天翻賣
+        row = self._row(self._out(), "9401")
+        self.assertEqual((row["m"], row["t"]), ([0] * 11, [0] * 9 + [1, 1]))     # 倒數第 2 天：到前一天連買 3 天；最後一天：當天的主力不看
+        _inst("9401", [2000] * 24, trust=3000)
+        row = self._row(self._out(), "9401")
+        self.assertEqual((row["m"][-5:], row["t"][-5:]), ([1] * 5, [0, 0, 0, 1, 1]))        # 兩類都有＝兩邊都標，不互相蓋掉
+
+    def test_the_main_and_trust_mark_needs_every_one_of_its_parts(self):
+        last = [0] * 21
+        _insert(_bars("9401", _flat(119) + [UP]) + _bars("9404", _flat(119) + [UP]) + _bars("9405", _flat(120)) + _bars("9406", _flat(119) + [(101.0, 104.0, 100.0, 103.0, 499)])
+                + _bars("9407", _flat(119) + [UP]) + _bars("9408", _flat(119) + [DOWN]) + _bars("9409", _flat(119) + [UP]) + _bars("9410", _flat(119) + [UP]))
+        for code in ("9401", "9404", "9405", "9406", "9409", "9410"):
+            _inst(code, [0] * 24, trust=3000)
+        _inst("9407", [0] * 24)                                                  # 投信沒買
+        _inst("9408", [0] * 24, trust=-3000)
+        self._main({"9401": last + [1, 1, 0], "9404": last[:-1] + [5, 0, 5, 5], "9405": [9] * 24, "9406": [9] * 24, "9407": [9] * 24, "9408": [-9] * 24, "9410": [9] * 21 + [None, 9, 9]})
+        out = self._out()                                                        # 9401 主力只連買 2 天、9404 中間斷一天、9405 沒站上四樓梯、9406 只有 499 張、9409 沒有主力資料、9410 有一天沒收到
+        self.assertEqual({r[0]: (r[2][-1], r[6][-1]) for r in out["rows"]}, {"9408": (0, -1)})
+        self._main({"9401": last[:-1] + [1, 1, 1, 0], "9410": [9] * 24})
+        self.assertEqual({r[0]: (r[2][-1], r[6][-1]) for r in self._out()["rows"]}, {"9401": (0, 1), "9410": (0, 1)})
+
+    def test_without_the_main_file_the_foreign_list_is_unchanged_and_the_days_say_so(self):
+        _insert(_bars("9401", _flat(118) + [UP, HOLD]) + _bars("9404", _flat(118) + [UP, HOLD]))
+        _inst("9401", [5000] * 24, trust=3000)
+        _inst("9404", [0] * 24, trust=3000)
+        self._main({"9401": [9] * 24, "9404": [9] * 24})
+        good = self._out()
+        self.assertEqual([d.get("main") for d in good["days"]], [None] + ["ok"] * 10)
+        self.assertEqual({r[0]: (r[2][-2:], r[6][-2:]) for r in good["rows"]}, {"9401": ([1, 1], [1, 1]), "9404": ([0, 0], [1, 1])})
+        for bad in (None, {"status": "ok", "days": []}, {"status": "error"}, [1]):
+            self._reset_main(bad)
+            with self.assertLogs("stair_streak", level="WARNING"):
+                out = self._out()
+            self.assertEqual([d.get("main") for d in out["days"]], [None] + ["none"] * 10)
+            self.assertEqual({r[0]: (r[2][-2:], r[6][-2:]) for r in out["rows"]}, {"9401": ([1, 1], [0, 0])})
+            self.assertEqual(ss._cache["ttl"], ss.MAIN_RETRY)                    # 主力沒讀到：早一點重算
+        self._reset_main({"status": "ok", "date": DAYS[-3], "days": DAYS[:-2], "rows": {"9401": [9] * 22, "9404": [9] * 22}})      # 主力還沒更新到前一個交易日
+        out = self._out()
+        self.assertEqual([d.get("main") for d in out["days"]][-3:], ["ok", "ok", "none"])
+        self.assertEqual(self._row(out, "9404")["t"][-2:], [1, 0])
+
+    def _reset_main(self, payload):
+        self.main = payload
+        ss._main.update({"at": None, "ok": False, "days": [], "rows": {}})
+
+    def test_the_main_file_is_asked_once_in_ten_minutes_and_the_last_good_copy_is_kept(self):
+        self._main({"9401": [9] * 24})
+        self.assertIn("9401", ss.main_history()["rows"])
+        ss.main_history()
+        self.assertEqual(len(self.asked), 1)
+        self.assertIn("/broker-main/hist.json?v=", self.asked[0])
+        self.main, ss._main["at"] = None, ss._main["at"] - ss.CACHE_SECONDS - 1
+        with self.assertLogs("stair_streak", level="WARNING"):
+            self.assertIn("9401", ss.main_history()["rows"])                     # 讀不到：沿用上一份
+        ss.main_history()
+        self.assertEqual(len(self.asked), 2)                                     # 兩分鐘內不再問
+        ss._main["at"] -= ss.MAIN_RETRY + 1
+        self._main({"9402": [9] * 24})
+        self.assertEqual(list(ss.main_history()["rows"]), ["9402"])
 
     def test_the_latest_day_is_the_same_list_the_page_builds_from_lamp4_and_inst_rank(self):
         """網頁：lamp4 的 st 四個同號＋vol ≥ 500，外資看前一個交易日 inst-rank 的 fs ≥ 3。"""
