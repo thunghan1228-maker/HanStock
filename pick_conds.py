@@ -37,10 +37,11 @@ logger = logging.getLogger("hanstock.pick_conds")
 TW_TZ = timezone(timedelta(hours=8))
 
 VERSION = 1
-RULES_VERSION = 3                  # 規則改了就加一：存著的全部重算
+RULES_VERSION = 4                  # 規則改了就加一：存著的全部重算
 FRAMES = ("d", "w", "m")
 MA = "ma_"                         # 資料庫裡換參數原料那幾份叫 ma_d、ma_w、ma_m
 FRAME_LABEL = {"d": "日", "w": "週", "m": "月"}
+NO_DR = ("k_", "hi", "near240", "up3", "up5", "limit")      # 這幾條（網頁「K線」那一頁）不列存託憑證（名稱最後是 -DR）：跟著國外的股票跑，跟台股的比沒有意義
 SHOW_DAYS = 3                      # 最新一天＋前兩個交易日
 KEEP_DAYS = 6                      # 資料庫留幾個交易日
 LONG_WINDOW = 780                  # 週線、月線：跟 K 線圖（long=1）一樣讀 780 根日K
@@ -53,6 +54,7 @@ QUIET = (8 * 60 + 25, 13 * 60 + 35)
 LISTING_DAYS = 5                   # 新上市前五個交易日沒有漲跌幅限制
 ABLE_PART = 0.2                    # 名單裡不到兩成的股票 K 棒夠算＝那一條不列（月線剛好差幾根的，只會列出幾檔常常沒成交、日K才拉得比較久的）
 NOTE = ("每一條條件符合的股票（codes 的索引）；_u＝多方、_d＝空方。quad＝乖離／均線四項亮哪幾項：[索引, 組合]，組合照 bits 的順序加 1、2、4、8，都沒亮的不列。"
+        "runs＝每檔一個數字（跟 codes 一檔對一檔）：ha 平均K線連續幾根同色（紅正、綠負）、hb 今天剛翻色時前面連續幾根不是這個顏色（不是剛翻＝0）、up 收盤連漲（正）連跌（負）幾根。"
         "sig 一樣的幾份（日、週、月、/api/hub/pick-ma）codes 才一樣。只是名單，不是買賣訊號。")
 MA_FIELDS = [*rules.ROW_FIELDS, "v", "v20"]
 MA_NOTE = ("rows 跟 codes 一檔對一檔，每一列照 fields 的順序；_1＝前一根。c＝還原收盤、e＝指數均線、m＝均線、s＝收盤的標準差（母體）、t9＝轉換線、k26＝樞紐線，"
@@ -154,12 +156,14 @@ class _Sheet:
         self.able = [0] * len(keys)
         self.most = 0                                   # 最多的那一檔有幾根
         self.quads: list[tuple[int, int]] = []          # 每一檔乖離／均線四項亮哪幾項：(多方, 空方)
+        self.runs: list[Sequence[int]] = []             # 每一檔的連續根數，順序跟 rules.RUNS 一樣
         self.rows: list[str] = []                       # 每一檔換參數的原料：直接記成 JSON 的一列（幾十萬個數字留著太佔記憶體）
 
-    def add(self, code: str, marks: Iterable[int | None], bars: int, quad: tuple[int, int], row: Sequence[float | None]) -> None:
+    def add(self, code: str, marks: Iterable[int | None], bars: int, quad: tuple[int, int], row: Sequence[float | None], runs: Sequence[int]) -> None:
         at = len(self.codes)
         self.codes.append(code)
         self.quads.append(quad)
+        self.runs.append(runs)
         self.rows.append("[" + ",".join(["null" if x is None else f"{x:.6g}" for x in row]) + "]")
         self.most = max(self.most, bars)
         for k, mark in enumerate(marks):
@@ -181,8 +185,9 @@ class _Sheet:
         rows = ",".join(row for code, row in zip(self.codes, self.rows) if code not in skip)
         return _pack(head)[:-1] + f',"rows":[{rows}]}}'.encode()
 
-    def payload(self, day: str, frame: str, complete: bool, skip: set[str], sig: str) -> dict[str, Any]:
+    def payload(self, day: str, frame: str, complete: bool, skip: set[str], sig: str, dr: set[str]) -> dict[str, Any]:
         keep = [i for i, c in enumerate(self.codes) if c not in skip]
+        foreign = {i for i in keep if self.codes[i] in dr}
         place = {old: new for new, old in enumerate(keep)}
         conds: dict[str, list[int]] = {}
         none: dict[str, str] = {}
@@ -200,10 +205,11 @@ class _Sheet:
                 if why:
                     none[f"{key}_{suffix}"] = why
                 else:
-                    conds[f"{key}_{suffix}"] = [place[i] for i in hits if i in place]
+                    conds[f"{key}_{suffix}"] = [place[i] for i in hits if i in place and not (i in foreign and key.startswith(NO_DR))]
         lit = {"bits": list(rules.QUAD_BITS), **{s: [[place[i], q[k]] for i, q in enumerate(self.quads) if q[k] and i in place] for k, s in enumerate("ud")}}
         return {"date": day, "tf": frame, "complete": complete, "unchecked": len(self.codes) - len(keep), "sig": sig,
-                "codes": [self.codes[i] for i in keep], "conds": conds, "none": none, "quad": lit}
+                "codes": [self.codes[i] for i in keep], "conds": conds, "none": none, "quad": lit,
+                "runs": {name: [0 if i in foreign else self.runs[i][k] for i in keep] for k, name in enumerate(rules.RUNS)}}
 
 
 def _sig(version: str, codes: Sequence[str]) -> str:
@@ -279,6 +285,8 @@ def build_day(days: Sequence[str], *, codes: Sequence[str] | None = None, pause:
     codes = sorted({c for c in codes if lamp4._is_stock(c)})
     events = flip_live._load_events(codes)
     bases = day_base.load(recent[-1], recent[0])
+    names = flip_live._names()
+    dr = {c for c in codes if c.startswith("91") and str(names(c) or "").strip().endswith("-DR")}
     sheets = {d: {f: _Sheet(KEYS) for f in FRAMES} for d in wanted}
     refs: dict[str, dict[str, _Ref]] = {d: {} for d in wanted}
     marks: dict[str, tuple[str, str]] = {}
@@ -312,10 +320,10 @@ def build_day(days: Sequence[str], *, codes: Sequence[str] | None = None, pause:
                     limit = _limit_mark(raw, i, bases.get(code, ()), events.get(code, ()), len(raw) < LONG_WINDOW)
                     traded = [b["volume"] for b in raw[max(i - 19, 0):i + 1]]            # 真的成交張數（沒還原），跟 lamp4 名單上的 vol、v20 一樣
                     volume = (traded[-1], sum(traded) / 20 if len(traded) == 20 else None)
-                    done.append((sheets[d]["d"], ([*rules.evaluate(daily, i - cut), limit], i - cut + 1, rules.quad(daily, i - cut), [*rules.ma_row(full, i), *volume])))
+                    done.append((sheets[d]["d"], ([*rules.evaluate(daily, i - cut), limit], i - cut + 1, rules.quad(daily, i - cut), [*rules.ma_row(full, i), *volume], rules.runs(daily, i - cut))))
                     for f, long in longer.items():
                         t = long.upto(i)
-                        done.append((sheets[d][f], ([*rules.evaluate(t, t.n - 1), None], t.n, rules.quad(t, t.n - 1), [*rules.ma_row(t, t.n - 1), *volume])))
+                        done.append((sheets[d][f], ([*rules.evaluate(t, t.n - 1), None], t.n, rules.quad(t, t.n - 1), [*rules.ma_row(t, t.n - 1), *volume], rules.runs(t, t.n - 1))))
                 for sheet, row in done:
                     sheet.add(code, *row)
                 for d, i in at.items():
@@ -330,7 +338,7 @@ def build_day(days: Sequence[str], *, codes: Sequence[str] | None = None, pause:
         sig = _sig((versions or {}).get(d, ""), sheets[d]["d"].kept(skip))
         out[d] = {}
         for f, sheet in sheets.pop(d).items():
-            out[d][f], out[d][MA + f] = sheet.payload(d, f, complete, skip, sig), sheet.raw(d, f, complete, skip, sig)
+            out[d][f], out[d][MA + f] = sheet.payload(d, f, complete, skip, sig, dr), sheet.raw(d, f, complete, skip, sig)
     return out
 
 
@@ -452,7 +460,8 @@ def _fixed(what: str) -> None:
 # ------------------------------------------------------------------ 回應
 
 def _empty(status: str, day: str | None, frame: str) -> dict[str, Any]:
-    return {"status": status, "v": VERSION, "date": day, "tf": frame, "complete": False, "sig": None, "asOf": {}, "codes": [], "conds": {}, "none": {}, "quad": _no_quad(), "note": NOTE}
+    return {"status": status, "v": VERSION, "date": day, "tf": frame, "complete": False, "sig": None, "asOf": {}, "codes": [], "conds": {}, "none": {},
+            "quad": _no_quad(), "runs": {}, "note": NOTE}
 
 
 def _no_quad() -> dict[str, list]:
@@ -469,7 +478,8 @@ def _merge(day: str, frame: str) -> dict[str, Any]:
         return _empty("warming", day, frame)
     as_of = {"price": day, "inst": None, "margin": None, "lend": None, "holder": None, "hedge": None}
     out = {"status": "ok", "v": VERSION, "date": day, "tf": frame, "complete": tech["complete"], "unchecked": tech.get("unchecked", 0),
-           "sig": tech.get("sig"), "asOf": as_of, "codes": tech["codes"], "conds": tech["conds"], "none": tech["none"], "quad": tech.get("quad") or _no_quad(), "note": NOTE}
+           "sig": tech.get("sig"), "asOf": as_of, "codes": tech["codes"], "conds": tech["conds"], "none": tech["none"], "quad": tech.get("quad") or _no_quad(),
+           "runs": tech.get("runs") or {}, "note": NOTE}
     listed = {f"{k}_{s}" for k in KEYS for s in "ud"}
     out["none"].update({name: "這一天是規則更新前算的，還沒有這一條" for name in listed - set(out["conds"]) - set(out["none"])})
     if frame != "d":
