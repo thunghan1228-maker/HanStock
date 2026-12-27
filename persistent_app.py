@@ -789,7 +789,7 @@ def get_lamp4(date: str | None = Query(None)) -> dict[str, Any]:
 @app.get("/api/hub/stair-streak")
 def get_stair_streak() -> dict[str, Any]:
     """四樓梯＋外資連買 3 天以上（網頁的「老師連三買／連三賣」）最近兩週每天有哪些股票上榜、每天的還原收盤（2026-12-27 使用者：上榜次數排行）。
-    另一類（欄位 t）把外資換成主力（分點）、投信都連買 3 天以上。只讀記憶體裡的還原日K、法人日資料和 tw-groups 的分點主力（stair_streak.py），不問永豐。"""
+    欄位 t 把外資換成主力（分點）、投信都連買 3 天以上，欄位 k 只看主力連買 3 天以上。只讀記憶體裡的還原日K、法人日資料和 tw-groups 的分點主力（stair_streak.py），不問永豐。"""
     from stair_streak import payload
 
     return payload()
