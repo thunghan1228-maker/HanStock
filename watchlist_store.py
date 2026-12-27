@@ -30,10 +30,12 @@ KEY_RE = re.compile(r"^[\w-]{6,40}$")          # 英數字、中文、底線、�
 CODE_RE = re.compile(r"^(?:[0-9A-Z]{4,6}|IDX_[0-9A-Z]{2,12})$")   # 2026-12-03 使用者：台指期近月（IDX_TXF）等指數／期貨也要能加自選股
 GROUP_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,24}$")
 SETTING_KEY_RE = re.compile(r"^[A-Za-z0-9_]{1,30}$")
-MAX_GROUPS = 20
-MAX_ITEMS = 200
-MAX_SETTINGS = 30
-MAX_BYTES = 64 * 1024
+# 2026-12-27 自動同步：兩台原本各存各的，合起來會比以前多 → 上限放寬，超過會被切掉、使用者就少了股票
+MAX_GROUPS = 60
+MAX_ITEMS = 400
+MAX_SETTINGS = 80
+MAX_SETTING_LIST = 200          # 設定值是一串代號的（關閉訊號的股票、分析範圍勾的分組）
+MAX_BYTES = 256 * 1024
 MA_CHOICES = (0, 5, 10, 20)
 MAX_CONDS = 60          # 一組最多 8 個條件（跟選股頁一樣）；60 組＝兩台原本各存 30 組，合起來也放得下
 MAX_COND_NAMES = 8
@@ -165,11 +167,14 @@ def sanitize(data: Any) -> dict[str, Any]:
                 settings[str(key)] = value
             elif isinstance(value, str):
                 settings[str(key)] = value[:50]
+            elif isinstance(value, list):        # 以前整串丟掉：有同步的裝置「關閉訊號」「分析範圍」一存就跳回原樣
+                texts = [_text(x, 24) for x in value[:MAX_SETTING_LIST] if isinstance(x, (str, int)) and not isinstance(x, bool)]
+                settings[str(key)] = [x for x in dict.fromkeys(texts) if x]
     out = {"groups": groups, "settings": settings}
     if isinstance(data.get("conds"), list):      # 沒帶＝那台還是舊版網頁、或還沒把「我的條件」搬進來：不要寫成空的，不然會被當成「使用者刪光了」
         out["conds"] = _conds(data["conds"])
     if len(json.dumps(out, ensure_ascii=False).encode("utf-8")) > MAX_BYTES:
-        raise WatchlistError("清單太大了（最多 64KB）")
+        raise WatchlistError("清單太大了（最多 256KB）")
     return out
 
 
