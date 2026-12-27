@@ -38,6 +38,7 @@ MIN_FACTOR = 0.4           # 一次除權息價格掉超過六成不合理（配
 MAX_FACTOR = 1.6
 DEEP_MIN_FACTOR = 0.1      # 2026-12-26：上櫃真的有一檔配股配到只剩兩成四；低於 0.4 的，要交易所的開盤基準價也對得上（差 2% 以內）才算數
 DEEP_BASE_TOLERANCE = 0.02
+RULE_VERSION = "2026-12-27"   # 收哪些事件、存哪些欄位的規則有改就換一個字：bars_history 會整段重抓一次，舊的日子才會照新規則補進來
 SCORE_SKIP_SOURCES = ("tpex",)   # 均線分數不用的事件來源（上櫃除息老師沒還原，見檔頭說明）
 TWSE_DIVIDEND_URL = "https://www.twse.com.tw/rwd/zh/exRight/TWT49U"
 # 要的檔數在這以下就只讀那幾檔（主鍵以代號開頭）。每讀一筆都要跟背景執行緒搶一次執行權（GIL），
