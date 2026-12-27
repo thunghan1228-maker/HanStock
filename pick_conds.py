@@ -1,0 +1,517 @@
+"""選股頁條件分頁的後端名單（2026-12-27）：均線、K線、指標、萬紫千紅、量、籌碼每一條，全市場哪幾檔符合。給 /api/hub/pick-conds。
+
+  - 規則：技術類在 pick_cond_rules.py，籌碼類在 pick_cond_chips.py；這裡管「全市場跑一遍、存起來、回給網頁」。
+  - 名單範圍跟四組天燈（lamp4.py）一樣：最近 10 個交易日有日K的一般股票裡，那天有成交的；除權息事件還沒補進來、還原價不對的幾檔不列。
+  - 日線用最近 365 根還原日K（跟天燈、K 線圖同一份）；週線、月線用最近 780 根還原日K 合成（跟 K 線圖的週線、月線一樣），還沒走完的這週、這個月也算一根。
+  - 最新一天和前兩個交易日各一份，日線、週線、月線三種，存在資料庫 pick_conds_daily（壓縮的 JSON）：重新啟動直接讀，不用重算。
+  - 什麼時候算：背景每分鐘看一次日K有沒有新的（flip_live.book_key），連續兩次看到一樣的（資料停下來了）才算；盤中（交易日 08:25～13:35）不算。
+    上櫃還沒到齊的先等 20 分鐘，還是不齊就照有的算、complete＝False，到齊了再算一次。籌碼晚上才陸續公布，只重算籌碼那幾條（一兩秒）。
+  - 一檔一檔算、算完就丟，每幾檔停一下，不佔記憶體也不擋別的請求；全部約 2000 檔。
+  - 不問永豐、不問 FinMind、不連外。這些只是名單，不是買賣訊號。
+"""
+
+from __future__ import annotations
+
+import gzip
+import json
+import logging
+import os
+import threading
+import time
+from collections import OrderedDict
+from datetime import date, datetime, timedelta, timezone
+from typing import Any, Callable, Iterable, Sequence
+
+import pick_cond_chips as chips
+import pick_cond_rules as rules
+from database import get_connection, initialize_database
+from packed_rows import fetch_rows
+from pick_cond_rules import Series
+from trading_days import is_trading_day
+
+logger = logging.getLogger("hanstock.pick_conds")
+TW_TZ = timezone(timedelta(hours=8))
+
+VERSION = 1
+RULES_VERSION = 1                  # 規則改了就加一：存著的全部重算
+FRAMES = ("d", "w", "m")
+FRAME_LABEL = {"d": "日", "w": "週", "m": "月"}
+SHOW_DAYS = 3                      # 最新一天＋前兩個交易日
+KEEP_DAYS = 6                      # 資料庫留幾個交易日
+LONG_WINDOW = 780                  # 週線、月線：跟 K 線圖（long=1）一樣讀 780 根日K
+START_DELAY_SECONDS = 10 * 60      # 剛開機先讓建狀態、日K回補那些重的做完
+LOOP_SECONDS = 60
+PARTIAL_WAIT_SECONDS = 20 * 60     # 日K沒到齊最多等這麼久
+RETRY_SECONDS = 30 * 60            # 算失敗的隔這麼久再試
+PAUSE_EVERY, PAUSE_SECONDS = 5, 0.01
+QUIET = (8 * 60 + 25, 13 * 60 + 35)
+LISTING_DAYS = 5                   # 新上市前五個交易日沒有漲跌幅限制
+ABLE_PART = 0.2                    # 名單裡不到兩成的股票 K 棒夠算＝那一條不列（月線剛好差幾根的，只會列出幾檔常常沒成交、日K才拉得比較久的）
+NOTE = "每一條條件符合的股票（codes 的索引）；_u＝多方、_d＝空方。只是名單，不是買賣訊號。"
+
+_started = False
+_lock = threading.Lock()
+_run_lock = threading.Lock()       # 同時只算一次
+_state: dict[str, Any] = {"lastLook": None, "lastBuild": None, "lastChips": None, "lastError": None}
+_bodies: "OrderedDict[tuple, bytes]" = OrderedDict()     # (資料庫, 日期, tf, 技術版本, 籌碼版本) → 回應（JSON bytes）
+MAX_BODIES = SHOW_DAYS * len(FRAMES)
+
+
+def enabled() -> bool:
+    return os.getenv("HANSTOCK_PICK_CONDS_ENABLED", "true").strip().lower() not in {"0", "false", "no", "off"}
+
+
+# ------------------------------------------------------------------ 存、讀
+
+def _schema(connection: Any) -> None:
+    connection.execute(
+        """CREATE TABLE IF NOT EXISTS pick_conds_daily (
+            trade_date TEXT NOT NULL,
+            part TEXT NOT NULL,
+            version TEXT NOT NULL,
+            payload BLOB NOT NULL,
+            built_at TEXT NOT NULL,
+            PRIMARY KEY (trade_date, part)
+        )"""
+    )
+
+
+def _save(day: str, part: str, version: str, payload: dict[str, Any]) -> None:
+    """part＝d／w／m（技術類）、c（籌碼；裡面記著它照哪一份 codes 排的）。"""
+    blob = gzip.compress(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), 6)
+    with get_connection() as connection:
+        _schema(connection)
+        connection.execute("INSERT OR REPLACE INTO pick_conds_daily (trade_date, part, version, payload, built_at) VALUES (?, ?, ?, ?, ?)",
+                           (day, part, version, blob, _now().isoformat(timespec="seconds")))
+
+
+def _read(day: str, part: str) -> dict[str, Any] | None:
+    with get_connection() as connection:
+        _schema(connection)
+        row = connection.execute("SELECT payload FROM pick_conds_daily WHERE trade_date = ? AND part = ?", (day, part)).fetchone()
+    return json.loads(gzip.decompress(row[0])) if row else None
+
+
+def _versions() -> dict[str, dict[str, str]]:
+    """存著哪幾天：{日期: {part: 版本}}。"""
+    initialize_database()
+    with get_connection() as connection:
+        _schema(connection)
+        rows = connection.execute("SELECT trade_date, part, version FROM pick_conds_daily").fetchall()
+    out: dict[str, dict[str, str]] = {}
+    for day, part, version in rows:
+        out.setdefault(str(day), {})[str(part)] = str(version)
+    return out
+
+
+def prune(keep: int = KEEP_DAYS) -> None:
+    old = sorted(_versions())[:-keep]
+    if old:
+        with get_connection() as connection:
+            connection.executemany("DELETE FROM pick_conds_daily WHERE trade_date = ?", [(d,) for d in old])
+
+
+# ------------------------------------------------------------------ 技術類：全市場跑一遍
+
+class _Ref:
+    """lamp4._check_refs 核對參考價要看的那幾個欄位（跟 flip_live.Entry 同名）。"""
+
+    __slots__ = ("code", "events", "last_date", "prev_date", "raw_prev")
+
+    def __init__(self, code: str, events: Sequence[tuple[str, float]], last_date: str, prev_date: str | None, raw_prev: float | None) -> None:
+        self.code, self.events, self.last_date, self.prev_date, self.raw_prev = code, events, last_date, prev_date, raw_prev
+
+    def factor_between(self, after: str | None, upto: str) -> float:
+        import flip_live
+
+        return flip_live.Entry.factor_between(self, after, upto)  # type: ignore[arg-type]
+
+
+class _Sheet:
+    """一個日期、一種週期的結果：邊跑邊記第幾檔符合。"""
+
+    def __init__(self, keys: Sequence[str]) -> None:
+        self.keys = keys
+        self.codes: list[str] = []
+        self.up: list[list[int]] = [[] for _ in keys]
+        self.down: list[list[int]] = [[] for _ in keys]
+        self.able = [0] * len(keys)
+        self.most = 0                                   # 最多的那一檔有幾根
+
+    def add(self, code: str, marks: Iterable[int | None], bars: int) -> None:
+        at = len(self.codes)
+        self.codes.append(code)
+        self.most = max(self.most, bars)
+        for k, mark in enumerate(marks):
+            if mark is None:
+                continue
+            self.able[k] += 1
+            if mark & 1:
+                self.up[k].append(at)
+            if mark & 2:
+                self.down[k].append(at)
+
+    def payload(self, day: str, frame: str, complete: bool, skip: set[str]) -> dict[str, Any]:
+        keep = [i for i, c in enumerate(self.codes) if c not in skip]
+        place = {old: new for new, old in enumerate(keep)}
+        conds: dict[str, list[int]] = {}
+        none: dict[str, str] = {}
+        for k, key in enumerate(self.keys):
+            why = None
+            if frame != "d" and not rules.on_long_tf(key):
+                why = "只有日線有這一條"
+            elif frame != "d" and key == "limit":
+                why = "週線、月線沒有漲停、跌停"
+            elif not self.able[k]:
+                why = f"要 {rules.NEED.get(key, 2)} 根{FRAME_LABEL[frame]}K，現在最多只有 {self.most} 根"
+            elif self.able[k] < len(self.codes) * ABLE_PART:
+                why = f"要 {rules.NEED.get(key, 2)} 根{FRAME_LABEL[frame]}K，現在大部分股票都不夠"
+            for suffix, hits in (("u", self.up[k]), ("d", self.down[k])):
+                if why:
+                    none[f"{key}_{suffix}"] = why
+                else:
+                    conds[f"{key}_{suffix}"] = [place[i] for i in hits if i in place]
+        return {"date": day, "tf": frame, "complete": complete, "unchecked": len(self.codes) - len(keep),
+                "codes": [self.codes[i] for i in keep], "conds": conds, "none": none}
+
+
+KEYS = [key for key, _need, _fn in rules.RULES] + ["limit"]
+
+
+def _period_keys(days: Iterable[str]) -> dict[str, tuple[str, str]]:
+    """日期 → (那一週的星期一, 那個月)；跟網頁 aggregateChartBars 一樣，週一開始。"""
+    out = {}
+    for d in days:
+        day = date.fromisoformat(d)
+        out[d] = ((day - timedelta(days=day.weekday())).isoformat(), d[:7])
+    return out
+
+
+class _Long:
+    """一檔的日K 合成週線、月線。last＝看到第幾根日K為止（那一週、那個月還沒走完的也算一根）。"""
+
+    def __init__(self, series: Series, marks: Sequence[str]) -> None:
+        self.s = series
+        self.starts = [i for i, m in enumerate(marks) if not i or m != marks[i - 1]]
+        ends = self.starts[1:] + [len(marks)]
+        s = series
+        self.bars = ([s.O[a] for a in self.starts], [max(s.H[a:b]) for a, b in zip(self.starts, ends)], [min(s.L[a:b]) for a, b in zip(self.starts, ends)],
+                     [s.C[b - 1] for b in ends], [sum(s.V[a:b]) for a, b in zip(self.starts, ends)])
+
+    def upto(self, last: int) -> Series:
+        s = self.s
+        k = next(n for n in range(len(self.starts) - 1, -1, -1) if self.starts[n] <= last)
+        a, b = self.starts[k], last + 1
+        tail = (s.O[a], max(s.H[a:b]), min(s.L[a:b]), s.C[last], sum(s.V[a:b]))
+        return Series(*(column[:k] + [x] for column, x in zip(self.bars, tail)))
+
+
+def _limit_mark(raw: Sequence[dict[str, Any]], i: int, events: Sequence[Any], adjusts: Sequence[tuple[str, float]], full_history: bool) -> int | None:
+    """收盤是不是真的漲停（1）／跌停（2）：用沒還原的價格和交易所的升降單位。除權息、減資那天、新上市前五天不算（0）。"""
+    import day_base
+    import session_close
+
+    if not i:
+        return None
+    day, before = str(raw[i]["ts"])[:10], str(raw[i - 1]["ts"])[:10]
+    if i < LISTING_DAYS and full_history:
+        return 0
+    if any(before < e[0] <= day for e in events) or any(before < e[0] <= day for e in adjusts):
+        return 0
+    up_base, down_base = day_base.limit_bases(events, before, float(raw[i - 1]["close"]), day)
+    up, down, close = session_close.limit_prices(up_base)[0], session_close.limit_prices(down_base)[1], float(raw[i]["close"])
+    return rules.pair(abs(close - up) < 0.005, abs(close - down) < 0.005)
+
+
+def build_day(days: Sequence[str], *, codes: Sequence[str] | None = None, pause: float = PAUSE_SECONDS,
+              keep_going: Callable[[], bool] = lambda: True) -> dict[str, dict[str, dict[str, Any]]]:
+    """days＝要哪幾天的（都在最近 SHOW_DAYS 個交易日裡）。回 {日期: {tf: 內容}}。keep_going 回 False 就中途停（快開盤了），回空的。"""
+    import day_base
+    import flip_live
+    import lamp4
+    from daily_bars_store import adjust_daily_bar_dicts, recent_bar_dates
+
+    recent = recent_bar_dates(flip_live.RECENT_DAYS)
+    wanted = [d for d in recent[:SHOW_DAYS] if d in set(days)]
+    if not wanted:
+        return {}
+    until = recent[0] + "z"
+    with get_connection() as connection:
+        if codes is None:
+            codes = [str(r[0]).strip().upper() for r in connection.execute(
+                "SELECT DISTINCT stock_code FROM bars_1d WHERE bar_time >= ? AND bar_time < ?", (recent[-1], until))]
+    codes = sorted({c for c in codes if lamp4._is_stock(c)})
+    events = flip_live._load_events(codes)
+    bases = day_base.load(recent[-1], recent[0])
+    sheets = {d: {f: _Sheet(KEYS) for f in FRAMES} for d in wanted}
+    refs: dict[str, dict[str, _Ref]] = {d: {} for d in wanted}
+    marks: dict[str, tuple[str, str]] = {}
+    total = 0
+    with get_connection() as connection:
+        for position, code in enumerate(codes):
+            if pause and position and position % PAUSE_EVERY == 0:
+                time.sleep(pause)
+                if not keep_going():
+                    return {}
+            rows = fetch_rows(connection, "SELECT bar_time, open, high, low, close, volume FROM bars_1d WHERE stock_code = ? AND bar_time < ? "
+                                          "ORDER BY bar_time DESC LIMIT ?", (code, until, LONG_WINDOW))
+            try:
+                raw = flip_live._rows_to_bars(rows)
+                if not raw:
+                    continue
+                total += 1
+                stamps = [str(b["ts"])[:10] for b in raw]
+                at = {d: i for i, d in enumerate(stamps[-SHOW_DAYS:], max(len(stamps) - SHOW_DAYS, 0)) if d in sheets}
+                if not at:
+                    continue
+                full = Series.of(adjust_daily_bar_dicts(code, raw, events=events.get(code, []))[0])
+                cut = max(full.n - flip_live.WINDOW, 0)
+                daily = Series(full.O[cut:], full.H[cut:], full.L[cut:], full.C[cut:], full.V[cut:]) if cut else full
+                fresh = [d for d in stamps if d not in marks]
+                if fresh:
+                    marks.update(_period_keys(fresh))
+                longer = {f: _Long(full, [marks[d][k] for d in stamps]) for k, f in enumerate(("w", "m"))}
+                for d, i in at.items():
+                    limit = _limit_mark(raw, i, bases.get(code, ()), events.get(code, ()), len(raw) < LONG_WINDOW)
+                    sheets[d]["d"].add(code, [*rules.evaluate(daily, i - cut), limit], i - cut + 1)
+                    for f, long in longer.items():
+                        t = long.upto(i)
+                        sheets[d][f].add(code, [*rules.evaluate(t, t.n - 1), None], t.n)
+                    refs[d][code] = _Ref(code, events.get(code, ()), d, stamps[i - 1] if i else None, float(raw[i - 1]["close"]) if i else None)
+            except Exception:  # noqa: BLE001 - 一檔算不出來不擋別檔
+                logger.warning("條件名單：%s 算不出來", code, exc_info=True)
+    out: dict[str, dict[str, dict[str, Any]]] = {}
+    for d in wanted:
+        skip, _bases = lamp4._check_refs(flip_live, d, refs[d], lamp4.exchange_bases({"key": f"pick_conds:{flip_live.book_key(d)}"}, d))
+        listed = len(refs[d])
+        complete = bool(listed) and listed >= total * flip_live.COMPLETE_RATIO
+        out[d] = {f: sheet.payload(d, f, complete, skip) for f, sheet in sheets[d].items()}
+    return out
+
+
+# ------------------------------------------------------------------ 什麼時候算
+
+def _now() -> datetime:
+    return datetime.now(TW_TZ)
+
+
+def quiet_time(now: datetime) -> bool:
+    return is_trading_day(now) and QUIET[0] <= now.hour * 60 + now.minute < QUIET[1]
+
+
+def _tech_version(day: str) -> str:
+    import flip_live
+
+    return f"{RULES_VERSION}|{flip_live.book_key(day)}"
+
+
+def _bars_ready(day: str, before: str | None) -> bool:
+    """那天的日K檔數到前一天的九成＝上市、上櫃都進來了。"""
+    import flip_live
+
+    with get_connection() as connection:
+        counts = [connection.execute("SELECT COUNT(*) FROM bars_1d WHERE bar_time >= ? AND bar_time < ?", (d, d + "z")).fetchone()[0] if d else 0 for d in (day, before)]
+    return counts[0] >= counts[1] * flip_live.COMPLETE_RATIO
+
+
+class Watcher:
+    """背景每分鐘看一次；記著上次看到的版本，停下來（連續兩次一樣）才算。"""
+
+    def __init__(self) -> None:
+        self.seen: dict[str, tuple[str, float]] = {}        # 日期 → (上次看到的版本, 第一次看到這個版本的時間)
+        self.retry: dict[str, tuple[str, float]] = {}       # 哪一份 → (失敗的版本, 這之前不再試)
+
+    def _failed(self, name: str, version: str) -> bool:
+        hit = self.retry.get(name)
+        return bool(hit) and hit[0] == version and time.monotonic() < hit[1]
+
+    def look(self, now: datetime | None = None, *, pause: float = PAUSE_SECONDS) -> str:
+        """回這次做了什麼：""、"wait"、"tech"、"chips"（可以同時有）。"""
+        from daily_bars_store import recent_bar_dates
+
+        now = now or _now()
+        if quiet_time(now):
+            return ""
+        days = recent_bar_dates(SHOW_DAYS + chips.LOOK_DAYS + chips.WINDOW)
+        if not days:
+            return ""
+        shown, stored, did, stale = days[:SHOW_DAYS], _versions(), [], []
+        for k, day in enumerate(shown):
+            version = _tech_version(day)
+            if stored.get(day, {}).get("m") == version or self._failed("tech:" + day, version):      # 三份最後存的是月線
+                continue
+            last, since = self.seen.get(day, ("", 0.0))
+            if last != version:                                                       # 還在一批一批進來：下次再看
+                self.seen[day] = (version, time.monotonic())
+                did.append("wait")
+            elif not k and not _bars_ready(day, days[1] if len(days) > 1 else None) and time.monotonic() - since < PARTIAL_WAIT_SECONDS:
+                did.append("wait")
+            else:
+                stale.append((day, version))
+        if stale and "wait" not in did:
+            if self._tech(stale, pause):
+                did.append("tech")
+                stored = _versions()
+        for day in shown:
+            if stored.get(day, {}).get("d") and self._chips(day, days[days.index(day):], stored[day], now):
+                did.append("chips")
+        return ",".join(did)
+
+    def _tech(self, stale: Sequence[tuple[str, str]], pause: float) -> bool:
+        started = time.monotonic()
+        try:
+            built = build_day([d for d, _v in stale], pause=pause, keep_going=lambda: not quiet_time(_now()))
+            for day, version in stale:
+                for frame in FRAMES:
+                    if day in built:
+                        _save(day, frame, version, built[day][frame])
+            prune()
+        except Exception as error:  # noqa: BLE001
+            logger.exception("條件名單這次算不出來")
+            _state["lastError"] = f"{type(error).__name__}: {error}"[:300]
+            for day, version in stale:
+                self.retry["tech:" + day] = (version, time.monotonic() + RETRY_SECONDS)
+            return False
+        if not built:
+            return False
+        _state.update({"lastError": None, "lastBuild": {"at": _now().isoformat(timespec="seconds"), "days": sorted(built), "seconds": round(time.monotonic() - started, 1),
+                                                        "codes": max(len(x["d"]["codes"]) for x in built.values())}})
+        logger.info("條件名單：算好 %s", _state["lastBuild"])
+        return True
+
+    def _chips(self, day: str, days: Sequence[str], stored: dict[str, str], now: datetime) -> bool:
+        with get_connection() as connection:
+            version = f"{stored['d']}|{chips.version(connection, days[:chips.LOOK_DAYS + chips.WINDOW])}"
+        if stored.get("c") == version or self._failed("chips:" + day, version):
+            return False
+        try:
+            tech = _read(day, "d") or {}
+            with get_connection() as connection:
+                codes = tech.get("codes") or []
+                _save(day, "c", version, {**chips.build(connection, day, codes, days), "codes": codes})
+        except Exception as error:  # noqa: BLE001
+            logger.exception("條件名單：%s 的籌碼算不出來", day)
+            _state["lastError"] = f"籌碼 {day}：{type(error).__name__}: {error}"[:300]
+            self.retry["chips:" + day] = (version, time.monotonic() + RETRY_SECONDS)
+            return False
+        _state["lastChips"] = {"at": now.isoformat(timespec="seconds"), "day": day}
+        _fixed(f"籌碼 {day}")
+        return True
+
+
+def _fixed(what: str) -> None:
+    """上次的錯誤是這一件、這次好了：清掉，狀態端點不要一直掛著舊的。"""
+    if str(_state["lastError"] or "").startswith(what):
+        _state["lastError"] = None
+
+
+# ------------------------------------------------------------------ 回應
+
+def _empty(status: str, day: str | None, frame: str) -> dict[str, Any]:
+    return {"status": status, "v": VERSION, "date": day, "tf": frame, "complete": False, "asOf": {}, "codes": [], "conds": {}, "none": {}, "note": NOTE}
+
+
+def _merge(day: str, frame: str) -> dict[str, Any]:
+    tech = _read(day, frame)
+    if tech is None:
+        return _empty("warming", day, frame)
+    as_of = {"price": day, "inst": None, "margin": None, "lend": None, "holder": None, "hedge": None}
+    out = {"status": "ok", "v": VERSION, "date": day, "tf": frame, "complete": tech["complete"], "unchecked": tech.get("unchecked", 0), "asOf": as_of,
+           "codes": tech["codes"], "conds": tech["conds"], "none": tech["none"], "note": NOTE}
+    if frame != "d":
+        why = "籌碼只有日線有"
+        out["none"].update({f"{k}_{s}": why for k in chips.KEYS for s in ("u", "d")})
+        return out
+    part = _read(day, "c")
+    if part is None or part.get("codes") != tech["codes"]:      # 名單剛換過（上櫃晚到），籌碼那份的索引還是舊名單的：拿來用會指到別檔
+        out["none"].update({f"{k}_{s}": "籌碼還在算，等一下再看" for k in chips.KEYS for s in ("u", "d")})
+        return out
+    as_of.update(part["asOf"])
+    out["conds"].update(part["conds"])
+    out["none"].update(part["none"])
+    return out
+
+
+def body(day: str | None = None, frame: str = "d") -> bytes:
+    """GET /api/hub/pick-conds 的回應（JSON bytes；整包有幾萬個數字，直接回存好的字串，不要每個人問都重新轉一次）。
+    day 沒給＝最新算好的那天；還沒算的最近三天＝warming；其他日子＝none（跟 lamp4 一樣，不拿別天的充數）。"""
+    import database
+    from daily_bars_store import recent_bar_dates
+
+    if frame not in FRAMES:
+        raise ValueError(f"tf 只有 {FRAMES}")
+    if not enabled():
+        return _pack(_empty("off", None, frame))
+    stored = {d: parts for d, parts in _versions().items() if frame in parts}
+    if day is None:
+        if not stored:
+            return _pack(_empty("warming", None, frame))
+        day = max(stored)
+    if day not in stored:
+        return _pack(_empty("warming" if day in recent_bar_dates(SHOW_DAYS) else "none", day, frame))
+    key = (str(database.DATABASE_PATH), day, frame, stored[day][frame], stored[day].get("c"), stored[day].get("d"))
+    with _lock:
+        hit = _bodies.get(key)
+        if hit is not None:
+            _bodies.move_to_end(key)
+            return hit
+    out = _pack(_merge(day, frame))
+    with _lock:
+        _bodies[key] = out
+        while len(_bodies) > MAX_BODIES:
+            _bodies.popitem(last=False)
+    return out
+
+
+def _pack(payload: dict[str, Any]) -> bytes:
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def payload(day: str | None = None, frame: str = "d") -> dict[str, Any]:
+    return json.loads(body(day, frame))
+
+
+def status() -> dict[str, Any]:
+    """收集和計算的狀態：最近算好哪幾天、每一天有幾條算不出來和原因、避險和借券各收到哪幾天。"""
+    import chips_daily
+    import sbl_balance
+
+    initialize_database()
+    with get_connection() as connection:
+        _schema(connection)
+        rows = connection.execute("SELECT trade_date, part, built_at, LENGTH(payload) FROM pick_conds_daily ORDER BY trade_date DESC, part").fetchall()
+    days: dict[str, dict[str, Any]] = {}
+    for day, part, built_at, size in rows:
+        days.setdefault(str(day), {})[str(part)] = {"builtAt": built_at, "kb": round(size / 1024, 1)}
+    latest = payload() if enabled() else _empty("off", None, "d")
+    return {"enabled": enabled(), "running": _started, "rulesVersion": RULES_VERSION, "days": days,
+            "latest": {k: latest[k] for k in ("status", "date", "complete", "asOf")} | {
+                "codes": len(latest["codes"]), "conds": len(latest["conds"]), "none": latest["none"]},
+            **_state, "hedge": chips_daily.collector_status()["hedge"], "sbl": sbl_balance.collector_status()}
+
+
+# ------------------------------------------------------------------ 背景
+
+def _loop() -> None:
+    time.sleep(START_DELAY_SECONDS)
+    watcher = Watcher()
+    while True:
+        try:
+            with _run_lock:
+                did = watcher.look()
+            _state["lastLook"] = {"at": _now().isoformat(timespec="seconds"), "did": did}
+            _fixed("這一輪")
+        except Exception as error:  # noqa: BLE001 - 資料庫剛好讀不到：下一輪再看
+            _state["lastError"] = f"這一輪：{type(error).__name__}: {error}"[:300]
+            logger.warning("條件名單：這一輪失敗", exc_info=True)
+        time.sleep(LOOP_SECONDS)
+
+
+def start_pick_conds() -> bool:
+    global _started
+    with _lock:
+        if _started or not enabled():
+            return False
+        _started = True
+    threading.Thread(target=_loop, name="hanstock-pick-conds", daemon=True).start()
+    return True

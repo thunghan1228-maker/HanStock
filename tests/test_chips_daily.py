@@ -28,8 +28,9 @@ def t86(date_ymd, rows):
     return {"stat": "OK", "date": date_ymd, "fields": T86_FIELDS, "data": rows}
 
 
-def t86_row(code, name, foreign_ex, foreign_dealer, trust, dealer, total):
-    return [code, name, "0", "0", foreign_ex, "0", "0", foreign_dealer, "0", "0", trust, dealer, "0", "0", "0", "0", "0", "0", total]
+def t86_row(code, name, foreign_ex, foreign_dealer, trust, dealer, total, hedge="0"):
+    own = f"{int(dealer.replace(',', '')) - int(hedge.replace(',', '')):,}"
+    return [code, name, "0", "0", foreign_ex, "0", "0", foreign_dealer, "0", "0", trust, dealer, "0", "0", own, "0", "0", hedge, total]
 
 
 def tpex_item(date_roc, code, name, foreign_all, trust, dealer, total):
@@ -43,7 +44,8 @@ class ParserTests(unittest.TestCase):
     def test_parse_twse_t86(self) -> None:
         day, rows = module.parse_twse_t86(t86("20260924", [t86_row("2330", "台積電  ", "1,000,000", "20,000", "-200,000", "50,000", "870,000")]))
         self.assertEqual(day, "2026-09-24")
-        self.assertEqual(rows, [{"code": "2330", "name": "台積電", "foreign": 1020000, "trust": -200000, "dealer": 50000, "total": 870000}])
+        self.assertEqual(rows, [{"code": "2330", "name": "台積電", "foreign": 1020000, "trust": -200000, "dealer": 50000, "total": 870000,
+                                 "self": 50000, "hedge": 0}])
         self.assertEqual(module.parse_twse_t86({"stat": "很抱歉，沒有符合條件的資料!"}), (None, []))
 
     def test_parse_tpex_keeps_latest_day_and_roc_date(self) -> None:
