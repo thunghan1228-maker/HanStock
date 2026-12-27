@@ -1,8 +1,11 @@
 """選股頁條件分頁的技術規則（pick_cond_rules.py）：每一條都用編造的 K 棒測多方、空方、剛好等於門檻、差一點點；
-K 棒不夠＝None；天燈跟 lamp4.py 一樣；九尾狐、萬紫千紅、KD、MACD 跟網頁 JS 一樣（fixtures/pick_conds_js.json 是 JS 算好的答案）。"""
+K 棒不夠＝None；天燈跟 lamp4.py 一樣；九尾狐、大龍門、萬紫千紅、KD、MACD 跟網頁 JS 一樣（fixtures/pick_conds_js.json 是 JS 算好的答案）；
+黃布林那一組、大龍門、一目、四項另外用最直接的寫法（by_hand）每一根重算一次來對。"""
 from __future__ import annotations
 
+import gc
 import json
+import math
 import random
 import unittest
 from pathlib import Path
@@ -298,19 +301,307 @@ class IndicatorTests(Base):
         self.no("bl3_new", path(closes[:245]))
         self.no("bl3_open", path([100.0] * 244))
 
-    def test_fox_family_follows_the_fox_marks(self):
-        """fox 本身跟 JS 比（ParityTests）；另外三條是它跟布林張開組起來的。"""
-        for case in JS["series"]:
-            s = series(case["bars"])
-            for i in range(103, s.n):
-                fox, before, opened = (rules.side(x) for x in (s.fox(i), s.fox(i - 1), s.bands_open((20,), i)))
+    def test_fox(self):
+        """每一根亮不亮跟 JS 比（ParityTests）；這裡是最小的例子。"""
+        jump = (100, 102, 99.5, 101.5, 1)
+        self.up("fox", flat(101) + [jump])                                                # 三組 +DI 都在 −DI 上面，ADX 從 0 往上
+        self.no("fox", flat(102))
+        self.no("fox", [(100 + i, 101 + i, 99 + i, 100 + i, 1) for i in range(110)])      # ADX 一直是 100，沒有比前一根高
+        self.up("fox_new", flat(102) + [jump])
+        self.no("fox_new", flat(102) + [jump, (101, 104, 100.5, 103, 1)])
+
+    def test_fox_with_the_yellow_band(self):
+        """九尾狐＋黃布林、九尾狐或黃布林。"""
+        self.up("fox_bl", path([100.0] * 101 + [103]))
+        self.no("fox_bl", path([130.0] + [100.0] * 101))                                  # 都沒有
+        self.up("fox_or_bl", path([100.0] * 101 + [103]))
+        self.no("fox_or_bl", path([100.0] * 102))
+        young = path([100.0] * 50 + [103])                                                # 不到 102 根沒有九尾狐：只看黃布林
+        self.assertEqual((mark("fox", young), mark("fox_bl", young)), (None, None))
+        self.up("fox_or_bl", young)
+        only = {"fox": 0, "yellow": 0}
+        for seed in range(4, 8):
+            s = series(noise(seed, 200))
+            for i in range(102, s.n):
                 got = dict(zip([k for k, _n, _f in RULES], rules.evaluate(s, i)))
-                self.assertEqual((got["fox"], got["fox_new"], got["fox_bl"], got["fox_or_bl"]),
-                                 (fox, fox if fox != before else 0, fox & opened, fox | opened), i)
-                for key in ("fox", "fox_new", "fox_bl", "fox_or_bl"):
-                    SEEN.setdefault(key, set()).add(got[key])
-        young = path([100.0] * 20 + [103])                                                # 不到 102 根沒有九尾狐：只看開花
-        self.assertEqual((mark("fox", young), mark("fox_or_bl", young)), (None, 1))
+                self.assertEqual((got["fox_new"], got["fox_bl"], got["fox_or_bl"]),
+                                 (got["fox"] if got["fox"] != rules.side(s.fox(i - 1)) else 0, got["fox"] & got["yb_on"], got["fox"] | got["yb_on"]), i)
+                only["fox"] += bool(got["fox"] and not got["yb_on"])
+                only["yellow"] += bool(got["yb_on"] and not got["fox"])
+        self.assertTrue(all(only.values()), only)                                         # 只有一邊成立的都有
+
+    def test_fox_reads_the_whole_history(self):
+        """日線的天燈那些只看最近 365 根，九尾狐的 ADX 還是從更前面開始累加：短的那段答案跟整段一樣。"""
+        differ = 0
+        for seed in range(6):
+            full = series(noise(seed, 420))
+            short = full.tail(150)
+            self.assertEqual((short.n, short.C, full.tail(500)), (150, full.C[-150:], full))
+            for i in range(102, 150):
+                self.assertEqual(short.fox(i), full.fox(i + 270))
+            alone = Series(short.O, short.H, short.L, short.C, short.V)
+            differ += sum(alone.fox(i) != full.fox(i + 270) for i in range(102, 150))
+        self.assertGreater(differ, 0)                                                     # 只拿短的那段自己算，真的會不一樣
+
+
+    def test_a_finished_stock_is_freed_right_away(self):
+        """一檔算完就放掉，不用等 GC：全市場九千多段全靠 GC 收，會多佔記憶體，GC 也會一直跑、擋到別的請求。"""
+        def alive():
+            return sum(isinstance(x, Series) for x in gc.get_objects())
+        gc.collect()
+        before = alive()
+        gc.disable()
+        try:
+            full = series(noise(1, 420))
+            for t in (full, full.tail(365)):
+                rules.evaluate(t, t.n - 1)
+                rules.quad(t, t.n - 1)
+                rules.ma_row(t, t.n - 1)
+            del full, t
+            self.assertEqual(alive(), before)
+        finally:
+            gc.enable()
+
+
+class BandTests(Base):
+    """黃布林、三布林、黃妖、魚魚。"""
+    def test_yellow(self):
+        self.up("yb_on", path([100.0] * 50 + [103]))
+        self.no("yb_on", path([100.0] * 51))                                              # 上下軌黏在一起：碰到也不算
+        self.no("yb_on", path([130.0] + [100.0] * 49 + [103]))                            # 在外面，但通道變窄（前面那根大的剛離開）
+        self.no("yb_on", path([90.0, 110.0] * 25 + [112]))                                # 通道張開，但還在 2 倍裡面
+        self.up("yb_new", path([100.0] * 51 + [103]))
+        self.no("yb_new", path([100.0] * 51 + [103, 107]))                                # 昨天就有了
+
+    def test_three_needs_the_long_channels_too(self):
+        short_only = path([100.0] * 120 + [130.0] + [100.0] * 119 + [103])                # 120 根的通道變窄
+        self.up("yb_on", short_only)
+        self.no("bl3_open", short_only)
+        self.no("bl3_new", short_only[:1] + short_only)
+        self.no("bl3_new3", short_only[:1] * 3 + short_only)
+
+    def test_beyond_three_sigma(self):
+        self.up("yy_on", path([100.0] * 49 + [103]))
+        self.no("yy_on", path([100.0] * 50))
+        inside = path([99.0, 101.0] * 25 + [102.5, 104])
+        self.up("yb_on", inside)
+        self.no("yy_on", inside)                                                          # 2 倍的外面、3 倍的裡面
+        self.up("fish_on", path([100.0] * 119 + [103]))
+        self.no("fish_on", path([100.0] * 120))
+        old = [90.0, 110.0] * 35 + [100.0] * 50
+        self.no("fish_on", path(old + [103]))                                             # 50 根的外面、120 根的裡面
+        self.up("fish_on", path(old + [130]))
+
+
+class GateTests(Base):
+    """大龍門。"""
+    FLAT, UP = [100.0] * 240, [103, 104, 105, 106]
+
+    def test_on(self):
+        self.up("gate_on", path([100.0] * 239 + [103]))
+        self.no("gate_on", path(self.FLAT))                                               # 上下軌黏在一起
+        self.no("gate_on", path([90.0, 110.0] * 95 + [100.0] * 56 + [103]))               # 50 根的外面、240 根的裡面
+
+    def test_just_started(self):
+        self.up("gate_new", path(self.FLAT + [103]))
+        self.no("gate_new", path(self.FLAT + [103, 104]))
+        self.up("gate_new3", path(self.FLAT + self.UP[:3]))                               # 開始那根算第 1 根
+        self.up("gate_new3", path([100.0] * 242 + [103]))
+        self.no("gate_new3", path(self.FLAT + self.UP))                                   # 第 4 根
+
+    def test_just_gone(self):
+        """多方條件＝空方大龍門剛剛消失；空方條件＝多方大龍門剛剛消失。"""
+        self.down("gate_gone", path(self.FLAT[1:] + [103, 100]))
+        self.up("gate_gone", mirror(path(self.FLAT[1:] + [103, 100])))
+        self.no("gate_gone", path(self.FLAT[1:] + [103, 100, 100]))                       # 昨天就不見了
+        self.no("gate_gone", path(self.FLAT + [103, 104]))                                # 還在
+        self.down("gate_gone3", path(self.FLAT[1:] + [103, 100, 100, 100]))
+        self.up("gate_gone3", mirror(path(self.FLAT[1:] + [103, 100, 100, 100])))
+        self.no("gate_gone3", path(self.FLAT[1:] + [103, 100, 100, 100, 100]))
+        back = path(self.FLAT + [103, 100, 106])
+        self.up("gate_on", back)
+        self.no("gate_gone3", back)                                                       # 消失以後又出現了
+
+    def test_meets_the_first_four_lamps(self):
+        """兩個同一天＝差 0 根；晚的那一個就是今天。"""
+        same = path(self.FLAT + self.UP)
+        self.up("gate_lamp", same[:241])
+        self.no("gate_lamp", same[:242])                                                  # 昨天就湊齊了
+        self.up("gate_lamp3", path([100.0] * 243 + [103]))
+        self.no("gate_lamp3", path([100.0] * 243 + [103, 104]))
+        old = [90.0, 110.0] * 95 + [100.0] * 56                                           # 240 根的布林還很寬：先亮 4 天燈，漲到 117 才有大龍門
+        self.up("lamp_first", path(old + [101]))
+        self.no("gate_on", path(old + [101, 102, 103]))
+        self.up("gate_lamp3", path(old + [101, 102, 103, 117]))                           # 天燈早 3 根
+        self.no("gate_lamp", path(old + [101, 102, 103, 117]))
+        self.no("gate_lamp3", path(old + [101, 102, 102.5, 103, 117]))                    # 早 4 根
+
+    def test_the_lamps_may_come_later(self):
+        for later, want in ((1, 1), (2, 1), (3, 1), (4, 0)):                              # 大龍門先開始；55 根前的一個高點離開以後才湊滿 4 盞
+            bars = path([100.0] * 243 + [103, 105, 107, 109][:later] + [111])
+            at = len(bars) - 57
+            bars[at] = (100, 130, 99.5, 100, 1000)
+            for side, day in ((1, bars), (2, mirror(bars))):
+                self.assertEqual((mark("lamp_first", day), mark("gate_on", day), mark("gate_new", day), mark("gate_lamp", day), mark("gate_lamp3", day)),
+                                 (side, side, 0, 0, side * want), later)
+
+
+class CloudTests(Base):
+    """一目均衡表。"""
+    def test_two_clouds(self):
+        self.up("cloud2_on", path([100.0] * 52 + [103]))
+        self.no("cloud2_on", path([100.0] * 53))
+        self.no("cloud2_on", path([110.0] * 2 + [100.0] * 51 + [103]))                    # 第二條（52 根）沒動
+        self.up("cloud2_new", path([100.0] * 53 + [103]))
+        self.no("cloud2_new", path([100.0] * 53 + [103, 105]))
+
+    def test_touch(self):
+        self.up("cloud2_touch", path([100.0] * 52 + [103]))                               # 樞紐線＝52 根中間值
+        self.up("cloud2_touch", path([90.0] * 10 + [100.0] * 42 + [103]))                 # 轉換線＝樞紐線，52 根的不一樣高
+        climb = path([100.0 + i for i in range(53)])
+        self.up("cloud2_on", climb)
+        self.no("cloud2_touch", climb)                                                    # 一起往上彎，但三條都分開
+
+    def test_conversion_line(self):
+        self.up("conv_on", path([90.0] * 10 + [100.0] * 16))
+        self.no("conv_on", path([100.0] * 26))                                            # 一樣高：兩邊都不算
+        self.up("conv_new", path([90.0] * 17 + [100.0] * 10))
+        self.no("conv_new", path([90.0] * 17 + [100.0] * 11))
+
+
+class QuadTests(Base):
+    """乖離／均線四項：至少幾項同方向。"""
+    def test_at_least(self):
+        self.up("quad2", path([100.0] * 50 + [103]))                                      # 黃布林、均線助漲
+        self.up("quad3", path([100.0] * 52 + [103]))                                      # 再加二線貼合
+        self.up("quad4", path([100.0] * 101 + [103]))                                     # 再加九尾狐
+        for key in ("quad2", "quad3", "quad4"):
+            self.no(key, path([100.0] * 102))
+        self.assertEqual(rules.quad(series(path([100.0] * 101 + [103])), 101), (15, 0))
+        self.assertEqual(rules.quad(series(mirror(path([100.0] * 50 + [103]))), 50), (0, 9))
+        self.assertEqual(rules.quad(series(path([100.0] * 5)), 4), (0, 0))                # K 棒不夠的當沒亮
+
+    def test_counts(self):
+        """兩邊各數各的：每一種組合都看有沒有數對。"""
+        s = series(path([100.0] * 102))
+        for up in range(16):
+            for down in range(16):
+                if not up & down:
+                    s._memo[("quad", 101)] = (up, down)
+                    n, m = bin(up).count("1"), bin(down).count("1")
+                    for least in (2, 3, 4):
+                        self.assertEqual(FN[f"quad{least}"](s, 101), (n >= least) + 2 * (m >= least), (up, down, least))
+
+
+def by_hand(bars, fox):
+    """用最直接的寫法算最後一根的每一條（規則照規格寫，不用 Series 裡的任何東西）；fox＝那一根的九尾狐。"""
+    C, H, L = [b[3] for b in bars], [b[1] for b in bars], [b[2] for b in bars]
+    last = len(bars) - 1
+
+    def band(n, times, i):
+        w = C[i - n + 1:i + 1]
+        m = sum(w) / n
+        s = times * math.sqrt(sum((x - m) ** 2 for x in w) / n)
+        return m + s, m - s
+
+    def ema(n, i):
+        e = C[0]
+        for x in C[1:i + 1]:
+            e += (x - e) * 2 / (n + 1)
+        return e
+
+    def out(x, n, times, i):
+        top, bottom = band(n, times, i)
+        return 1 if x >= top else -1 if x <= bottom else 0
+
+    def opened(n, i):
+        (top, bottom), (t, b) = band(n, 3, i), band(n, 3, i - 1)
+        return top > t and bottom < b
+
+    def mid(n, i):
+        return round((max(H[i - n + 1:i + 1]) + min(L[i - n + 1:i + 1])) / 2, 9)
+
+    def yellow(i):
+        return out(ema(3, i), 50, 2, i) if opened(50, i) else 0
+
+    def three(i):
+        return yellow(i) if opened(120, i) and opened(240, i) else 0
+
+    def gate(i):
+        sides = {out(ema(5, i), 50, 1.5, i), *(out(C[i], n, 1.5, i) for n in (50, 120, 240))}
+        return sides.pop() if len(sides) == 1 else 0
+
+    def cloud(i):
+        a, b = round((mid(9, i) + mid(26, i)) - (mid(9, i - 1) + mid(26, i - 1)), 7), round(mid(52, i) - mid(52, i - 1), 7)
+        return 1 if a > 0 and b > 0 else -1 if a < 0 and b < 0 else 0
+
+    def lamp(i):
+        if i < 55:
+            return 0
+        got = 0
+        for n in (13, 21, 34, 55):
+            got += (C[i] > max(H[i - n:i])) - (C[i] < min(L[i - n:i]))
+        return got
+
+    def first4(i):
+        n = lamp(i)
+        if abs(n) != 4:
+            return 0
+        lit = [x for x in map(lamp, range(max(55, i - 60), i)) if x]                      # 上一次亮燈那根
+        return 0 if lit and lit[-1] == n else n // 4
+
+    def mark(x):
+        return {1: 1, -1: 2, 0: 0}[x]
+
+    def fresh(state, span=1):
+        now = [state(last - k) for k in range(span + 1)]
+        return mark(now[0]) if any(x != now[0] for x in now) else 0
+
+    def gone(span):
+        now = [gate(last - k) for k in range(span + 1)]
+        return sum(bit for bit, s in ((1, -1), (2, 1)) if now[0] != s and s in now[1:])
+
+    def meet(apart):
+        s = gate(last)
+        if not s:
+            return 0
+        start = next(k for k in range(200) if gate(last - k - 1) != s)
+        lamps = [k for k in range(apart + 1) if first4(last - k) == s]
+        return mark(s) if start <= apart and any(min(start, k) == 0 for k in lamps) else 0
+
+    touch = cloud(last) if mid(26, last) == mid(52, last) or mid(9, last) == mid(26, last) else 0
+    rising = out(ema(3, last), 20, 1, last) if opened(20, last) else 0
+    four = (yellow(last), fox, touch, rising)
+    fish = {out(C[last], 50, 3, last), out(C[last], 120, 3, last)}
+    conv = [(mid(9, i) > mid(26, i)) - (mid(9, i) < mid(26, i)) for i in (last, last - 1)]
+    want = {"yb_on": mark(yellow(last)), "yb_new": fresh(yellow), "bl3_open": mark(three(last)), "bl3_new": fresh(three), "bl3_new3": fresh(three, 3),
+            "yy_on": mark(out(ema(3, last), 50, 3, last)), "fish_on": mark(fish.pop() if len(fish) == 1 else 0),
+            "gate_on": mark(gate(last)), "gate_new": fresh(gate), "gate_new3": fresh(gate, 3), "gate_gone": gone(1), "gate_gone3": gone(3), "gate_lamp": meet(0), "gate_lamp3": meet(3),
+            "cloud2_on": mark(cloud(last)), "cloud2_new": fresh(cloud), "cloud2_touch": mark(touch), "conv_on": mark(conv[0]), "conv_new": mark(conv[0]) if conv[0] != conv[1] else 0,
+            "lamp_first": mark(first4(last)), "fox_bl": mark(fox) & mark(four[0]), "fox_or_bl": mark(fox) | mark(four[0])}
+    want.update({f"quad{n}": (four.count(1) >= n) + 2 * (four.count(-1) >= n) for n in (2, 3, 4)})
+    return want
+
+
+class ByHandTests(unittest.TestCase):
+    def test_same_as_the_plain_way(self):
+        seen: dict[str, set[int]] = {}
+        for seed in range(30):
+            bars = noise(seed, 300)
+            if seed % 3 == 0:                                                             # 走平一段再動：剛剛那幾條才常出現
+                calm = noise(seed, 250)
+                bars = [(100 + (o - 100) * .02, 100 + (h - 100) * .02, 100 + (lo - 100) * .02, 100 + (c - 100) * .02, v) for o, h, lo, c, v in calm]
+                step = calm[-1][3] - bars[-1][3]
+                bars += [(o - step, h - step, lo - step, c - step, v) for o, h, lo, c, v in noise(seed, 300)[250:]]
+            s = series(bars)
+            for i in range(246, 300, 1 if seed % 3 == 0 else 3):
+                got = dict(zip([k for k, _n, _f in RULES], rules.evaluate(s, i)))
+                want = by_hand(bars[:i + 1], s.fox(i))
+                self.assertEqual({k: got[k] for k in want}, want, (seed, i))
+                for k, x in want.items():
+                    seen.setdefault(k, set()).add(x)
+        for key, got in seen.items():
+            self.assertTrue(got >= {0, 1, 2}, (key, got))                                 # 多方、空方、不成立都有對到
 
 
 class LampTests(Base):
@@ -332,6 +623,34 @@ class LampTests(Base):
                 self.assertEqual({k: got[k] for k in want}, want, (seed, i))
                 for k, x in want.items():
                     SEEN.setdefault(k, set()).add(x)
+
+    def test_first_four(self):
+        """首4：4 盞，而且上一次亮燈的那根不是同方向 4 盞（中間沒亮的跳過）。"""
+        start = [100.0] * 55 + [101]
+        self.up("lamp_first", path(start))
+        self.no("lamp_first", path(start + [102]))                                        # 昨天就是 4 盞
+        self.no("lamp_first", path(start + [101, 101, 102]))                              # 隔兩根沒亮，上一次亮的還是 4 盞
+        self.no("lamp_first", path([100.0] * 55 + [100]))
+
+    def test_stairs_all_the_same_way(self):
+        """4 樓梯呈多：13、21、34、55 四組最後一次突破都往上；剛剛＝昨天還沒有。"""
+        jump = [100.0] * 56 + [105]
+        self.up("lamp_stair", path(jump))
+        self.up("stair4_new", path(jump))
+        self.up("lamp_stair", path(jump + [104]))                                         # 沒有再突破也還在
+        self.no("stair4_new", path(jump + [104]))
+        self.no("lamp_stair", path([100.0] * 57))
+        self.no("stair4_new", path([100.0] * 57))
+
+    def test_lit_for_days(self):
+        """淡紫：連續 4 根以上亮燈，翻過來的那一根不算。"""
+        up = [101, 102, 103, 104, 105]
+        self.up("purple", path([100.0] * 13 + up))                                        # 第一根是翻過來的，後面 4 根
+        self.no("purple", path([100.0] * 14 + up[:4]))                                    # 後面只有 3 根
+        self.no("purple", path([100.0] * 13 + up + [105]))                                # 今天沒亮
+        self.no("purple", path([100.0] * 13 + [101, 102, 103, 103, 104, 105, 106]))       # 中間斷過，重新數
+        self.up("purple", path([100.0] * 13 + [101, 102, 101, 103, 104, 105, 106]))       # 斷掉以後再亮的不是翻過來的：第一根也算
+        self.up("purple", path([100.0] * 13 + [95] + up))                                 # 從地燈翻過來
 
     def test_pressure_turns_into_support(self):
         fell = path([100.0] * 60 + [95])
@@ -420,6 +739,46 @@ class ParityTests(unittest.TestCase):
                     self.assertAlmostEqual(a, b, places=6, msg=key)
         joined = {key: "".join(c[key] for c in JS["series"]) for key in ("fox", "sign", "burst", "ring", "top")}
         self.assertTrue(all("+" in x and "-" in x for x in joined.values()))              # 兩邊的例子都有
+
+
+    def test_gate_is_the_same_as_the_web_page(self):
+        for case in JS["gate"]:
+            s = Series(*[case["closes"]] * 4, [0] * len(case["closes"]))
+            self.assertEqual("".join(".+-"[x] for x in s.gate()), case["gate"])
+            self.assertTrue("+" in case["gate"][239:] and "-" in case["gate"][239:])
+        self.assertEqual(Series(*[[100.0] * 239] * 4, [0] * 239).gate(), [0] * 239)
+
+
+class RowTests(unittest.TestCase):
+    """均線分頁換參數用的原料。"""
+    def test_numbers(self):
+        bars = noise(5, 260)
+        row = dict(zip(rules.ROW_FIELDS, rules.ma_row(series(bars), 259)))
+        self.assertEqual(len(row), len(rules.ROW_FIELDS))
+        C, H, L = [b[3] for b in bars], [b[1] for b in bars], [b[2] for b in bars]
+        for back, tail in ((0, ""), (1, "_1")):
+            c, h, lo = C[:260 - back], H[:260 - back], L[:260 - back]
+            self.assertEqual(row["c1" if back else "c"], c[-1])
+            for n in (5, 10, 20, 50, 60, 120, 240):
+                e = c[0]
+                for x in c[1:]:
+                    e += (x - e) * 2 / (n + 1)
+                self.assertAlmostEqual(row[f"e{n}{tail}"], e, places=9)
+            for n in (20, 50, 60, 120, 240):
+                m = sum(c[-n:]) / n
+                self.assertAlmostEqual(row[f"m{n}{tail}"], m, places=9)
+                self.assertAlmostEqual(row[f"s{n}{tail}"], math.sqrt(sum((x - m) ** 2 for x in c[-n:]) / n), places=6)
+            for name, n in (("t9", 9), ("k26", 26)):
+                self.assertAlmostEqual(row[name + tail], (max(h[-n:]) + min(lo[-n:])) / 2, places=9)
+
+    def test_too_few_bars_is_null(self):
+        bars = noise(2, 260)
+        for name, n in [(f"{k}{n}", n) for k, lens in (("e", rules.ROW_EMAS), ("m", rules.ROW_BANDS), ("s", rules.ROW_BANDS)) for n in lens] + [("t9", 9), ("k26", 26), ("c", 1)]:
+            before = "c1" if name == "c" else name + "_1"
+            for size, want in ((n - 1, (True, True)), (n, (False, True)), (n + 1, (False, False))):
+                if size:
+                    row = dict(zip(rules.ROW_FIELDS, rules.ma_row(series(bars[:size]), size - 1)))
+                    self.assertEqual((row[name] is None, row[before] is None), want, (name, size))
 
 
 class NeedTests(unittest.TestCase):
