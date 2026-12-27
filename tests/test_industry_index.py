@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -11,11 +11,21 @@ import database
 import dividend_adjust
 import fundamentals_daily
 import industry_index as ii
+import stock_groups
 
 CHAIN = {"industries": [{"id": "A000", "name": "半導體", "nodes": [
     {"id": "A100", "name": "IC設計", "pos": "上游", "codes": ["1111", "2222"],
      "subs": [{"id": "A110", "name": "電源管理IC", "codes": ["1111"]}, {"id": "A120", "name": "記憶體IC", "codes": ["2222"]}]},
     {"id": "A200", "name": "晶圓代工", "pos": "中游", "codes": ["3333"]}]}]}
+# XQ 名單：第一組有代號、有對點；第二組沒代號（名稱算代號）、有對點的日期不在範圍內；9999 沒有日K
+XQ = {"indices": [
+    {"name": "測試指標", "code": "I099010", "members": [{"code": "1111", "name": "甲"}, {"code": "2222", "name": "乙"}, {"code": "3333", "name": "丙"}],
+     "ref": {"date": "2026-12-01", "close": 2000.0, "prev": 1990.0}},
+    {"name": "虛構散熱指標", "code": None, "members": [{"code": "1111", "name": "甲"}, {"code": "9999", "name": "丁"}, {"code": "1111", "name": "甲"}],
+     "ref": {"date": "2020-01-02", "close": 5.0, "prev": 5.0}},
+    {"name": "成分股不夠", "code": "I099030", "members": [{"code": "1111", "name": "甲"}, {"code": "9998", "name": "戊"}, {"code": "9999", "name": "丁"}], "ref": None}]}
+SITE = {"虛構族群": [("1111", "甲"), ("2222", "乙")]}
+SITE_KEY = "grp:BD2020D7"
 DAYS = ["2026-11-27", "2026-11-30", "2026-12-01", "2026-12-02"]
 TODAY = date(2026, 12, 3)
 
@@ -31,7 +41,12 @@ class IndustryIndexTests(unittest.TestCase):
         self.db_patch.start()
         database.initialize_database()
         ii.ensure_schema()
-        ii._state.update({"chain": None, "chainAt": 0.0, "sig": None, "sigAt": 0.0, "built": None, "building": False, "builtAt": None, "error": None, "summary": None})
+        ii._state.update({"chain": None, "chainAt": 0.0, "sig": None, "sigAt": 0.0, "built": None, "building": False, "builtAt": None, "error": None, "summary": None,
+                          "info": None, "xq": None, "xqAt": 0.0})
+        self.net_patch = patch.object(ii, "_fetch_xq_body", return_value=json.dumps(XQ))      # 測試不上網
+        self.net_patch.start()
+        self.site_patch = patch.dict(stock_groups.STOCK_GROUPS, SITE, clear=True)
+        self.site_patch.start()
         # 1111：100 → 110（+10%）→ 110 → 121；2222：100 → 100 → 90 → 90；3333：50 → 50 → 除息 2 元變 48 → 48
         bars = [bar("1111", DAYS[0], 100, 100, 100, 100, 1000), bar("1111", DAYS[1], 101, 111, 100, 110, 2000),
                 bar("1111", DAYS[2], 110, 112, 108, 110, 1000), bar("1111", DAYS[3], 112, 121, 111, 121, 3000),
@@ -45,6 +60,8 @@ class IndustryIndexTests(unittest.TestCase):
         dividend_adjust.save_events([{"code": "3333", "date": DAYS[2], "prevClose": 50, "refPrice": 48, "source": "twse"}])
 
     def tearDown(self) -> None:
+        self.site_patch.stop()
+        self.net_patch.stop()
         self.db_patch.stop()
         self.temp_dir.cleanup()
 
@@ -121,14 +138,156 @@ class IndustryIndexTests(unittest.TestCase):
 
         import persistent_app
 
-        ii.compute(CHAIN, today=TODAY)
+        ii.compute(CHAIN, XQ, today=TODAY)
         client = TestClient(persistent_app.app)
         with patch.object(ii, "_fetch_chain_body", return_value=json.dumps(CHAIN)), patch.object(ii, "ensure_fresh", lambda **k: None):
             body = client.get("/api/hub/industry-index/bars?key=node:A100&limit=3").json()
             summary = client.get("/api/hub/industry-index").json()
+            day = client.get(f"/api/hub/industry-index?date={DAYS[2]}").json()
+            xq = client.get("/api/hub/industry-index/bars?key=xq:I099010&limit=800")
+            grp = client.get(f"/api/hub/industry-index/bars?key={SITE_KEY}&limit=800")
         self.assertEqual(body["bar_count"], 3)
         self.assertIn("node:A100", summary["levels"])
-        self.assertEqual(client.get("/api/hub/industry-index/bars?key=../x").status_code, 422)
+        self.assertEqual((day["date"], day["levels"]["node:A100"][0]), (DAYS[2], DAYS[2]))
+        self.assertEqual((xq.status_code, grp.status_code, grp.json()["bar_count"]), (200, 200, 3))
+        self.assertEqual(client.get("/api/hub/industry-index?date=2026-13-40").status_code, 422)
+        for bad in ("../x", "abc:A100", "xq:", "xq:a100", "grp:" + "A" * 31):
+            self.assertEqual(client.get("/api/hub/industry-index/bars", params={"key": bad}).status_code, 422, bad)
+
+    # ---- 2026-12-27：XQ 細產業、網站族群、20 日均成交值、指定日期
+
+    def test_key_ids(self) -> None:
+        # 預期值是用網頁的 xqIcId() 在 node 裡算出來的
+        for name, want in {"測試指標": "NB67A37CB", "記憶體模組指標": "N8BA7E12C", "𠮷A１": "N91817DCC", "a": "NE40C292C", "虛構散熱指標": "ND8A980EF"}.items():
+            self.assertEqual(ii.xq_id({"name": name, "code": None}), want)
+        self.assertEqual(ii.xq_id({"name": "測試指標", "code": "I099010"}), "I099010")
+        self.assertEqual(list(ii.site_groups()), [SITE_KEY])
+        self.assertEqual(list(ii.parse_xq(XQ)), ["xq:I099010", "xq:ND8A980EF", "xq:I099030"])
+        for key in [*ii.parse_xq(XQ), *ii.site_groups(), *ii.parse_groups(CHAIN)]:
+            self.assertRegex(key, ii.KEY_PATTERN)
+
+    def test_real_site_groups_have_unique_ids(self) -> None:
+        self.site_patch.stop()
+        try:
+            self.assertEqual(len(ii.site_groups()), len(stock_groups.STOCK_GROUPS))
+        finally:
+            self.site_patch.start()
+
+    def test_equal_weight_and_ref_level(self) -> None:
+        ii.compute(CHAIN, XQ, today=TODAY)
+        x = self.closes("xq:I099010")
+        # 等權：第 2 天 +10%、0、0；第 3 天 0、−10%、除息還原 0；第 4 天 +10%、0、0；第 3 天的收盤對到 2000 點
+        self.assertEqual(x[DAYS[2]], 2000.0)
+        self.assertAlmostEqual(x[DAYS[1]], 2000 / (1 - 0.1 / 3), places=3)
+        self.assertAlmostEqual(x[DAYS[3]], 2000 * (1 + 0.1 / 3), places=3)
+        b = ii.bars_payload("xq:I099010", start=False)["bars"][2]
+        self.assertAlmostEqual(b["open"], 2000 * (112 / 110 + 1 + 1) / 3, places=3)
+        self.assertAlmostEqual(b["high"], 2000 * (121 / 110 + 91 / 90 + 1) / 3, places=3)
+        self.assertAlmostEqual(b["low"], 2000 * (111 / 110 + 89 / 90 + 1) / 3, places=3)
+        self.assertEqual((b["volume"], b["members"]), (3700, 3))
+        self.assertAlmostEqual(b["value"], (121 * 3000 + 90 * 600 + 48 * 100) / 1e5, places=3)
+        # 對點日期不在範圍：1000 點起算；兩檔有一檔有資料＝剛好一半，算；三檔只有一檔，不算
+        self.assertEqual(self.closes("xq:ND8A980EF"), {DAYS[1]: 1100.0, DAYS[2]: 1100.0, DAYS[3]: 1210.0})
+        self.assertEqual(self.closes("xq:I099030"), {})
+
+    def test_equal_weight_does_not_need_share_counts(self) -> None:
+        with database.get_connection() as connection:
+            connection.execute("DELETE FROM stock_shares WHERE stock_code = '1111'")
+        ii.compute(CHAIN, XQ, today=TODAY)
+        self.assertEqual(self.closes("xq:ND8A980EF")[DAYS[1]], 1100.0)
+        self.assertEqual(self.closes("sub:A100:A110"), {})
+
+    def test_new_ref_moves_older_stored_days_too(self) -> None:
+        ii.compute(CHAIN, XQ, today=TODAY)
+        with database.get_connection() as connection:                          # 日K只留一年：第 2 天之後算不到了，存著的還在
+            connection.execute("DELETE FROM bars_1d WHERE bar_time < ?", (DAYS[1],))
+        moved = json.loads(json.dumps(XQ))
+        moved["indices"][0]["ref"] = {"date": DAYS[3], "close": 4133.3333}
+        ii.compute(CHAIN, moved, today=TODAY)
+        x = self.closes("xq:I099010")
+        self.assertAlmostEqual(x[DAYS[3]], 4133.3333, places=3)
+        self.assertAlmostEqual(x[DAYS[2]], 4000.0, places=2)
+        self.assertAlmostEqual(x[DAYS[1]], 4000 / (1 - 0.1 / 3), places=2)
+
+    def test_site_group_is_cap_weighted(self) -> None:
+        ii.compute(CHAIN, XQ, today=TODAY)
+        self.assertEqual(self.closes(SITE_KEY), self.closes("node:A100"))
+        out = ii.bars_payload(SITE_KEY, start=False)
+        self.assertEqual((out["name"], out["members"]), ("虛構族群", [["1111", 1000], ["2222", 1000]]))
+        self.assertNotIn("equal", out)
+
+    def test_xq_bars_members_are_equal(self) -> None:
+        ii.compute(CHAIN, XQ, today=TODAY)
+        out = ii.bars_payload("xq:I099010", start=False)
+        self.assertEqual((out["status"], out["name"], out["equal"]), ("ok", "測試指標", True))
+        self.assertEqual(out["members"], [["1111", 1], ["2222", 1], ["3333", 1]])
+
+    def test_missing_xq_file(self) -> None:
+        chain = patch.object(ii, "_fetch_chain_body", return_value=json.dumps(CHAIN))
+        with chain, patch.object(ii, "_fetch_xq_body", side_effect=OSError("down")) as fetch:
+            ii.ensure_fresh(background=False)
+            levels = ii.summary_payload(start=False)["levels"]
+            self.assertEqual(ii.bars_payload("xq:I099010", start=False)["members"], [])
+            self.assertEqual(fetch.call_count, 1)                               # 剛抓過、抓不到：不會每次都再抓
+        self.assertIsNone(ii._state["error"])
+        self.assertIn("node:A100", levels)
+        self.assertFalse([k for k in levels if k.startswith("xq:")])
+        with chain:
+            ii.load_xq(force=True)                                              # 名單回來了：日K沒變也補算一次
+            ii._state["sigAt"] = 0.0
+            ii.ensure_fresh(background=False)
+            self.assertIn("xq:I099010", ii.summary_payload(start=False)["levels"])
+        with patch.object(ii, "_fetch_xq_body", side_effect=OSError("down")):
+            self.assertEqual(ii.load_xq(force=True), XQ)                        # 之後抓不到用存著的
+            ii.compute(CHAIN, None, today=TODAY)                                # 沒有名單：存著的點數留著
+        self.assertEqual(len(self.closes("xq:I099010")), 3)
+
+    def test_restart_rebuilds_once_with_same_bars(self) -> None:
+        with patch.object(ii, "_fetch_chain_body", return_value=json.dumps(CHAIN)), patch.object(ii, "compute", wraps=ii.compute) as spy:
+            ii.ensure_fresh(background=False)
+            ii._state.update({"built": None, "sigAt": 0.0})                     # 重新啟動＝記憶體裡的狀態沒了
+            ii.ensure_fresh(background=False)
+        self.assertEqual(spy.call_count, 2)
+
+    def fill_days(self, key: str, n: int) -> list[str]:
+        """直接寫 n 個交易日，成交值 1、2、3…（億），收盤 101、102…"""
+        days = [(date(2026, 6, 1) + timedelta(days=i)).isoformat() for i in range(n)]
+        with database.get_connection() as connection:
+            connection.executemany("INSERT INTO industry_index_daily VALUES (?, ?, 1, 1, 1, ?, 1, ?, 1)", [(key, d, 101.0 + i, i + 1.0) for i, d in enumerate(days)])
+        return days
+
+    def test_value20_and_date(self) -> None:
+        days = self.fill_days("node:A100", 70)
+        self.fill_days("node:A200", 4)
+        out = ii.summary_payload(start=False)
+        self.assertEqual(out["fields"], ["date", "close", "prevClose", "value", "value20"])
+        self.assertEqual(out["levels"], {"node:A100": [days[69], 170.0, 169.0, 70.0, 60.5]})       # 51～70 的平均
+        self.assertEqual(out["dates"], days[:9:-1])                                               # 最近 60 個交易日，新到舊
+        self.assertEqual(out["extra"], [{"key": SITE_KEY, "name": "虛構族群", "codes": ["1111", "2222"]}])
+        self.assertEqual(ii.summary_payload(days[29], start=False)["levels"]["node:A100"], [days[29], 130.0, 129.0, 30.0, 20.5])
+        early = ii.summary_payload(days[3], start=False)["levels"]
+        self.assertEqual(early["node:A200"], [days[3], 104.0, 103.0, 4.0, None])                  # 不到 5 天不給
+        fifth = ii.summary_payload(days[4], start=False)["levels"]
+        self.assertEqual(fifth, {"node:A100": [days[4], 105.0, 104.0, 5.0, 3.0]})                 # 指定日期只給那一天有資料的
+        self.assertIsNone(ii.summary_payload(days[0], start=False)["levels"]["node:A100"][2])
+
+    def test_unknown_date_is_empty(self) -> None:
+        days = self.fill_days("node:A100", 6)
+        out = ii.summary_payload("2026-06-30", start=False)
+        self.assertEqual((out["status"], out["levels"], out["date"], out["dates"]), ("empty", {}, "2026-06-30", days[::-1]))
+
+    def test_summary_cache_per_date(self) -> None:
+        days = self.fill_days("node:A100", 20)
+        with patch.object(ii, "_read_levels", wraps=ii._read_levels) as spy:
+            for _ in range(2):
+                ii.summary_payload(start=False)
+                ii.summary_payload(days[10], start=False)
+            self.assertEqual(spy.call_count, 2)
+            for d in days:
+                ii.summary_payload(d, start=False)
+            self.assertEqual(len(ii._state["summary"]), ii.SUMMARY_CACHE_DAYS)
+            ii._state["building"] = True
+            self.assertTrue(ii.summary_payload(days[-1], start=False)["building"])               # 拿快取的時候，重算中也要說實話
 
 
 if __name__ == "__main__":
