@@ -22,6 +22,8 @@ class WatchlistStoreTests(unittest.TestCase):
         self.db_patch = patch.object(database, "DATABASE_PATH", self.db_path)
         self.db_patch.start()
         database.initialize_database()
+        module._pairs.clear()
+        module._pair_fails.clear()
 
     def tearDown(self) -> None:
         self.db_patch.stop()
@@ -105,6 +107,83 @@ class WatchlistStoreTests(unittest.TestCase):
         self.assertEqual((loaded.status_code, loaded.json()["version"]), (200, 1))
         bad_data = client.post("/api/hub/watchlist/save", json={"key": "judy-2026", "data": [], "baseVersion": 1})
         self.assertEqual(bad_data.status_code, 400)
+
+    def test_conds_are_cleaned_and_kept(self) -> None:
+        clean = module.sanitize({"groups": [], "conds": [
+            {"n": " 強勢 ", "side": "b", "c": ["外資買超", "外資買超", "", 5, "投信買超"], "at": 1700000000000.7, "junk": 1},
+            {"n": "強勢", "side": "b", "c": ["別的"]},             # 同一邊同名：留第一組
+            {"n": "強勢", "side": "s", "c": ["外資賣超"], "at": True},   # 空方同名：另外一組
+            {"n": "", "side": "b", "c": ["x"]}, {"n": "沒條件", "side": "b", "c": []}, {"n": "壞的", "c": "x"}, "garbage",
+        ]})
+        self.assertEqual(clean["conds"], [
+            {"n": "強勢", "side": "b", "c": ["外資買超", "投信買超"], "at": 1700000000000},
+            {"n": "強勢", "side": "s", "c": ["外資賣超"]},
+        ])
+        many = module.sanitize({"groups": [], "conds": [{"n": f"n{i}", "side": "b", "c": [f"c{j}" for j in range(12)]} for i in range(70)]})
+        self.assertEqual((len(many["conds"]), len(many["conds"][0]["c"])), (module.MAX_CONDS, module.MAX_COND_NAMES))
+        # 舊版網頁沒帶 conds：不要變成空的（空的＝使用者刪光）；帶空的就照存
+        self.assertNotIn("conds", module.sanitize({"groups": []}))
+        self.assertNotIn("conds", module.sanitize({"groups": [], "conds": None}))
+        self.assertEqual(module.sanitize({"groups": [], "conds": []})["conds"], [])
+        module.save("judy-2026", {"groups": [], "conds": [{"n": "a", "side": "b", "c": ["x"]}]}, 0)
+        self.assertEqual(module.load("judy-2026")["data"]["conds"], [{"n": "a", "side": "b", "c": ["x"]}])
+
+    def test_load_have_returns_same_only_for_the_current_version(self) -> None:
+        self.assertNotIn("same", module.load("judy-2026", 0))            # 雲端還沒有：照舊回版本 0
+        module.save("judy-2026", {"groups": []}, 0)
+        same = module.load("judy-2026", 1)
+        self.assertTrue(same["same"])
+        self.assertEqual(same["version"], 1)
+        self.assertNotIn("data", same)
+        for other in (0, 2, None, "1", True):
+            self.assertIn("data", module.load("judy-2026", other))
+
+    def test_pair_code_gives_the_same_key_for_ten_minutes(self) -> None:
+        made = module.pair_create(" Judy-2026 ", now=1000.0)
+        self.assertRegex(made["code"], r"^[0-9]{6}$")
+        spaced = made["code"][:3] + " " + made["code"][3:]
+        self.assertEqual(module.pair_join(spaced, now=1001.0)["key"], "judy-2026")
+        self.assertEqual(module.pair_join(made["code"], now=1599.0)["key"], "judy-2026")   # 好幾台打同一組
+        with self.assertRaises(module.WatchlistError):
+            module.pair_join(made["code"], now=1600.0)                   # 過期
+        first = module.pair_create("judy-2026", now=2000.0)["code"]
+        second = module.pair_create("judy-2026", now=2001.0)["code"]
+        other = module.pair_create("other-code", now=2002.0)["code"]
+        if first != second:
+            with self.assertRaises(module.WatchlistError):
+                module.pair_join(first, now=2003.0)                      # 同一份清單只留最新的一組
+        self.assertEqual(module.pair_join(other, now=2003.0)["key"], "other-code")         # 別人的互不相干
+        for bad in ("", "12345", "1234567", "abcdef", None):
+            with self.assertRaises(module.WatchlistError):
+                module.pair_join(bad, now=2004.0)
+        with self.assertRaises(module.WatchlistError):
+            module.pair_create("abc", now=2004.0)
+
+    def test_too_many_wrong_codes_stop_pairing(self) -> None:
+        code = module.pair_create("judy-2026", now=1000.0)["code"]
+        wrong = "000000" if code != "000000" else "111111"
+        for _ in range(module.PAIR_MAX_FAILS):
+            with self.assertRaises(module.WatchlistError):
+                module.pair_join(wrong, now=1001.0)
+        with self.assertRaises(module.PairBusy):
+            module.pair_join(code, now=1002.0)                           # 對的也不收
+        with self.assertRaises(module.PairBusy):
+            module.pair_create("judy-2026", now=1002.0)
+        again = module.pair_create("judy-2026", now=1001.0 + module.PAIR_TTL)["code"]     # 10 分鐘後恢復
+        self.assertEqual(module.pair_join(again, now=1002.0 + module.PAIR_TTL)["key"], "judy-2026")
+
+    def test_pair_endpoints(self) -> None:
+        client = TestClient(persistent_app.app)
+        self.assertEqual(client.post("/api/hub/watchlist/pair", json={"key": "abc"}).status_code, 400)
+        made = client.post("/api/hub/watchlist/pair", json={"key": "judy-2026"}).json()
+        joined = client.post("/api/hub/watchlist/join", json={"code": made["code"]})
+        self.assertEqual((joined.status_code, joined.json()["key"]), (200, "judy-2026"))
+        self.assertEqual(client.post("/api/hub/watchlist/join", json={"code": "12"}).status_code, 400)
+        module._pair_fails.extend([module.time.time()] * module.PAIR_MAX_FAILS)
+        self.assertEqual(client.post("/api/hub/watchlist/join", json={"code": made["code"]}).status_code, 429)
+        self.assertEqual(client.post("/api/hub/watchlist/pair", json={"key": "judy-2026"}).status_code, 429)
+        client.post("/api/hub/watchlist/save", json={"key": "judy-2026", "data": {"groups": []}, "baseVersion": 0})
+        self.assertTrue(client.post("/api/hub/watchlist/load", json={"key": "judy-2026", "have": 1}).json()["same"])
 
 
 if __name__ == "__main__":
