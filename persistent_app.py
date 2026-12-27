@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import logging
 import os
 import time
@@ -831,10 +832,22 @@ def get_band_board(date: str | None = Query(None)) -> dict[str, Any]:
 def get_pick_conds(date: str | None = Query(None), tf: str = Query("d", pattern="^[dwm]$")) -> Response:
     """選股頁條件分頁（2026-12-27；pick_conds.py）：均線、K線、指標、萬紫千紅、量、籌碼每一條全市場哪幾檔符合。
     收盤資料到了在背景算一次、存在資料庫，這裡只讀；盤中不重算、不問永豐。codes＝名單範圍（跟 lamp4 一樣），conds＝每一條符合的 codes 索引，
-    none＝算不出來的和原因。date（YYYY-MM-DD）＝要前一、兩個交易日的，不是那幾天回 status none；tf＝d 日線、w 週線、m 月線（只有技術類）。"""
+    none＝算不出來的和原因，quad＝乖離／均線四項每檔亮哪幾項，sig 一樣的幾份 codes 才一樣。date（YYYY-MM-DD）＝要前一、兩個交易日的，不是那幾天回 status none；tf＝d 日線、w 週線、m 月線（只有技術類）。"""
     from pick_conds import body
 
     return Response(content=body(_day_param(date), tf), media_type="application/json")
+
+
+@app.get("/api/hub/pick-ma")
+def get_pick_ma(request: Request, date: str | None = Query(None), tf: str = Query("d", pattern="^[dwm]$")) -> Response:
+    """選股頁均線分頁換參數用的原料（2026-12-27；pick_conds.py）：每檔一列數字——收盤、指數均線、均線和標準差、轉換線、樞紐線的今天和前一根，當天量、20 日均量。
+    跟 /api/hub/pick-conds 同一次算好、壓縮存起來，這裡只讀；同一天的 codes、sig 一樣。date、tf 的用法也一樣。"""
+    from pick_conds import ma_blob
+
+    blob = ma_blob(_day_param(date), tf)
+    if "gzip" in request.headers.get("accept-encoding", ""):
+        return Response(content=blob, media_type="application/json", headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"})
+    return Response(content=gzip.decompress(blob), media_type="application/json")
 
 
 @app.get("/api/hub/pick-conds/status")

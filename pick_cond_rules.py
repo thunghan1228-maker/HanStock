@@ -4,7 +4,8 @@
   - 每一條都有多空兩邊，規則反過來；回傳用兩個位元記：1＝多方成立、2＝空方成立、3＝兩邊都放（不分多空的）、0＝都沒有。
   - 前面的 K 棒不夠算＝None（need 那個數字），不是「不成立」。
   - 價格用還原價。還原價是乘出來的小數，相差不到十億分之一當成一樣（EPS），「站上」「大於」不會被小數尾巴騙到。
-  - 天燈那五條直接用 lamp4.py 的函式；九尾狐、萬紫千紅照網頁 client_body.html 的 subpFoxCalc、chartKitCompute 翻過來（tests 裡有拿 JS 算好的答案）。
+  - 天燈那五條直接用 lamp4.py 的函式；九尾狐、大龍門、萬紫千紅照網頁 client_body.html 的 subpFoxCalc、kitGateCalc、chartKitCompute 翻過來（tests 裡有拿 JS 算好的答案）。
+  - 均線分頁換參數用的原料（ma_row）也在這裡算：每檔一列數字，網頁自己照下拉選的天數比大小。
 這些只是名單，不是買賣訊號。
 """
 
@@ -24,6 +25,11 @@ FOX_LENS = (20, 50, 100)
 SQUEEZE_DAYS, SQUEEZE_PART = 120, 0.2
 BOOM_DAYS, BOOM_TIMES = 20, 2.0
 FLIP_LOOKBACK, FLIP_RECENT = 60, 10
+GATE_LENS, GATE_TIMES, GATE_EMA = (50, 120, 240), 1.5, 5      # 大龍門，跟網頁的 KIT_GATE 一樣
+OPEN_TIMES = 3                     # 黃布林、三布林、均線助漲：看 3 倍標準差的上下軌有沒有張開
+CLOUD = (9, 26, 52)                # 一目均衡表：轉換線、樞紐線、第二條雲帶
+QUAD_BITS = ("黃布林", "九尾狐", "二線貼合", "均線助漲（近似）")      # 乖離／均線四項，依序是 1、2、4、8
+ROW_EMAS, ROW_BANDS = (5, 10, 20, 50, 60, 120, 240), (20, 50, 60, 120, 240)
 
 
 def gt(a: float, b: float) -> bool:
@@ -32,6 +38,10 @@ def gt(a: float, b: float) -> bool:
 
 def ge(a: float, b: float) -> bool:
     return a - b >= -EPS * abs(b)
+
+
+def same(a: float, b: float) -> bool:
+    return ge(a, b) and ge(b, a)
 
 
 def both(ok: bool) -> int:
@@ -49,7 +59,7 @@ def side(s: int) -> int:
 class Series:
     """一檔的 K 棒（舊到新）。指標都是「只看前面」的，第 i 根的值不會被後面的 K 棒影響，所以前一天、前兩天直接看前面那一根就好；用到才算、算過就記著。"""
 
-    __slots__ = ("O", "H", "L", "C", "V", "n", "_memo")
+    __slots__ = ("O", "H", "L", "C", "V", "n", "_memo", "_longer", "_skip")
 
     def __init__(self, o: Sequence[float], h: Sequence[float], l: Sequence[float], c: Sequence[float], v: Sequence[float]) -> None:  # noqa: E741
         self.O, self.C = list(o), list(c)
@@ -58,10 +68,20 @@ class Series:
         self.V = [x if x and x > 0 else 0 for x in v]
         self.n = len(self.C)
         self._memo: dict[Any, Any] = {}
+        self._longer, self._skip = self, 0
 
     @classmethod
     def of(cls, bars: Sequence[dict[str, Any]]) -> "Series":
         return cls([b["open"] for b in bars], [b["high"] for b in bars], [b["low"] for b in bars], [b["close"] for b in bars], [b["volume"] for b in bars])
+
+    def tail(self, size: int) -> "Series":
+        """只留最近 size 根。九尾狐的 ADX 要從資料最前面開始累加（起頭不一樣，要兩三百根以後才會一樣），照舊用整段的。"""
+        cut = self.n - size
+        if cut <= 0:
+            return self
+        out = Series(self.O[cut:], self.H[cut:], self.L[cut:], self.C[cut:], self.V[cut:])
+        out._longer, out._skip = self, cut
+        return out
 
     def _once(self, key: Any, build: Callable[[], Any]) -> Any:
         hit = self._memo.get(key)
@@ -91,16 +111,91 @@ class Series:
             hit = self._memo[key] = math.dist(self.C[i - n + 1:i + 1], (self.ma(n, i),) * n) / math.sqrt(n)
         return hit
 
-    def widening(self, n: int, i: int) -> bool:
-        """n 根布林（2 倍標準差）張開：上軌比前一根高，而且下軌比前一根低。"""
-        m, p, s, q = self.ma(n, i), self.ma(n, i - 1), 2 * self.sd(n, i), 2 * self.sd(n, i - 1)
+    def ema(self, n: int) -> list[float]:
+        """n 根指數均線（從第一根收盤開始），跟網頁 kitGateCalc 裡的寫法一樣。"""
+        a = 2 / (n + 1)
+        return self._once(("ema", n), lambda: list(accumulate(self.C, lambda e, c: e + (c - e) * a)))
+
+    def widening(self, n: int, i: int, times: float = 2) -> bool:
+        """n 根布林（times 倍標準差）張開：上軌比前一根高，而且下軌比前一根低。"""
+        m, p, s, q = self.ma(n, i), self.ma(n, i - 1), times * self.sd(n, i), times * self.sd(n, i - 1)
         return gt(m + s, p + q) and gt(p - q, m - s)
 
-    def bands_open(self, lens: Sequence[int], i: int) -> int:
-        """這幾組布林同時張開：收盤在每一條中軌上＝1、都在下面＝−1、其他＝0。"""
-        c = self.C[i]
-        s = 1 if all(gt(c, self.ma(n, i)) for n in lens) else -1 if all(gt(self.ma(n, i), c) for n in lens) else 0
-        return s if s and all(self.widening(n, i) for n in lens) else 0
+    def beyond(self, x: float, n: int, times: float, i: int) -> int:
+        """x 在 n 根布林 times 倍標準差的上軌上面（含剛好）＝1、下軌下面＝−1、中間＝0；收盤都一樣、上下軌黏在一起＝0。"""
+        m, s = self.ma(n, i), times * self.sd(n, i)
+        return 0 if s <= EPS * m else 1 if ge(x, m + s) else -1 if ge(m - s, x) else 0
+
+    def bands_open(self, i: int) -> int:
+        """20 根布林張開：收盤在中軌上＝1、在下面＝−1、其他＝0。"""
+        c, m = self.C[i], self.ma(20, i)
+        s = 1 if gt(c, m) else -1 if gt(m, c) else 0
+        return s if s and self.widening(20, i) else 0
+
+    def yellow(self, i: int) -> int:
+        """黃布林：3 根指數均線在 50 根布林 2 倍標準差的外面，而且 50 根的通道張開。"""
+        return self._mark("yellow", i, lambda: self.beyond(self.ema(3)[i], 50, 2, i) if self.widening(50, i, OPEN_TIMES) else 0)
+
+    def three(self, i: int) -> int:
+        """三布林：黃布林成立，而且 120 根、240 根的通道也都張開。"""
+        return self._mark("three", i, lambda: self.yellow(i) if self.yellow(i) and all(self.widening(n, i, OPEN_TIMES) for n in (120, 240)) else 0)
+
+    def rising(self, i: int) -> int:
+        """均線助漲（近似）：20 根的通道張開，而且 3 根指數均線在 20 根布林 1 倍標準差的外面。空方＝助跌。"""
+        return self._mark("rising", i, lambda: self.beyond(self.ema(3)[i], 20, 1, i) if self.widening(20, i, OPEN_TIMES) else 0)
+
+    def _mark(self, name: str, i: int, build: Callable[[], int]) -> int:
+        return self._once((name, i), build)
+
+    def gate(self) -> list[int]:
+        """每一根的大龍門（多方 1、空方 −1）：照網頁 kitGateCalc 一步一步翻（先減掉第一根收盤再加總，連小數尾巴都一樣）。
+        5 根指數均線和收盤在 50 根布林 1.5 倍標準差外面，收盤也在 120、240 根的 1.5 倍外面；前面不滿 240 根＝0。"""
+        def build() -> list[int]:
+            C, out, first = self.C, [0] * self.n, GATE_LENS[-1] - 1
+            if self.n <= first:
+                return out
+            base, short, bands = C[0], self.ema(GATE_EMA), []
+            for n in GATE_LENS:
+                a = b = 0.0
+                band = []
+                for i, c in enumerate(C):
+                    x = c - base
+                    a += x
+                    b += x * x
+                    if i >= n:
+                        o = C[i - n] - base
+                        a -= o
+                        b -= o * o
+                    if i >= first:
+                        m = a / n
+                        s = GATE_TIMES * math.sqrt(max(0.0, b / n - m * m))
+                        band.append((base + m + s, base + m - s))
+                bands.append(band)
+            for i, rows in enumerate(zip(*bands), first):
+                c, e, (top, bottom) = C[i], short[i], rows[0]
+                if top > bottom:
+                    out[i] = 1 if e >= top and all(c >= r[0] for r in rows) else -1 if e <= bottom and all(c <= r[1] for r in rows) else 0
+            return out
+        return self._once("gate", build)
+
+    # -------------------------------------------------------------- 一目均衡表
+
+    def mid(self, n: int, i: int) -> float:
+        """最近 n 根的（最高＋最低）÷ 2：9＝轉換線、26＝樞紐線、52＝第二條雲帶（不往前移）。"""
+        return self._once(("mid", n, i), lambda: (max(self.H[i - n + 1:i + 1]) + min(self.L[i - n + 1:i + 1])) / 2)
+
+    def cloud(self, i: int) -> int:
+        """2 雲帶一起往上彎＝1、一起往下彎＝−1：第一條＝（轉換線＋樞紐線）÷ 2，第二條＝52 根中間值，都跟前一根比。"""
+        def build() -> int:
+            t, k, b = CLOUD
+            now, before = [(self.mid(t, j) + self.mid(k, j), self.mid(b, j)) for j in (i, i - 1)]
+            return 1 if all(map(gt, now, before)) else -1 if all(map(gt, before, now)) else 0
+        return self._mark("cloud", i, build)
+
+    def touch(self, i: int) -> int:
+        """二線貼合：2 雲帶一起彎，而且樞紐線貼在 52 根中間值上、或轉換線貼在樞紐線上（一樣高）。"""
+        t, k, b = (self.mid(n, i) for n in CLOUD)
+        return self.cloud(i) if same(k, b) or same(t, k) else 0
 
     def squeezed(self, i: int) -> bool:
         """帶寬（標準差 ÷ 中軌）排在最近 120 根（含這根）最窄的 20%。"""
@@ -204,6 +299,8 @@ class Series:
 
     def fox(self, i: int) -> int:
         """九尾狐：20、50、100 三組 DMI 在同一邊，而且三條 ADX 都比前一根高（網頁副圖的 rows[3]）。"""
+        if self._longer is not self:
+            return self._longer.fox(i + self._skip)
         groups = [self.dmi(n) for n in FOX_LENS]
         d = [x[0][i] for x in groups]
         if None in d or any(x[1][i - 1] is None for x in groups):
@@ -218,8 +315,28 @@ class Series:
 
     def lamp(self, i: int) -> dict[str, Any]:
         """第 i 根當成最後一根：{n, prev, run, c5}，跟 /api/hub/lamp4 的欄位一樣。"""
-        cnt = self._once("lamp", lambda: [lamp4._count(x) for x in self.reach()])
-        return self._once(("lamp", i), lambda: lamp4._tail(cnt[:i + 1]))
+        return self._once(("lamp", i), lambda: lamp4._tail(self.lights()[:i + 1]))
+
+    def lights(self) -> list[int]:
+        """每一根亮幾盞（＋天燈、−地燈）。"""
+        return self._once("lights", lambda: [lamp4._count(x) for x in self.reach()])
+
+    def first_four(self, i: int) -> int:
+        """首次 4 天燈＝1、首次 4 地燈＝−1。"""
+        s = self.lamp(i)
+        return (1 if s["n"] > 0 else -1) if lamp4.is_first(s) else 0
+
+    def lit_run(self, i: int) -> int:
+        """到第 i 根為止連續幾根都亮同一邊的燈（正＝天燈、負＝地燈，幾盞都算）；翻到這一邊的那一根（上一次亮的是另一邊、或前面都沒亮過）不算。"""
+        cnt = self.lights()
+        s = 1 if cnt[i] > 0 else -1 if cnt[i] < 0 else 0
+        if not s:
+            return 0
+        j = i
+        while j >= 0 and cnt[j] * s > 0:
+            j -= 1
+        before = next((x for x in reversed(cnt[:j + 1]) if x), 0)
+        return s * (i - j - (before * s <= 0))
 
     def stair(self, i: int) -> int:
         """四樓梯：13／21／34／55 四組最近一次亮的都是天燈＝1、都是地燈＝−1、其他＝0。"""
@@ -284,7 +401,8 @@ class Series:
 
 Rule = Callable[[Series, int], int]
 RULES: list[tuple[str, int, Rule]] = []        # (名字, 至少要幾根, 怎麼算)
-TECH_PREFIXES = ("ma_", "bias", "k_", "hi", "near240", "up3", "up5", "limit", "kd_", "rsi_", "macd_", "dmi_", "bb_", "bl", "fox", "lamp", "pw_")
+TECH_PREFIXES = ("ma_", "bias", "k_", "hi", "near240", "up3", "up5", "limit", "kd_", "rsi_", "macd_", "dmi_", "bb_", "bl", "yb_", "yy_", "fish_", "gate_", "fox",
+                 "cloud2_", "conv_", "lamp", "purple", "stair4_", "quad", "pw_")
 
 
 def rule(key: str, need: int) -> Callable[[Rule], Rule]:
@@ -295,7 +413,7 @@ def rule(key: str, need: int) -> Callable[[Rule], Rule]:
 
 
 def on_long_tf(key: str) -> bool:
-    """週線、月線也有的：均線、K線、指標、天燈、萬紫千紅（網頁那幾頁有日／週／月可以切）。"""
+    """週線、月線也有的：均線、K線、指標、天燈、大龍門、一目、萬紫千紅（網頁那幾頁有日／週／月可以切）。"""
     return key.startswith(TECH_PREFIXES)
 
 
@@ -307,6 +425,36 @@ def _cross(a0: float, b0: float, a1: float, b1: float) -> int:
 def _cross_zero(x0: float, x1: float, scale: float) -> int:
     e = EPS * scale
     return pair(x0 <= e and x1 > e, x0 >= -e and x1 < -e)
+
+
+State = Callable[[int], int]          # 第幾根 → 多方 1、空方 −1、都不是 0
+
+
+def _new(state: State, i: int) -> int:
+    """剛剛：這一根成立、前一根不是（同一邊的）。"""
+    s = state(i)
+    return side(s) if s and state(i - 1) != s else 0
+
+
+def _age(state: State, i: int, most: int) -> int:
+    """到這一根連續成立幾根（正＝多方、負＝空方），數到 most 根為止；這一根沒有＝0。"""
+    s, age = state(i), 1
+    while s and age < most and state(i - age) == s:
+        age += 1
+    return s * age
+
+
+def _new3(state: State, i: int) -> int:
+    """剛剛（3 根內）：還成立著，而且是最近 3 根（含這根）裡才開始的。"""
+    age = _age(state, i, 4)
+    return side(age) if abs(age) <= 3 else 0
+
+
+def _gone(state: State, i: int, span: int) -> int:
+    """剛剛消失：最近 span 根裡有一根，前一根還在、那一根不在了，到這一根也沒有再出現。空方的消失＝多方這邊的條件，多方的消失＝空方那邊的。"""
+    def left(s: int) -> bool:
+        return state(i) != s and any(state(j - 1) == s != state(j) for j in range(i - span + 1, i + 1))
+    return pair(left(-1), left(1))
 
 
 # 均線
@@ -574,53 +722,98 @@ def _bb_go(t: Series, i: int) -> int:
     return out if out and t.squeezed(i - 1) else 0
 
 
-rule("bl_open", 21)(lambda t, i: side(t.bands_open((20,), i)))
-rule("bl3_open", 241)(lambda t, i: side(t.bands_open((20, 60, 240), i)))
+rule("bl_open", 21)(lambda t, i: side(t.bands_open(i)))
+rule("yb_on", 51)(lambda t, i: side(t.yellow(i)))                       # 黃布林
+rule("yb_new", 52)(lambda t, i: _new(t.yellow, i))
+rule("bl3_open", 241)(lambda t, i: side(t.three(i)))                    # 三布林
+rule("bl3_new", 242)(lambda t, i: _new(t.three, i))
+rule("bl3_new3", 244)(lambda t, i: _new3(t.three, i))
+rule("yy_on", 50)(lambda t, i: side(t.beyond(t.ema(3)[i], 50, 3, i)))   # 黃妖：3 根指數均線在 50 根布林 3 倍標準差外面
 
 
-def _bl3_age(t: Series, i: int, most: int) -> int:
-    """三布林開花已經連續幾根（正＝多方、負＝空方），數到 most 根為止；今天沒有＝0。"""
-    s = t.bands_open((20, 60, 240), i)
-    age = 1
-    while s and age < most and t.bands_open((20, 60, 240), i - age) == s:
-        age += 1
-    return s * age
+@rule("fish_on", 120)
+def _fish_on(t: Series, i: int) -> int:
+    """魚魚：收盤在 50 根、120 根布林 3 倍標準差的外面。"""
+    s = t.beyond(t.C[i], 50, 3, i)
+    return side(s) if s and t.beyond(t.C[i], 120, 3, i) == s else 0
 
 
-rule("bl3_new", 242)(lambda t, i: side({1: 1, -1: -1}.get(_bl3_age(t, i, 2), 0)))
+rule("gate_on", 240)(lambda t, i: side(t.gate()[i]))                    # 大龍門
+rule("gate_new", 241)(lambda t, i: _new(t.gate().__getitem__, i))
+rule("gate_new3", 243)(lambda t, i: _new3(t.gate().__getitem__, i))
+rule("gate_gone", 241)(lambda t, i: _gone(t.gate().__getitem__, i, 1))
+rule("gate_gone3", 243)(lambda t, i: _gone(t.gate().__getitem__, i, 3))
 
 
-@rule("bl3_new3", 244)
-def _bl3_new3(t: Series, i: int) -> int:
-    age = _bl3_age(t, i, 4)
-    return side(age) if abs(age) <= 3 else 0
+def _gate_lamp(t: Series, i: int, apart: int) -> int:
+    """首 4 天燈接大龍門：大龍門開始的那一根和首次 4 天燈的那一根相差 apart 根以內，誰先都可以；晚的那一個就是今天（今天才湊齊），大龍門今天還在。"""
+    gate = t.gate()
+    s, age = gate[i], abs(_age(gate.__getitem__, i, apart + 2))
+    if not s or age > apart + 1:
+        return 0
+    days = range(i - apart, i + 1) if age == 1 else (i,)
+    return side(s) if any(t.first_four(j) == s for j in days) else 0
 
+
+rule("gate_lamp", 241)(lambda t, i: _gate_lamp(t, i, 0))
+rule("gate_lamp3", 244)(lambda t, i: _gate_lamp(t, i, 3))
 
 rule("fox", 102)(lambda t, i: side(t.fox(i)))
+rule("fox_new", 103)(lambda t, i: _new(t.fox, i))
+rule("fox_bl", 102)(lambda t, i: side(t.fox(i)) & side(t.yellow(i)))    # 九尾狐＋黃布林
+rule("fox_or_bl", 51)(lambda t, i: side(t.fox(i)) | side(t.yellow(i)))
 
 
-@rule("fox_new", 103)
-def _fox_new(t: Series, i: int) -> int:
-    s = t.fox(i)
-    return side(s) if s and t.fox(i - 1) != s else 0
+# 一目均衡表
+
+rule("cloud2_on", 53)(lambda t, i: side(t.cloud(i)))
+rule("cloud2_new", 54)(lambda t, i: _new(t.cloud, i))
+rule("cloud2_touch", 53)(lambda t, i: side(t.touch(i)))
 
 
-rule("fox_bl", 102)(lambda t, i: side(t.fox(i)) & side(t.bands_open((20,), i)))
-rule("fox_or_bl", 21)(lambda t, i: side(t.fox(i)) | side(t.bands_open((20,), i)))
+@rule("conv_on", 26)
+def _conv_on(t: Series, i: int) -> int:
+    a, b = t.mid(9, i), t.mid(26, i)
+    return pair(gt(a, b), gt(b, a))
+
+
+rule("conv_new", 27)(lambda t, i: _cross(t.mid(9, i - 1), t.mid(26, i - 1), t.mid(9, i), t.mid(26, i)))
+
+
+# 乖離／均線四項
+
+QUAD = ((1, 51, Series.yellow), (2, 102, Series.fox), (4, 53, Series.touch), (8, 21, Series.rising))      # 依序是 QUAD_BITS 那四項：(記號, 至少要幾根, 怎麼算)
+
+
+def quad(t: Series, i: int) -> tuple[int, int]:
+    """四項裡亮哪幾項：(多方, 空方)，照 QUAD_BITS 的順序加 1、2、4、8；K 棒不夠的那一項當沒亮。"""
+    def build() -> tuple[int, int]:
+        marks = [(bit, fn(t, i)) for bit, need, fn in QUAD if i + 1 >= need]
+        return sum(bit for bit, s in marks if s > 0), sum(bit for bit, s in marks if s < 0)
+    return t._once(("quad", i), build)
+
+
+def _quad_rule(least: int, need: int) -> None:
+    rule(f"quad{least}", need)(lambda t, i: pair(*(bits.bit_count() >= least for bits in quad(t, i))))
+
+
+for _least, _need in ((2, 51), (3, 53), (4, 102)):      # K 棒要夠算出那麼多項
+    _quad_rule(_least, _need)
 
 
 # 天燈
 
 @rule("lamp_first", 56)
 def _lamp_first(t: Series, i: int) -> int:
-    s = t.lamp(i)
-    return side(s["n"]) if lamp4.is_first(s) else 0
+    return side(t.first_four(i))
 
 
 rule("lamp4", 56)(lambda t, i: side(t.lamp(i)["n"]) if abs(t.lamp(i)["n"]) == FULL else 0)
 rule("lamp4_run", 59)(lambda t, i: side(t.lamp(i)["n"]) if t.lamp(i)["run"] >= 4 else 0)
 rule("lamp4_dense", 58)(lambda t, i: pair(t.lamp(i)["c5"].count(FULL) >= 3, t.lamp(i)["c5"].count(-FULL) >= 3))
-rule("lamp_stair", 56)(lambda t, i: side(t.stair(i)))
+rule("lamp_stair", 56)(lambda t, i: side(t.stair(i)))                   # 4 樓梯呈多：四組方向一致
+rule("stair4_new", 57)(lambda t, i: _new(t.stair, i))
+rule("purple", 18)(lambda t, i: side(t.lit_run(i)) if abs(t.lit_run(i)) >= 4 else 0)      # 連續 4 根以上都亮燈（幾盞都算、翻過來的那一根不算）
 
 
 # 萬紫千紅
@@ -698,3 +891,23 @@ def evaluate(t: Series, i: int) -> list[int | None]:
     """第 i 根每一條的結果，順序跟 RULES 一樣。"""
     have = i + 1
     return [fn(t, i) if have >= need else None for _key, need, fn in RULES]
+
+
+# ------------------------------------------------------------------ 均線分頁換參數用的原料
+
+ROW_FIELDS = ["c", "c1", *(f"e{n}{x}" for n in ROW_EMAS for x in ("", "_1")), *(f"{k}{n}{x}" for n in ROW_BANDS for k in "ms" for x in ("", "_1")),
+              "t9", "t9_1", "k26", "k26_1"]
+
+
+def ma_row(t: Series, i: int) -> list[float | None]:
+    """第 i 根的原料，順序跟 ROW_FIELDS 一樣（_1＝前一根）；K 棒不夠的放 None。"""
+    def pairs(need: int, value: Callable[[int], float]) -> list[float | None]:
+        return [value(j) if j + 1 >= need else None for j in (i, i - 1)]
+    out = pairs(1, t.C.__getitem__)
+    for n in ROW_EMAS:
+        out += pairs(n, t.ema(n).__getitem__) if i + 1 >= n else (None, None)
+    for n in ROW_BANDS:
+        out += pairs(n, lambda j, n=n: t.ma(n, j)) + pairs(n, lambda j, n=n: t.sd(n, j))
+    for n in CLOUD[:2]:
+        out += pairs(n, lambda j, n=n: t.mid(n, j))
+    return out

@@ -1,7 +1,9 @@
 """選股頁條件分頁的後端名單（pick_conds.py、pick_cond_chips.py）：全市場跑一遍、存起來、回給網頁；籌碼每一條多空兩邊、門檻、缺資料寫原因；
-天燈跟 /api/hub/lamp4 同一天的名單一樣；週線、月線跟網頁合成的一樣；盤中不算、重新啟動直接讀。技術規則一條一條的在 test_pick_cond_rules.py。"""
+天燈跟 /api/hub/lamp4 同一天的名單一樣；週線、月線跟網頁合成的一樣；盤中不算、重新啟動直接讀；
+換參數的原料（/api/hub/pick-ma）跟條件名單是同一批股票、同一個 sig。技術規則一條一條的在 test_pick_cond_rules.py。"""
 from __future__ import annotations
 
+import gzip
 import json
 import tempfile
 import unittest
@@ -67,7 +69,7 @@ class MarketTests(DbCase):
     def _market(self):
         rows = []
         for k in range(24):
-            rows += _bars(f"{9101 + k}", noise(k, 400 if k % 4 else 130), end=DAY)
+            rows += _bars(f"{9101 + k}", noise(k, 480 if k == 5 else 400 if k % 4 else 130), end=DAY)
         rows += _bars("0050", noise(3, 100), end=DAY) + _bars("91011", noise(4, 100), end=DAY)            # ETF、權證不列
         rows += _bars("9301", noise(5, 100), end=WEEKDAYS[1]) + _bars("9302", noise(6, 100), end=WEEKDAYS[2])      # 最新那天沒成交
         rows += _bars("9303", noise(7, 100), end="2026-11-30")                                             # 很久沒成交
@@ -120,7 +122,7 @@ class MarketTests(DbCase):
                 for code in ("9101", "9106"):
                     bars = [b for b in adjust_daily_bar_dicts(code, load_daily_bars(code, limit=780))[0] if str(b["ts"])[:10] <= day]
                     if frame == "d":
-                        t = rules.Series.of(bars[-(365 - back):])
+                        t = rules.Series.of(bars).tail(365 - back)                     # 天燈那些只看最近 365 根，九尾狐看整段
                     else:
                         marks = pc._period_keys([str(b["ts"])[:10] for b in bars])
                         t = pc._Long(rules.Series.of(bars), [marks[str(b["ts"])[:10]][frame == "m"] for b in bars]).upto(len(bars) - 1)
@@ -129,6 +131,64 @@ class MarketTests(DbCase):
                         for bit, suffix in ((1, "u"), (2, "d")):
                             hits = out["conds"].get(f"{key}_{suffix}")
                             self.assertEqual(at in (hits or []), bool((mark or 0) & bit) and hits is not None, (day, frame, code, key))
+                    self.assertEqual(tuple(dict(out["quad"][s]).get(at, 0) for s in "ud"), rules.quad(t, t.n - 1), (day, frame, code))
+
+    def test_quad_dots_are_the_quad_lists(self):
+        """quad 每檔亮哪幾項，跟 quad2、quad3、quad4 的名單、單獨那幾條的名單對得起來。"""
+        self._market()
+        self._run()
+        lit = 0
+        for day in WEEKDAYS[:3]:
+            out = pc.payload(day)
+            self.assertEqual(out["quad"]["bits"], ["黃布林", "九尾狐", "二線貼合", "均線助漲（近似）"])
+            for s in "ud":
+                dots = out["quad"][s]
+                self.assertTrue(all(0 < bits < 16 for _i, bits in dots) and [i for i, _b in dots] == sorted({i for i, _b in dots}))
+                for least in (2, 3, 4):
+                    self.assertEqual([i for i, bits in dots if bits.bit_count() >= least], out["conds"][f"quad{least}_{s}"], (day, s, least))
+                for bit, key in ((1, "yb_on"), (2, "fox"), (4, "cloud2_touch")):
+                    self.assertEqual([i for i, bits in dots if bits & bit], out["conds"][f"{key}_{s}"], (day, s, key))
+                lit += len(dots)
+        self.assertGreater(lit, 20)
+
+    def test_raw_numbers_go_with_the_list(self):
+        """/api/hub/pick-ma：每一檔一列、順序跟 codes 一樣；日週月的 codes、sig 跟 pick-conds 都一樣；數字＝單獨拿那檔的還原日K 算的。"""
+        from daily_bars_store import adjust_daily_bar_dicts, load_daily_bars
+
+        self._market()
+        fv._save(DAY, [], {"refMismatch": {"9103": {"ref": 1.0}}})                     # 還原價不對的那檔：兩邊都不列
+        self._run()
+        sigs = set()
+        for day in WEEKDAYS[:3]:
+            outs = {f: pc.payload(day, f) for f in pc.FRAMES}
+            raws = {f: json.loads(gzip.decompress(pc.ma_blob(day, f))) for f in pc.FRAMES}
+            self.assertEqual(len({(x["sig"], tuple(x["codes"])) for x in (*outs.values(), *raws.values())}), 1)
+            self.assertEqual("9103" in outs["d"]["codes"], day != DAY)
+            sigs.add(outs["d"]["sig"])
+            for frame, raw in raws.items():
+                self.assertEqual({k: raw[k] for k in ("status", "v", "date", "tf", "complete")}, {"status": "ok", "v": 1, "date": day, "tf": frame, "complete": outs[frame]["complete"]})
+                self.assertEqual((raw["fields"], {len(r) for r in raw["rows"]}, len(raw["rows"])), (pc.MA_FIELDS, {42}, len(raw["codes"])))
+                for code in ("9101", "9102", "9106"):
+                    bars = [b for b in adjust_daily_bar_dicts(code, load_daily_bars(code, limit=780))[0] if str(b["ts"])[:10] <= day]
+                    t = rules.Series.of(bars)
+                    volumes = [t.V[-1], sum(t.V[-20:]) / 20]
+                    if frame != "d":
+                        marks = pc._period_keys([str(b["ts"])[:10] for b in bars])
+                        t = pc._Long(t, [marks[str(b["ts"])[:10]][frame == "m"] for b in bars]).upto(len(bars) - 1)
+                    want = [None if x is None else float(f"{x:.6g}") for x in (*rules.ma_row(t, t.n - 1), *volumes)]
+                    self.assertEqual(raw["rows"][raw["codes"].index(code)], want, (day, frame, code))
+        self.assertEqual(len(sigs), 3)
+
+    def test_raw_numbers_give_the_same_answer_as_the_conditions(self):
+        """網頁拿原料自己比出來的，跟後端算好的同一條一樣（6 位有效數字夠用）。"""
+        self._market()
+        self._run()
+        for frame in ("d", "w"):
+            out, raw = pc.payload(None, frame), json.loads(gzip.decompress(pc.ma_blob(None, frame)))
+            rows = [dict(zip(raw["fields"], r)) for r in raw["rows"]]
+            for key, test in (("conv_on_u", lambda r: r["k26"] is not None and r["t9"] > r["k26"]), ("conv_on_d", lambda r: r["k26"] is not None and r["t9"] < r["k26"]),
+                              ("ma_on20_u", lambda r: r["m20"] is not None and r["c"] > r["m20"]), ("ma_slope20_d", lambda r: r["m20_1"] is not None and r["m20"] < r["m20_1"])):
+                self.assertEqual([i for i, r in enumerate(rows) if test(r)], out["conds"][key], (frame, key))
 
     def test_week_and_month_bars_are_the_ones_on_the_chart(self):
         s, marks = rules.Series(*zip(*JS["bars"])), pc._period_keys(JS["days"])
@@ -516,7 +576,7 @@ class ServiceTests(DbCase):
 
     def test_old_days_are_pruned(self):
         for i, day in enumerate(WEEKDAYS[:9]):
-            pc._save(day, "d", str(i), {})
+            pc._save(day, str(i), {"d": {}, "ma_d": b"{}"})
         pc.prune()
         self.assertEqual(sorted(pc._versions(), reverse=True), WEEKDAYS[:pc.KEEP_DAYS])
 
@@ -538,8 +598,69 @@ class ServiceTests(DbCase):
         with patch.dict("os.environ", {"HANSTOCK_PICK_CONDS_ENABLED": "false"}):
             self.assertEqual(client.get("/api/hub/pick-conds").json()["status"], "off")
         status = client.get("/api/hub/pick-conds/status").json()
-        self.assertEqual((status["status"], status["latest"]["codes"], sorted(status["days"][DAY])), ("ok", 10, ["c", "d", "m", "w"]))
+        self.assertEqual((status["status"], status["latest"]["codes"], sorted(status["days"][DAY])),
+                         ("ok", 10, ["c", "d", "m", "ma_d", "ma_m", "ma_w", "w"]))
         self.assertIn("fi_3_u", status["latest"]["none"])
+
+    def test_raw_endpoint(self):
+        client = TestClient(persistent_app.app)
+        waiting = client.get("/api/hub/pick-ma").json()
+        self.assertEqual((waiting["status"], waiting["date"], waiting["codes"], waiting["rows"], waiting["fields"]), ("warming", None, [], [], pc.MA_FIELDS))
+        self._bars_in(days=70)
+        self._run()
+        with patch.object(pc, "build_day", side_effect=AssertionError("只讀，不重算")):
+            for headers in ({"accept-encoding": "gzip"}, {"accept-encoding": "identity"}):      # 存著的就是壓好的：能收 gzip 的直接給，不能的才解開
+                got = client.get("/api/hub/pick-ma?tf=d", headers=headers)
+                self.assertEqual((got.status_code, got.headers["content-type"], got.headers.get("content-encoding")),
+                                 (200, "application/json", "gzip" if headers["accept-encoding"] == "gzip" else None))
+                body = got.json()
+                self.assertEqual((body["date"], body["sig"], body["codes"]), (DAY, pc.payload()["sig"], [f"{9101 + k}" for k in range(10)]))
+                row = dict(zip(body["fields"], body["rows"][0]))
+                self.assertEqual({k: row[k] for k in ("c", "c1", "e5", "m20", "s20", "t9", "k26", "v20", "m120", "s240_1", "e240")},
+                                 {"c": 100, "c1": 100, "e5": 100, "m20": 100, "s20": 0, "t9": 100, "k26": 100, "v20": row["v"], "m120": None, "s240_1": None, "e240": None})
+        self.assertEqual(client.get(f"/api/hub/pick-ma?date={WEEKDAYS[2]}&tf=w").json()["date"], WEEKDAYS[2])
+        self.assertEqual(client.get(f"/api/hub/pick-ma?date={WEEKDAYS[3]}").json()["status"], "none")
+        for bad in ("date=2026-13-01", "tf=x"):
+            self.assertEqual(client.get("/api/hub/pick-ma?" + bad).status_code, 422, bad)
+        with patch.dict("os.environ", {"HANSTOCK_PICK_CONDS_ENABLED": "false"}):
+            self.assertEqual(client.get("/api/hub/pick-ma").json()["status"], "off")
+
+    def test_a_day_is_replaced_all_at_once(self):
+        """存到一半壞掉：整天還是舊的那一份，不會日線是新的、週線是舊的。"""
+        self._bars_in()
+        self._run()
+        before, sig = pc._versions()[DAY], pc.payload()["sig"]
+        _insert(_bars("9111", _flat(30), end=DAY))
+        real = pc.build_day
+
+        def broken(*a, **k):
+            return {day: {**parts, "ma_m": object()} for day, parts in real(*a, **k).items()}
+        with patch.object(pc, "build_day", side_effect=broken):
+            self._run()
+        self.assertIsNotNone(pc._state["lastError"])
+        self.assertEqual({k: v for k, v in pc._versions()[DAY].items() if k != "c"}, {k: v for k, v in before.items() if k != "c"})
+        self.assertEqual((pc.payload()["sig"], pc.payload(None, "w")["sig"]), (sig, sig))
+        self._run()
+        out = [pc.payload(None, f) for f in pc.FRAMES] + [json.loads(gzip.decompress(pc.ma_blob(None, f))) for f in pc.FRAMES]
+        self.assertEqual({(x["sig"] != sig, len(x["codes"]), x["sig"] == out[0]["sig"]) for x in out}, {(True, 11, True)})
+
+    def test_a_day_from_before_the_rules_changed(self):
+        """部署完、還沒重算好的那幾分鐘：舊的照樣給，新加的條件說還沒有，原料說還在算。"""
+        self._bars_in()
+        self._run()
+        old = pc._read(DAY, "d")
+        for name in ("gate_on_u", "gate_on_d"):
+            old["conds"].pop(name, None)
+            old["none"].pop(name, None)
+        old = {k: v for k, v in old.items() if k not in ("sig", "quad")}
+        with get_connection() as connection:
+            connection.execute("DELETE FROM pick_conds_daily")
+        pc._save(DAY, "1|x", {"d": old})
+        out = pc.payload()
+        self.assertEqual((out["status"], out["sig"], out["quad"]["u"], out["none"]["gate_on_u"]), ("ok", None, [], "這一天是規則更新前算的，還沒有這一條"))
+        self.assertEqual(json.loads(gzip.decompress(pc.ma_blob(DAY)))["status"], "warming")
+        self._run()
+        self.assertEqual((pc.payload()["sig"] is None, json.loads(gzip.decompress(pc.ma_blob(DAY)))["status"]), (False, "ok"))
 
     def test_answers_are_kept_only_for_the_shown_days(self):
         self._bars_in(days=70)
