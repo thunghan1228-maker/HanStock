@@ -61,7 +61,9 @@ class WatchlistStoreTests(unittest.TestCase):
         self.assertEqual((second["name"], second["items"]), ("自選", [{"code": "3707", "name": "漢磊", "lots": 2.0}]))   # ma 7 不在選項裡
         muted = clean["settings"].pop("trkMuted")                 # 一串代號：重複、空的、不是字的拿掉，太長的切掉（以前整串丟掉，「關閉訊號」一同步就失效）
         self.assertEqual(muted[:3], ["2330", "2317", "5000"])
-        self.assertLessEqual(len(muted), module.MAX_SETTING_LIST)
+        self.assertEqual(len(muted), 302)                        # 「全部關閉」一次關三百檔：一檔都不能少
+        long = module.sanitize({"groups": [], "settings": {"trkMuted": [f"{i:04d}" for i in range(module.MAX_SETTING_LIST + 100)]}})
+        self.assertEqual(len(long["settings"]["trkMuted"]), module.MAX_SETTING_LIST)
         self.assertEqual(module.sanitize({"groups": [], "settings": {"mineGroups": []}})["settings"], {"mineGroups": []})   # 全部不勾也要記得
         self.assertEqual(clean["settings"], {"notifyLaunch": True, "level": 3, "tag": "x" * 50})
         with self.assertRaises(module.WatchlistError):
