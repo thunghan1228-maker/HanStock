@@ -44,7 +44,7 @@ from brew_launch_history import (
     start_brew_launch_scan,
 )
 from trading_days import is_trading_day, previous_trading_day
-from watchlist_store import WatchlistError, load as watchlist_load, save as watchlist_save
+from watchlist_store import PairBusy, WatchlistError, load as watchlist_load, pair_create as watchlist_pair_create, pair_join as watchlist_pair_join, save as watchlist_save
 from chips_daily import inst_rank as inst_rank_payload, trust_big_rank as trust_big_payload, chips_daily as chips_daily_payload, collector_status as chips_collector_status, run_collect as run_chips_collect, start_chips_collector
 from swing_report import run_once as run_swing_report, start_swing_report_collector, swing_report as swing_report_payload
 from etf_holdings import collector_status as etf_status, run_collect as run_etf_collect, start_etf_collector
@@ -1470,7 +1470,7 @@ def post_brew_launch_purge_false_relaunches(date: str | None = Query(None), dry_
 def post_watchlist_load(body: dict[str, Any] = Body(default_factory=dict)) -> Any:
     """自選股（2026-10-05 使用者）：用同步碼讀清單；沒存過回空清單（版本 0）。同步碼放在內容裡，不放網址。"""
     try:
-        return watchlist_load(body.get("key"))
+        return watchlist_load(body.get("key"), body.get("have"))
     except WatchlistError as error:
         return JSONResponse({"status": "error", "error": str(error)}, status_code=400)
 
@@ -1483,6 +1483,28 @@ def post_watchlist_save(body: dict[str, Any] = Body(default_factory=dict)) -> An
     except WatchlistError as error:
         return JSONResponse({"status": "error", "error": str(error)}, status_code=400)
     return JSONResponse(result, status_code=409) if result["status"] == "conflict" else result
+
+
+@app.post("/api/hub/watchlist/pair")
+def post_watchlist_pair(body: dict[str, Any] = Body(default_factory=dict)) -> Any:
+    """已經有清單的那台要 6 個數字（10 分鐘內有效），給手機、iPad、另一台電腦打。"""
+    try:
+        return watchlist_pair_create(body.get("key"))
+    except PairBusy as error:
+        return JSONResponse({"status": "error", "error": str(error)}, status_code=429)
+    except WatchlistError as error:
+        return JSONResponse({"status": "error", "error": str(error)}, status_code=400)
+
+
+@app.post("/api/hub/watchlist/join")
+def post_watchlist_join(body: dict[str, Any] = Body(default_factory=dict)) -> Any:
+    """新的那台打 6 個數字：回同一個同步碼，之後就自動同步。打錯太多次先不收（429）。"""
+    try:
+        return watchlist_pair_join(body.get("code"))
+    except PairBusy as error:
+        return JSONResponse({"status": "error", "error": str(error)}, status_code=429)
+    except WatchlistError as error:
+        return JSONResponse({"status": "error", "error": str(error)}, status_code=400)
 
 
 @app.post("/api/hub/brew-launch/backfill-holder-force")
