@@ -30,6 +30,7 @@ LIST_DAYS = 10                     # 這週＋上週：最多 10 個交易日
 MIN_STREAK = 3                     # 外資連買（連賣）幾天以上
 CACHE_SECONDS = 10 * 60            # 日K沒變也十分鐘重算一次（法人那邊晚到、更正）
 MAIN_FILE = "broker-main/hist.json"  # 每檔每天的分點主力（張）：{date, days: [日期…], rows: {代號: [跟 days 對齊；那天沒有＝null]}}
+MAIN_WAIT = 5                      # 抓主力那份最多等幾秒：卡住就先出外資那一類（網頁 20 秒就不等了），抓的那條繼續跑、下次用
 MAIN_RETRY = 2 * 60                # 主力那份讀不到時隔多久再試
 FIELDS = ["code", "name", "m", "a", "close", "last", "t"]
 NOTE = ("m＝每一天有沒有上榜（1＝四樓梯多方＋外資到前一個交易日連買 3 天以上＋當天 500 張以上，−1＝反過來的空方，0＝沒有），跟 days 一天對一天；"
@@ -39,6 +40,7 @@ NOTE = ("m＝每一天有沒有上榜（1＝四樓梯多方＋外資到前一個
 _cache: dict[str, Any] = {"key": None, "at": 0.0, "payload": None, "ttl": CACHE_SECONDS}
 _main: dict[str, Any] = {"at": None, "ok": False, "days": [], "rows": {}}
 _lock = threading.Lock()
+_job: threading.Thread | None = None
 
 
 def _lots(shares: int) -> int:
@@ -70,6 +72,17 @@ def main_history() -> dict[str, Any]:
         logger.warning("上榜次數：分點主力讀不到（%s）", f"{type(error).__name__}: {error}"[:160])
     _main["at"] = now
     return _main
+
+
+def _main_now() -> dict[str, Any]:
+    """主力那一份現在能用的：抓檔放到另一條執行緒，最多等 MAIN_WAIT 秒；還沒回來＝先用手上那份（沒有就是空的），ok＝False（早一點重算）。
+    回傳的是複本：抓的那條晚到時換掉 _main，不會讓算到一半的那份日期和張數對不上。"""
+    global _job
+    if _job is None or not _job.is_alive():
+        _job = threading.Thread(target=main_history, name="stair-streak-main", daemon=True)
+        _job.start()
+    _job.join(MAIN_WAIT)
+    return {**_main, "ok": _main["ok"] and not _job.is_alive()}
 
 
 def _main_sign(main: dict[str, Any], before: str) -> dict[str, int] | None:
@@ -214,7 +227,7 @@ def payload() -> dict[str, Any]:
     with _lock:                                                # 同時好幾個人問也只算一次
         if _cache["key"] == key and _cache["payload"] is not None and time.monotonic() - _cache["at"] < _cache["ttl"]:
             return _cache["payload"]
-        main = main_history()
+        main = _main_now()
         out = build(book, main)
         _cache.update({"key": key, "at": time.monotonic(), "payload": out, "ttl": CACHE_SECONDS if main["ok"] else MAIN_RETRY})   # 主力沒讀到的那份早一點重算
         return out
