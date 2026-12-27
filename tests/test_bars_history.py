@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import bars_history as module
 import database
+import dividend_adjust
 import price_adjust
 
 UTC = timezone.utc
@@ -297,7 +298,84 @@ class DividendRefreshTests(BaseCase):
         self.assertEqual(out["notPublished"], [2027])
 
 
+    FIELDS = ["資料日期", "股票代號", "股票名稱", "除權息前收盤價", "除權息參考價", "權值+息值", "權/息", "漲停價格", "跌停價格", "開盤競價基準"]
+    ROWS = {"202609": ["115年09月02日", "9101", "測試", "900.00", "300.00", "600.00", "權", "330.00", "270.00", "300.00"],
+            "202612": ["115年12月03日", "9102", "測試", "50.00", "48.00", "2.00", "息", "52.80", "43.20", "48.00"]}
+
+    def refresh(self, today: date, *, broken: str = "", empty: str = "", empty_otc: bool = False) -> tuple[dict, list[str], list[float]]:
+        """broken＝這個月證交所抓不到、empty＝這個月證交所回「沒有資料」。回（結果, 問了哪幾個月, 每次停幾秒）。"""
+        months: list[str] = []
+        naps: list[float] = []
+
+        def fetcher(url: str, params: dict) -> dict:
+            month = params["startDate"][:6]
+            months.append(month)
+            if month == broken:
+                raise RuntimeError("擋")
+            other = [f"{int(month[:4]) - 1911}年{month[4:]}月05日", "9109", "測試", "50.00", "49.00", "1.00", "息", "53.90", "44.10", "49.00"]
+            return {"fields": self.FIELDS, "data": [] if month in (empty, "202701") else [self.ROWS.get(month, other)]}   # 過完的月份都有資料，下個月還沒公布
+
+        def raw(url: str) -> bytes:
+            row = ["115/07/09", "9201", "測試", "20.00", "19.00", "1.00", "除息"]
+            fields = ["除權息日期", "代號", "名稱", "除權息前收盤價", "除權息參考價", "權值+息值", "權/息"]
+            return json.dumps({"year": 2026, "fields": fields, "data": [] if empty_otc else [row]}).encode("utf-8")
+
+        out = module.refresh_dividends(date(2026, 1, 1), today, fetcher=fetcher, raw=raw, sleep=naps.append)
+        return out, months, naps
+
+    def old_database(self) -> None:
+        """規則改以前就在跑的資料庫：有除權事件，但低於 0.4 的那一筆當時沒有收。"""
+        dividend_adjust.save_events([{"code": "9103", "date": "2026-12-10", "prevClose": 50.0, "refPrice": 45.0, "source": "twse", "note": "權"}])
+
+    def test_rule_change_rereads_everything_once(self) -> None:
+        self.old_database()
+        out, months, naps = self.refresh(date(2026, 12, 27))
+        self.assertEqual((months[0], months[-1], len(months)), ("202601", "202701", 13))      # 整段一個月一份
+        self.assertEqual(naps, [module.TWSE_DELAY_SECONDS] * 13)                              # 每一份中間照樣停
+        self.assertEqual((out["full"], out["errors"], out["oldCashChanged"]), (True, [], True))
+        self.assertEqual(dividend_adjust.load_events(["9101"], include_rights=True), {"9101": [("2026-09-02", round(1 / 3, 8))]})
+        for day in (date(2026, 12, 27), date(2026, 12, 28)):                                  # 成功過：重新啟動、之後每一輪都只抓最近 60 天
+            out, months, _ = self.refresh(day)
+            self.assertEqual(months, ["202610", "202611", "202612", "202701"])
+            self.assertNotIn("full", out)
+        with patch.object(dividend_adjust, "RULE_VERSION", "next"):                            # 規則再改：再整段抓一次
+            self.assertEqual(len(self.refresh(date(2026, 12, 28))[1]), 13)
+
+    def test_incomplete_reread_waits_until_the_next_day(self) -> None:
+        self.old_database()
+        for trouble in ({"broken": "202605"}, {"empty": "202605"}, {"empty_otc": True}):
+            module._meta_set(module.DIVIDEND_FULL_META, "舊版")
+            out, months, _ = self.refresh(date(2026, 12, 27), **trouble)
+            self.assertEqual((len(months), out["full"]), (13, False), trouble)
+            self.assertEqual(len(self.refresh(date(2026, 12, 27))[1]), 4, trouble)            # 同一天（重新啟動、下一輪）不再整段抓
+            out, months, _ = self.refresh(date(2026, 12, 28))
+            self.assertEqual((len(months), out["full"]), (13, True), trouble)
+
+    def test_first_run_counts_as_the_full_read(self) -> None:
+        self.assertEqual(len(self.refresh(date(2026, 12, 27))[1]), 13)
+        self.assertEqual(len(self.refresh(date(2026, 12, 27))[1]), 4)
+
+
 class RunTests(BaseCase):
+    def test_changed_dividends_drop_adjusted_caches(self) -> None:
+        import ma_rank
+        import momentum_rank
+        import trend_high
+
+        for changed, kept in ((0, True), (1, False)):
+            with patch.dict(trend_high._cache, {"key": "k", "payload": {}}), patch.dict(momentum_rank._cache, {("k", 5.0): {}}, clear=True), \
+                 patch.dict(ma_rank._live_hist, {"day": "2026-12-28", "closes": {"9101": [1.0]}}), \
+                 patch.object(module, "backfill_tse", return_value={"inserted": 0}), \
+                 patch.object(module, "import_otc_from_mirror", return_value={"inserted": 0, "events": 0}), \
+                 patch.object(module, "repair_otc_from_mirror", return_value={"repaired": 0}), \
+                 patch.object(module, "refresh_official_events", return_value={"twse": 0, "tpex": 0, "errors": []}), \
+                 patch.object(module, "infer_events", return_value=0), \
+                 patch.object(module, "refresh_dividends", return_value={"twse": 0, "tpex": 0, "changed": changed, "oldCashChanged": True, "errors": []}), \
+                 patch("heilong_backtest.rebuild", return_value={}) as rebuild:
+                module.run_once()
+                self.assertEqual((trend_high._cache["key"] is not None, bool(momentum_rank._cache), ma_rank._live_hist["day"] is not None), (kept,) * 3)
+                self.assertEqual([c.kwargs for c in rebuild.call_args_list], [{"force": True}] if changed else [])
+
     def test_run_once_flow(self) -> None:
         with patch.object(module, "backfill_tse", return_value={"inserted": 0}) as tse, \
              patch.object(module, "import_otc_from_mirror", return_value={"inserted": 5, "events": 0}) as otc, \

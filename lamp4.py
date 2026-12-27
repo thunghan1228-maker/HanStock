@@ -74,6 +74,18 @@ def counts(bars: Sequence[dict[str, Any]]) -> list[int]:
     return [_count(x) for x in reach(bars)]
 
 
+def stair_sums(bars: Sequence[dict[str, Any]]) -> list[int]:
+    """每一根的四樓梯：四組各自最後一次亮的是天燈 +1、地燈 −1、還沒亮過 0，加起來（+4＝四樓梯多方、−4＝四樓梯空方）。族群指數用。"""
+    lengths = reach(bars)
+    out = [0] * len(lengths)
+    for w in WINDOWS:
+        side = 0
+        for i, x in enumerate(lengths):
+            side = 1 if x >= w else -1 if -x >= w else side
+            out[i] += side
+    return out
+
+
 def _tail(cnt: Sequence[int]) -> dict[str, Any]:
     """每一根的盞數（舊到新）→ 最後一根的 {n, prev, run, c5}。"""
     today = cnt[-1]

@@ -54,6 +54,7 @@ class BandRuleTests(unittest.TestCase):
         self.assertAlmostEqual(d["oc"], (101.4 / 104 - 1) * 100)                        # 黑 K＝負的，跟前一天比是漲是跌不管
         self.assertEqual(d["vol1"], b["volume"])
         self.assertAlmostEqual(d["chg1"], (b["close"] / bars[-3]["close"] - 1) * 100)
+        self.assertAlmostEqual(d["chg5"], (101.4 / bars[-6]["close"] - 1) * 100)        # 5 日漲跌＝跟 5 個交易日前比
         self.assertIsNone(bb.summarize(bars, bars[:-1] + [{**bars[-1], "open": 0}])["days"][0]["oc"])
 
     def test_the_day_before_is_in_todays_shares_after_a_split(self):
@@ -64,13 +65,14 @@ class BandRuleTests(unittest.TestCase):
         seed = bb.summarize(raw[:-1], raw[:-1])["seed"]
         live = bb.live_day(seed, 400.0, 100.0, 100.0, 4000, 100.0)
         self.assertEqual((live["vol1"], live["chg1"], live["oc"]), (4000, 0, 0))
+        self.assertEqual((d["chg5"], live["chg5"]), (0, 0))                             # 拆股不是跌 75%
 
     def test_live_candle_and_day_before_equal_the_closed_bar(self):
         bars = _dicts(_wave())
         seed = bb.summarize(bars[:-1], bars[:-1])["seed"]
         t, last = bars[-1], bars[-2]["close"]
         live, done = bb.live_day(seed, last, t["close"], last, t["volume"], t["open"]), bb.summarize(bars, bars)["days"][0]
-        for k in ("oc", "vol1", "chg1"):
+        for k in ("oc", "vol1", "chg1", "chg5"):
             self.assertAlmostEqual(live[k], done[k])
         self.assertIsNone(bb.live_day(seed, last, t["close"], last, 1)["oc"])             # 沒有開盤價：不知道紅黑，不猜
 

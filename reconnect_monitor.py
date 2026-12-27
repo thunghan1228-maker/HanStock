@@ -83,6 +83,8 @@ class ReconnectMonitor:
         self._shutdown = threading.Event()
         self._shioaji_reconnect_count = 0
         self._ws_reconnect_count = 0
+        self._silent_since: Optional[float] = None   # 盤中第一次看到「主連線已登入、有訂閱，但啟動後一筆都沒收過」（epoch 秒）
+        self._silent_day = ""                        # 今天為了這個重連過了（YYYY-MM-DD）
 
     def start(self) -> None:
         """啟動背景健康監控執行緒。"""
@@ -171,7 +173,7 @@ class ReconnectMonitor:
         """檢查一次；盤中超過 STALE_THRESHOLD_SECONDS 沒有成交就觸發重連，回傳有沒有觸發。
 
         盤外不判斷。盤中的「沒成交秒數」從今天 09:00 起算（昨天收盤到今天開盤那一段不算），
-        所以開盤後 2 分鐘還收不到任何成交才會重連。
+        所以開盤後 2 分鐘還收不到任何成交才會重連。只看主連線：共享連線的成交不算（它有自己的重建流程）。
         """
         from quote_service import get_quote_service
 
@@ -179,16 +181,44 @@ class ReconnectMonitor:
         now = (now or datetime.now(TW_TZ)).astimezone(TW_TZ)
         session_start = tick_session_start(now)
         if session_start is None:
+            self._silent_since = None
             return False
         with svc.state._lock:
             last = svc.state.last_quote_timestamp
             connected = svc.state.quote_connected
-        if last is None or not connected:
+        if last is None:
+            return self._check_never_ticked(svc, now, session_start)
+        self._silent_since = None
+        if not connected:
             return False
         age = now.timestamp() - max(last, session_start)
         if age <= STALE_THRESHOLD_SECONDS:
             return False
         self.log_event("shioaji", "stale_detected", f"盤中行情已 {age:.0f} 秒未更新，觸發重連")
+        svc.state.quote_connected = False
+        svc._trigger_reconnect()
+        return True
+
+    def _check_never_ticked(self, svc: Any, now: datetime, session_start: float) -> bool:
+        """啟動後主連線一筆成交都沒收過（2026-12-27）。
+
+        週末部署後主連線的 Session 斷掉、第二條共享連線還活著：共享連線一直有成交，候選名單那邊的看門狗看不出來；
+        這裡原本又是「沒收過就不判斷」，主連線那 190 檔會整天沒有逐筆。已登入、有訂閱，開盤（盤中才啟動的，從第一次看到訂閱）
+        超過 STALE_THRESHOLD_SECONDS 還是一筆都沒有就重連。一天只觸發一次：一次就是原本那套退避、最多 MAX_RECONNECT_ATTEMPTS 次的重連，
+        不能做完又從頭來。
+        """
+        main = svc.main_connection_status()
+        if not main["logged_in"] or main["subscriptions"] <= 0 or main["reconnecting"]:
+            self._silent_since = None
+            return False
+        if self._silent_since is None:
+            self._silent_since = now.timestamp()
+        today = now.strftime("%Y-%m-%d")
+        age = now.timestamp() - max(session_start, self._silent_since)
+        if self._silent_day == today or age <= STALE_THRESHOLD_SECONDS:
+            return False
+        self._silent_day = today
+        self.log_event("shioaji", "stale_detected", f"主連線啟動後一筆成交都沒收過（訂閱 {main['subscriptions']} 檔），觸發重連")
         svc.state.quote_connected = False
         svc._trigger_reconnect()
         return True

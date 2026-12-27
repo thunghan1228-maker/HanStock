@@ -118,6 +118,28 @@ class StoreTests(unittest.TestCase):
         module.save_events(good)
         self.assertEqual(module.load_events(["9102"], include_rights=True), {"9102": [("2026-07-10", 0.24)]})
 
+    def test_share_ratio_from_the_otc_table(self) -> None:
+        fields = ["除權息日期", "代號", "名稱", "除權息前收盤價", "除權息參考價", "權值", "息值", "權值+息值", "權/息", "現金股利", "每仟股無償配股"]
+        row = ["115/07/10", "9103", "測試", "60.00", "50.00", "9.0", "1.00", "10.0", "除權息", "1.00000000", "180.00000000"]
+        event, = module.parse_table({"fields": fields, "data": [row]}, source="tpex")
+        self.assertEqual(event["shareRatio"], 1.18)
+        self.assertEqual([module._share_ratio(v) for v in ("0.00000000", "2,000.50000000", "--", "", "-5", "99999")], [1.0, 3.0005, None, None, None, None])
+        self.assertEqual({e["shareRatio"] for e in module.parse_table(TWSE_PAYLOAD, source="twse")}, {None})                 # 證交所沒有這一欄
+
+        def stored():
+            with database.get_connection() as connection:
+                return tuple(connection.execute("SELECT base_price, share_ratio FROM dividend_events WHERE stock_code = '9103'").fetchone())
+
+        self.assertEqual(module.save_events([{**event, "shareRatio": None, "basePrice": 50.0}]), 1)
+        self.assertEqual(stored(), (50.0, None))
+        before = module.events_version()
+        with patch.object(module, "_now", return_value="9999-01-01T00:00:00+08:00"):
+            self.assertEqual(module.save_events([event]), 0)                                  # 之後才補到配股率：還原價沒變不算「變」，基準價留著
+        self.assertEqual(stored(), (50.0, 1.18))
+        self.assertNotEqual(module.events_version(), before)
+        self.assertEqual(module.save_events([{**event, "shareRatio": None}]), 0)
+        self.assertEqual(stored(), (50.0, 1.18))
+
     def test_a_database_from_before_the_base_price_gets_the_column(self) -> None:
         with database.get_connection() as connection:
             connection.execute("""CREATE TABLE dividend_events (stock_code TEXT NOT NULL, ex_date TEXT NOT NULL, prev_close REAL NOT NULL, ref_price REAL NOT NULL, factor REAL NOT NULL,

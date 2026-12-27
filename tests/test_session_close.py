@@ -58,6 +58,19 @@ class ComputeSnapshotTests(unittest.TestCase):
         base.start()
         self.addCleanup(base.stop)
 
+    def test_codes_include_the_web_other_group(self) -> None:
+        asked: list[list[str]] = []
+
+        def load(codes, today):
+            asked.append(codes)
+            return {**_bars(), "9101": {"2026-10-02": (21.0, 9), "2026-10-01": (20.0, 8)}}
+
+        with patch.object(module, "STOCK_GROUPS", FAKE_GROUPS), patch.object(module, "WEB_OTHER_CODES", frozenset({"9101", "A"})), \
+             patch.object(module, "_load_recent_bars", load):
+            result = module.compute_session_close(SUNDAY)
+        self.assertEqual(asked, [["9101", "A", "B", "C", "D", "E"]])                          # 不重複、有排序
+        self.assertEqual((result["stocks"]["9101"]["pct"], result["stocks"]["9101"]["volume"]), (5.0, 9))
+
     def test_sunday_snapshot_uses_last_two_market_dates(self) -> None:
         with patch.object(module, "STOCK_GROUPS", FAKE_GROUPS), patch.object(module, "_load_recent_bars", lambda codes, today: _bars()):
             result = module.compute_session_close(SUNDAY)

@@ -137,6 +137,12 @@ async def _persistent_lifespan(fastapi_app):
             dividend_adjust.prepare()  # 除權息事件表加欄位：趁背景工作還沒開始寫資料庫（2026-12-24）；失敗的話第一次用到時會再試
         except Exception:  # noqa: BLE001
             pass
+        try:
+            import industry_index
+
+            industry_index.ensure_schema()  # 族群指數表加 stairs 欄位（2026-12-27），同上
+        except Exception:  # noqa: BLE001
+            pass
 
         if quote_deployment_role() == "primary":
             # 櫃買指數每收掉一根5分K就存進SQLite：重新部署/跨日後的MA20歷史不再
@@ -1584,18 +1590,25 @@ def get_turnover_watch(codes: str | None = Query(None, max_length=4000), scope: 
 
 
 @app.get("/api/hub/industry-index")
-def get_industry_index() -> dict[str, Any]:
+def get_industry_index(date: str | None = Query(None)) -> dict[str, Any]:
     """細產業指數（2026-12-03 使用者：細產業要有指數點數＋K 線）：每個細產業（ind:／node:／sub: 開頭，跟 tw-groups 細產業面板同一份分類）
-    最近兩天的收盤點數與成交值；市值加權、還原價算漲跌、第一次算的那天＝1000 點。官方日K進來後背景重算（約幾秒）。"""
+    最近兩天的收盤點數與成交值；市值加權、還原價算漲跌、第一次算的那天＝1000 點。官方日K進來後背景重算（約幾秒）。
+    2026-12-27：多 xq:（XQ 細產業指標，等權）、grp:（網站自己的族群）、20 日均成交值；date＝看哪一個交易日，沒有那天回空的。"""
+    if date:
+        try:
+            datetime.strptime(date, "%Y-%m-%d")
+        except ValueError as exc:
+            from fastapi import HTTPException
+            raise HTTPException(status_code=422, detail="date 必須是 YYYY-MM-DD") from exc
     from industry_index import summary_payload
 
-    return summary_payload()
+    return summary_payload(date or None)
 
 
 @app.get("/api/hub/industry-index/bars")
-def get_industry_index_bars(key: str = Query(..., min_length=6, max_length=40, pattern="^(ind|node|sub):[0-9A-Z:]+$"),
+def get_industry_index_bars(key: str = Query(..., pattern="^(ind|node|sub|xq|grp):[0-9A-Z:]{2,30}$"),
                             limit: int = Query(260, ge=1, le=2000)) -> dict[str, Any]:
-    """一個細產業指數的日K（格式跟個股日K一樣，舊到新）＋成分股股本（張；前端盤中用即時報價接今天那根）。"""
+    """一個族群指數的日K（格式跟個股日K一樣，舊到新）＋成分股股本（張；前端盤中用即時報價接今天那根；xq: 是等權，每檔都給 1）。"""
     from industry_index import bars_payload
 
     return bars_payload(key, limit)

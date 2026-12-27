@@ -28,7 +28,7 @@ import day_versions
 from chips_daily import TPEX_MIRROR_BASE
 from database import get_connection, initialize_database
 from packed_rows import fetch_rows
-from official_daily_bars import TSE_DAY_COMPLETE_MIN, UTC, _save_day, _session_open, fetch_json, fetch_twse_day, shares_to_lots
+from official_daily_bars import TSE_DAY_COMPLETE_MIN, UTC, _meta_get, _meta_set, _save_day, _session_open, fetch_json, fetch_twse_day, shares_to_lots
 import dividend_adjust
 from price_adjust import detect_halt_jumps, load_events, market_days, parse_official_table, quote_ref_events, save_events
 
@@ -454,15 +454,20 @@ def refresh_official_events(start_year: int, end_year: int, *, fetcher: Callable
 
 
 DIVIDEND_REFETCH_DAYS = 60   # 除權息已經有資料了就只重抓最近這麼久（第一次才抓三年）
+DIVIDEND_FULL_META = "dividend_full_refresh"   # 照哪一版規則整段重抓過了（official_daily_bars_meta）；沒抓完整的記「版本 failed 日期」
 
 
 def refresh_dividends(start: date, today: date, *, fetcher: Callable[..., Any] = fetch_json, raw: Callable[[str], bytes] = _download,
                       sleep: Callable[[float], None] = time.sleep) -> dict[str, Any]:
     """除權息還原事件（2026-10-24 使用者：均線分數用）：證交所一個月一份直接抓、櫃買走鏡像 tpex/actions/exdiv-YYYY.json。
-    資料庫已經有事件就只重抓最近 60 天（到下個月底，證交所會先公布要除權息的），沒有（第一次）就從日K補到的起點抓。"""
+    資料庫已經有事件就只重抓最近 60 天（到下個月底，證交所會先公布要除權息的），沒有（第一次）就從日K補到的起點抓。
+    2026-12-27：規則有改（dividend_adjust.RULE_VERSION）也整段重抓一次——低於 0.4 的配股 12/26 才開始收，9 月初那一檔早就不在 60 天裡，
+    還原日線一直留著斷崖。抓完整才記起來（重新啟動不會再抓）；有任何一份沒抓到，當天不再整段重抓，隔天再試。"""
     last = dividend_adjust.last_event_date()
     begin = start
-    if last and dividend_adjust.has_rights_events():   # 2026-12-03 起也存除權：還沒有除權事件＝舊資料，整段重抓一次
+    done = _meta_get(DIVIDEND_FULL_META)
+    failed_today = f"{dividend_adjust.RULE_VERSION} failed {today.isoformat()}"
+    if last and dividend_adjust.has_rights_events() and done in (dividend_adjust.RULE_VERSION, failed_today):   # 2026-12-03 起也存除權：還沒有除權事件＝舊資料，整段重抓一次
         begin = max(start, date.fromisoformat(last) - timedelta(days=DIVIDEND_REFETCH_DAYS))
         begin = min(begin, today - timedelta(days=DIVIDEND_REFETCH_DAYS))
     end = today + timedelta(days=31)
@@ -470,8 +475,30 @@ def refresh_dividends(start: date, today: date, *, fetcher: Callable[..., Any] =
     def mirror(year: int) -> Any:
         return json.loads(_mirror_get(f"actions/exdiv-{year}.json", volatile=year >= today.year, raw=raw).decode("utf-8"))
 
-    return dividend_adjust.refresh(begin, end, fetcher=fetcher, mirror=mirror, sleep=sleep, delay=TWSE_DELAY_SECONDS,
-                                   current_year=today.year)   # 2026-12-11 例行檢查：明年的櫃買檔案 404＝還沒公布
+    full = begin == start and done != dividend_adjust.RULE_VERSION
+    cash_before = dividend_adjust.load_events() if full and last else None
+    out = dividend_adjust.refresh(begin, end, fetcher=fetcher, mirror=mirror, sleep=sleep, delay=TWSE_DELAY_SECONDS,
+                                  current_year=today.year)   # 2026-12-11 例行檢查：明年的櫃買檔案 404＝還沒公布
+    if full:
+        empty = [m for m in out.get("twseEmpty", []) if m < f"{today:%Y-%m}"]      # 過完的月份一筆都沒有＝證交所回了「沒有資料」，不算抓完整
+        complete = not out["errors"] and not empty and out["twse"] and out["tpex"]
+        _meta_set(DIVIDEND_FULL_META, dividend_adjust.RULE_VERSION if complete else failed_today)
+        out["full"] = bool(complete)
+        out["oldCashChanged"] = cash_before is not None and cash_before != dividend_adjust.load_events()   # 除息事件補到舊的：均線分數要整張重算
+    return out
+
+
+def _forget_adjusted() -> None:
+    """除權息事件有變：記在記憶體裡、用還原價算好的名單丟掉（還原日線、翻轉直線、單季 EPS 自己會看事件表的版本）。"""
+    import ma_rank
+    import momentum_rank
+    import trend_high
+
+    with trend_high._lock:
+        trend_high._cache.update({"key": None, "payload": None})
+    with momentum_rank._lock:
+        momentum_rank._cache.clear()
+    ma_rank._live_hist.update({"day": None, "closes": {}})
 
 
 def infer_events(start: date) -> int:
@@ -539,6 +566,11 @@ def run_once(*, rebuild_heilong: bool = True) -> dict[str, Any]:
             logger.exception("bars history: dividend refresh failed")
             dividends = {"twse": 0, "tpex": 0, "changed": 0, "errors": [f"{type(exc).__name__}: {exc}"[:200]]}
         _update(dividends={**dividends, "errors": dividends["errors"][:10], "counts": dividend_adjust.event_counts()})
+        if dividends.get("changed"):
+            try:
+                _forget_adjusted()
+            except Exception:  # noqa: BLE001
+                logger.exception("bars history: adjusted caches not cleared")
         _update(events={"twse": official["twse"], "tpex": official["tpex"], "tpexQuote": otc.get("events", 0),
                         "inferred": inferred, "errors": official["errors"][:10]})
         after = coverage()
@@ -553,7 +585,7 @@ def run_once(*, rebuild_heilong: bool = True) -> dict[str, Any]:
 
                 # 修過舊日子的上櫃日K（不只最新 3 天）也要整張重算，不然黑龍表留著錯的均線分數
                 bulk = (int(tse.get("inserted", 0) or 0) + int(otc.get("inserted", 0) or 0) >= BULK_INSERTED
-                        or bool(repair.get("repaired")) or bool(repair.get("filled"))
+                        or bool(repair.get("repaired")) or bool(repair.get("filled")) or bool(dividends.get("oldCashChanged"))
                         or volume_raised_before_tail(repair.get("volumeDays") or {}, today))
                 heilong = rebuild_heilong_table(force=bulk)
             except Exception as exc:  # noqa: BLE001

@@ -44,10 +44,10 @@ LIVE_SECONDS = 5                   # 盤中的回應快取幾秒
 MIN_LIVE_QUOTES = 50               # 今天的報價不到這麼多檔＝今天還沒開始（或颱風假），列最近一個交易日的
 OPEN = dt_time(9, 0)
 MARKET_SECONDS = 20                # 全市場報價多久問一次 turnover_rank（真的多久抓一輪由它自己的快取決定：盤中 3 分鐘）
-FIELDS = ["code", "name", "close", "chg", "vol", "av", "vr", "pos", "pos1", "slope", "bw", "bwx", "edge", "ssr", "mur", "src", "brk", "oc", "vol1", "chg1"]
+FIELDS = ["code", "name", "close", "chg", "vol", "av", "vr", "pos", "pos1", "slope", "bw", "bwx", "edge", "ssr", "mur", "src", "brk", "oc", "vol1", "chg1", "chg5"]
 NOTE = ("pos＝位階（月線 0、布林上軌 10、下軌 −10）、pos1＝前一天的位階、slope＝月線比前一天漲跌幾%、av＝前 20 天均量（張，不含當天）、vr＝當天量÷av、"
         "bw＝布林帶寬（%）、bwx＝帶寬是前一天的幾倍、edge＝1：上軌往上而且下軌往下、ssr＝券資比（%）、mur＝融資使用率（%）、src＝k 官方日K／t 逐筆／m 證交所報價、"
-        "brk＝收盤第一天站上（1）／跌破（−1）前 20 天的最高／最低價：[方向, 那 20 天高低差%, 突破（跌破）價, 季線比 5 天前漲跌幾%, 離前 120 天最高（跌的是最低）幾%]，沒有＝null、oc＝今天收盤（盤中＝現價）比今天開盤漲跌幾%（紅 K＞0、黑 K＜0）、vol1＝前一天成交量（張）、chg1＝前一天漲跌幾%。只是名單的材料，不是買賣訊號。")
+        "brk＝收盤第一天站上（1）／跌破（−1）前 20 天的最高／最低價：[方向, 那 20 天高低差%, 突破（跌破）價, 季線比 5 天前漲跌幾%, 離前 120 天最高（跌的是最低）幾%]，沒有＝null、oc＝今天收盤（盤中＝現價）比今天開盤漲跌幾%（紅 K＞0、黑 K＜0）、vol1＝前一天成交量（張）、chg1＝前一天漲跌幾%、chg5＝比 5 個交易日前漲跌幾%（還原價）。只是名單的材料，不是買賣訊號。")
 
 _lock = threading.Lock()
 _build_lock = threading.Lock()                             # 同時只排一次
@@ -125,6 +125,10 @@ def summarize(adjusted: Sequence[dict[str, Any]], raw: Sequence[dict[str, Any]])
         """第 k 根（當天的前一根）的成交量（unit＝還原量換成當天的張數）、漲跌幅。"""
         return {"vol1": adj_vols[k] * unit, "chg1": (closes[k] / closes[k - 1] - 1) * 100 if k > 0 and closes[k - 1] > 0 else None}
 
+    def five(end: int) -> float | None:
+        """第 end 根比 5 個交易日前漲跌幾%（還原價）。"""
+        return (closes[end - 1] / closes[end - 6] - 1) * 100 if end >= 6 and closes[end - 6] > 0 else None
+
     bands = {}
     for end in range(size, size - BACK_DAYS - 3, -1):       # 每一天要跟它的前一天比，所以多算一根
         if end >= LENGTH:
@@ -139,11 +143,11 @@ def summarize(adjusted: Sequence[dict[str, Any]], raw: Sequence[dict[str, Any]])
         av = mean_vol(end - 1) if end > LENGTH else None
         days.append({"date": str(raw[end - 1]["ts"])[:10], "vol": vols[end - 1], "av": av, **_shape(closes[end - 1], mean, sd, mean1, sd1, pos1),
                      "brk": _break(_box(closes, highs, lows, end - 1), closes[end - 1], float(raw[end - 1]["close"]) / closes[end - 1]),
-                     "oc": (float(raw[end - 1]["close"]) / opens[end - 1] - 1) * 100 if opens[end - 1] > 0 else None, **before(end - 2, closes[end - 1] / float(raw[end - 1]["close"]))})
+                     "oc": (float(raw[end - 1]["close"]) / opens[end - 1] - 1) * 100 if opens[end - 1] > 0 else None, **before(end - 2, closes[end - 1] / float(raw[end - 1]["close"])), "chg5": five(end)})
     tail = closes[size - LENGTH + 1:]
     mean, sd = bands[size]
     seed = {"tail": tuple(tail), "mean": mean, "sd": sd, "pos": days[0]["pos"], "last": closes[-1], "av": mean_vol(size), "box": _box(closes, highs, lows, size),
-            **before(size - 1, closes[-1] / float(raw[-1]["close"]))}
+            **before(size - 1, closes[-1] / float(raw[-1]["close"])), "c5": closes[size - 5]}
     return {"days": days, "seed": seed}
 
 
@@ -154,7 +158,7 @@ def live_day(seed: dict[str, Any], raw_last: float, price: float, ref: float | N
     mean, sd = _band((*seed["tail"], close))
     return {"vol": volume, "av": seed["av"] * raw_last / base, **_shape(close, mean, sd, seed["mean"], seed["sd"], seed["pos"]),
             "brk": _break(seed["box"], close, base / seed["last"]), "oc": (price / opening - 1) * 100 if opening else None,
-            "vol1": seed["vol1"] * raw_last / base, "chg1": seed["chg1"]}
+            "vol1": seed["vol1"] * raw_last / base, "chg1": seed["chg1"], "chg5": (close / seed["c5"] - 1) * 100 if seed["c5"] > 0 else None}
 
 
 # ------------------------------------------------------------------ 盤中的現價
@@ -242,7 +246,7 @@ def _r(x: float | None, nd: int) -> float | None:
 def _row(code: str, name: str, close: float, ref: float | None, d: dict[str, Any], margin: tuple[float | None, float | None] | None, src: str) -> list[Any]:
     av = d["av"]
     return [code, name, close, _r((close / ref - 1) * 100, 2) if ref and ref > 0 else None, int(round(d["vol"])), _r(av, 0), _r(d["vol"] / av, 2) if av else None,
-            _r(d["pos"], 2), _r(d["pos1"], 2), _r(d["slope"], 2), _r(d["bw"], 2), _r(d["bwx"], 3), d["edge"], *(_r(x, 1) for x in margin or (None, None)), src, d["brk"], _r(d["oc"], 2), None if d["vol1"] is None else int(round(d["vol1"])), _r(d["chg1"], 2)]
+            _r(d["pos"], 2), _r(d["pos1"], 2), _r(d["slope"], 2), _r(d["bw"], 2), _r(d["bwx"], 3), d["edge"], *(_r(x, 1) for x in margin or (None, None)), src, d["brk"], _r(d["oc"], 2), None if d["vol1"] is None else int(round(d["vol1"])), _r(d["chg1"], 2), _r(d["chg5"], 2)]
 
 
 def _day_of(e: Any, day: str) -> dict[str, Any] | None:
