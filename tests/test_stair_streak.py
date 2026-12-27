@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -204,6 +205,29 @@ class StairStreakTests(unittest.TestCase):
         ss._main["at"] -= ss.MAIN_RETRY + 1
         self._main({"9402": [9] * 24})
         self.assertEqual(list(ss.main_history()["rows"]), ["9402"])
+
+    def test_a_hanging_main_file_does_not_hold_the_foreign_list(self):
+        """抓主力那份卡住：等 MAIN_WAIT 秒就先出外資那一類、兩分鐘後重算；晚到的那份下一次就用得到，中間不會再多開一條。"""
+        _insert(_bars("9401", _flat(119) + [UP]))
+        _inst("9401", [2000] * 24, trust=3000)
+        self._main({"9401": [9] * 24})
+        go, fetch = threading.Event(), self._fetch
+        self.addCleanup(go.set)
+        with patch.object(ss, "MAIN_WAIT", 0.05), patch("chips_daily._default_fetcher", lambda *a, **k: (go.wait(10), fetch(*a, **k))[1]):
+            out = self._out()
+            self.assertEqual((out["status"], ss._cache["ttl"]), ("ok", ss.MAIN_RETRY))
+            self.assertEqual({d.get("main") for d in out["days"][1:]}, {"none"})
+            row = self._row(out, "9401")
+            self.assertEqual((row["m"][-1], row["t"][-1]), (1, 0))
+            job = ss._job
+            ss._cache.update({"key": None})
+            ss.payload()
+            self.assertIs(ss._job, job)                                          # 還在抓：不另外再開
+            go.set()
+            job.join(10)
+        ss._cache.update({"key": None})
+        self.assertEqual(self._row(ss.payload(), "9401")["t"][-1], 1)
+        self.assertEqual((len(self.asked), ss._cache["ttl"]), (1, ss.CACHE_SECONDS))
 
     def test_the_latest_day_is_the_same_list_the_page_builds_from_lamp4_and_inst_rank(self):
         """網頁：lamp4 的 st 四個同號＋vol ≥ 500，外資看前一個交易日 inst-rank 的 fs ≥ 3。"""
