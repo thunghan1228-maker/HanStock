@@ -21,7 +21,7 @@ from typing import Any
 import day_base
 from database import get_connection, initialize_database
 from packed_rows import fetch_rows
-from stock_groups import STOCK_GROUPS
+from stock_groups import STOCK_GROUPS, WEB_OTHER_CODES
 from trading_days import is_trading_day
 
 TW_TZ = timezone(timedelta(hours=8))
@@ -111,7 +111,8 @@ def compute_session_close(now: datetime | None = None) -> dict[str, Any]:
     個股那兩天缺任何一天就沒有 pct／change，worker 會退回即時報價）。"""
     now = now or _now()
     today = now.strftime("%Y-%m-%d")
-    codes = sorted({str(code).strip().upper() for members in STOCK_GROUPS.values() for code, _name in members})
+    # 2026-12-27：網站族群表的「其他」那一組也要給，不然那幾檔休市日會退回即時報價（量不完整）
+    codes = sorted({str(code).strip().upper() for members in STOCK_GROUPS.values() for code, _name in members} | WEB_OTHER_CODES)
     bars = _load_recent_bars(codes, today=today)
     dates = sorted({day for by_day in bars.values() for day in by_day}, reverse=True)
     session = dates[0] if dates else None

@@ -30,9 +30,13 @@ class FakeState:
 
 
 class FakeService:
-    def __init__(self, last, connected=True):
+    def __init__(self, last, connected=True, subscriptions=0, logged_in=True):
         self.state = FakeState(last, connected)
         self.reconnects = 0
+        self.main = {"logged_in": logged_in, "subscriptions": subscriptions, "never_ticked": last is None, "reconnecting": False}
+
+    def main_connection_status(self):
+        return dict(self.main)
 
     def _trigger_reconnect(self):
         self.reconnects += 1
@@ -146,6 +150,59 @@ class CheckOnceTests(unittest.TestCase):
         with patch.object(monitor, "check_once", side_effect=boom), patch.object(module, "HEALTH_CHECK_INTERVAL", 0.001):
             monitor._health_check_loop()
         self.assertEqual(len(calls), 2)
+
+
+class NeverTickedTests(unittest.TestCase):
+    """2026-12-27：啟動後主連線一筆都沒收過（週末部署後 Session 斷掉），共享連線還活著 → 原本整天沒有人重連主連線。"""
+
+    def setUp(self):
+        self.monitor = module.ReconnectMonitor()
+        self.svc = FakeService(None, connected=False, subscriptions=190)
+
+    def check(self, *times):
+        """照順序檢查這幾個時間，回每一次有沒有觸發。"""
+        fake_qs = types.ModuleType("quote_service")
+        fake_qs.get_quote_service = lambda: self.svc
+        with patch.dict(sys.modules, {"quote_service": fake_qs}):
+            return [self.monitor.check_once(t) for t in times]
+
+    def test_reconnects_two_minutes_after_the_open(self):
+        fired = self.check(tw(2026, 12, 20, 22, 0), tw(2026, 12, 21, 8, 50), tw(2026, 12, 21, 9, 0, 10), tw(2026, 12, 21, 9, 2, 10), tw(2026, 12, 21, 9, 2, 40))
+        self.assertEqual(fired, [False, False, False, False, True])
+        self.assertEqual(self.svc.reconnects, 1)
+        event = list(self.monitor._events)[-1]
+        self.assertEqual(event.event, "stale_detected")
+        self.assertIn("190 檔", event.detail)
+
+    def test_after_an_off_hours_relogin_too(self):
+        self.svc.state.quote_connected = True                       # 盤外重連完會先標成已連上，一樣沒收過成交
+        self.assertEqual(self.check(tw(2026, 12, 21, 9, 0, 10), tw(2026, 12, 21, 9, 2, 40)), [False, True])
+        self.assertFalse(self.svc.state.quote_connected)            # 重連流程看到 True 會直接收工
+
+    def test_once_a_day(self):
+        """一次重連本身就會退避重試到上限；做完還是沒有成交，今天不從頭再來，隔天再看。"""
+        self.assertEqual(self.check(tw(2026, 12, 21, 9, 0, 10), tw(2026, 12, 21, 9, 3), tw(2026, 12, 21, 9, 40), tw(2026, 12, 21, 13, 0)), [False, True, False, False])
+        self.assertEqual(self.check(tw(2026, 12, 21, 14, 0), tw(2026, 12, 22, 9, 0, 10), tw(2026, 12, 22, 9, 3)), [False, False, True])
+
+    def test_started_during_the_session_gets_time_to_settle(self):
+        self.assertEqual(self.check(tw(2026, 12, 21, 10, 0), tw(2026, 12, 21, 10, 1, 30), tw(2026, 12, 21, 10, 2)), [False] * 3)
+        self.svc.state.last_quote_timestamp = tw(2026, 12, 21, 10, 2, 5).timestamp()
+        self.assertEqual(self.check(tw(2026, 12, 21, 10, 2, 30)), [False])
+        self.assertEqual(self.svc.reconnects, 0)
+
+    def test_holiday_weekend_and_off_hours_are_left_alone(self):
+        for day in ((2026, 12, 19), (2026, 12, 20), (2026, 9, 25)):
+            self.assertEqual(self.check(tw(*day, 9, 30), tw(*day, 11, 0)), [False, False])
+        self.assertEqual(self.check(tw(2026, 12, 21, 8, 30), tw(2026, 12, 21, 8, 59), tw(2026, 12, 21, 13, 26), tw(2026, 12, 21, 15, 0)), [False] * 4)
+        self.assertEqual(self.svc.reconnects, 0)
+
+    def test_needs_login_and_subscriptions_and_no_running_reconnect(self):
+        for change in ({"subscriptions": 0}, {"logged_in": False}, {"reconnecting": True}):
+            self.svc = FakeService(None, connected=False, subscriptions=190)
+            self.svc.main.update(change)
+            self.assertEqual(self.check(tw(2026, 12, 21, 9, 0, 10), tw(2026, 12, 21, 9, 30)), [False, False], change)
+        self.svc.main["reconnecting"] = False                       # 重連剛做完：再給它兩分鐘
+        self.assertEqual(self.check(tw(2026, 12, 21, 9, 31), tw(2026, 12, 21, 9, 32, 30), tw(2026, 12, 21, 9, 33, 30)), [False, False, True])
 
 
 if __name__ == "__main__":

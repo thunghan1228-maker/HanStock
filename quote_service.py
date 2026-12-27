@@ -217,6 +217,13 @@ class QuoteService:
         try: return pool.has_stock_subscription(code)
         except Exception: return False  # noqa: BLE001
 
+    def main_connection_status(self) -> dict[str, Any]:
+        """只看主連線自己（2026-12-27）：get_stock_health 的「多久沒成交」是主連線、共享連線裡最新的那一筆，
+        共享連線活著的時候，看不出主連線從啟動到現在一筆都沒收過（never_ticked）。reconnecting＝重連正在跑。"""
+        with self._stock_lock: count = sum(1 for v in self._stock_assignments.values() if v == "main")
+        thread = self._reconnect_thread
+        with self.state._lock: return {"logged_in": self.state.logged_in, "subscriptions": count, "never_ticked": self.state.last_quote_timestamp is None, "reconnecting": bool(thread and thread.is_alive())}
+
     def get_stock_health(self) -> dict[str, Any]:
         pool = _shared_pool_service()
         try: shared = pool.stock_pool_status() if pool is not None else None
@@ -227,7 +234,7 @@ class QuoteService:
             main_count = sum(1 for v in self._stock_assignments.values() if v == "main")
             main_codes = list(self._stock_subscriptions.keys())
             shared_capacity = shared["capacity"] if shared else 0
-            return {"enabled": self.state.logged_in, "active_subscription_count": len(main_codes) + len(shared_codes), "subscription_limit": self._stock_subscription_limit + shared_capacity, "main_connection_limit": self._stock_subscription_limit, "main_connection_active_count": main_count, "shared_pool_active_count": len(shared_codes), "shared_pool_capacity": shared_capacity, "shared_pool_enabled": shared_stock_pool_enabled(), "shared_pool": shared, "eviction_policy": "group_stocks_first", "cached_quote_count": len(self._stock_ticks), "last_stock_quote_time": datetime.fromtimestamp(latest, TW_TZ).isoformat() if latest else None, "stock_quote_age_seconds": age, "stock_quote_stale": age is not None and age > self._stale_seconds, "active_codes": main_codes + shared_codes, "errors": dict(self._stock_errors)}
+            return {"enabled": self.state.logged_in, "active_subscription_count": len(main_codes) + len(shared_codes), "subscription_limit": self._stock_subscription_limit + shared_capacity, "main_connection_limit": self._stock_subscription_limit, "main_connection_active_count": main_count, "main_connection_never_ticked": main_count > 0 and self.state.last_quote_timestamp is None, "shared_pool_active_count": len(shared_codes), "shared_pool_capacity": shared_capacity, "shared_pool_enabled": shared_stock_pool_enabled(), "shared_pool": shared, "eviction_policy": "group_stocks_first", "cached_quote_count": len(self._stock_ticks), "last_stock_quote_time": datetime.fromtimestamp(latest, TW_TZ).isoformat() if latest else None, "stock_quote_age_seconds": age, "stock_quote_stale": age is not None and age > self._stale_seconds, "active_codes": main_codes + shared_codes, "errors": dict(self._stock_errors)}
 
     def get_active_stock_codes(self) -> list[str]:
         # 主力副圖收集器用這份名單落盤：共享連線上的股票也要算進來

@@ -373,9 +373,9 @@ def _data_key() -> tuple:
                 key.append(None)
     key.append(tuple(recent_bar_dates(1)))
     try:
-        from price_adjust import events_version
+        import share_changes
 
-        key.append(events_version())   # 還原事件有變：補算均線的守門條件也變
+        key.append(share_changes.version())   # 還原事件有變：補算均線的守門條件也變；除權事件有變：單季 EPS 換算的股數也變
     except Exception:  # noqa: BLE001
         key.append(None)
     return tuple(key)

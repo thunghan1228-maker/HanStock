@@ -120,19 +120,23 @@ def _refs(pe: dict[str, dict[str, Any]]) -> tuple[dict[str, float], float | None
 
 
 def _fin_eps4() -> tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]]]:
-    """({代號: 財報近 4 季 EPS}, {代號: 單季（新到舊）})；財報表還沒有資料就都空的。"""
-    from financials import all_singles, eps4_of
+    """({代號: 財報近 4 季 EPS}, {代號: 單季（新到舊）})；財報表還沒有資料就都空的。
+    最新財報公布以後才分割、配股的（2026-12-27）：EPS 換成現在的股數，才能跟現在的股價比。"""
+    from financials import all_singles, eps4_of, eps_now_factor
 
     try:
         singles = all_singles()
     except Exception:  # noqa: BLE001
         return {}, {}
-    out = {}
+    out, shown = {}, dict(singles)
     for code, rows in singles.items():
+        factor = eps_now_factor(rows)
+        if factor != 1:
+            rows = shown[code] = [{**q, "eps": round(q["eps"] * factor, 2) if q["eps"] is not None else None} for q in rows]
         got = eps4_of(rows)
         if got:
             out[code] = got
-    return out, singles
+    return out, shown
 
 
 def _build() -> dict[str, Any]:

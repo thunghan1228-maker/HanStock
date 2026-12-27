@@ -5,6 +5,7 @@ mops-financials 排程）抓到 data 分支 tpex/fin-YYYYQn.json，清單在 tpe
 彙總表的數字是「今年累計到該季」：營業收入、營業利益（千元）、基本每股盈餘（元）。
 單季＝這季累計 − 同年上一季累計（第 1 季就是累計本身）；第 4 季＝全年 − 前三季累計。
 近 4 季 EPS＝最近 4 個連續單季相加（交易所的本益比要等它自己換季，財報一公布這裡就跟上）。
+年中股數變了（分割、變更面額、彌補虧損減資、股票股利）：以前各季的 EPS 先換成最新一季財報的股數再相減、相加、比較（_restated）。
 營益率＝單季營業利益 ÷ 單季營業收入（金融業沒有營業收入／營業利益就不算）。
 
 2026-10-29 使用者：老師頁有「Q3 季報 EPS 族群分析、多觀察分析」——彙總表再多存營業毛利、稅後淨利（單季毛利率、淨利率、三率三升、毛利率比上季多／少
@@ -16,14 +17,17 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Optional
 
 import day_versions
+import share_changes
 from chips_daily import _default_fetcher, _mirror_url
 from database import get_connection, initialize_database
+from share_changes import ShareChange
 
 logger = logging.getLogger(__name__)
 TW_TZ = timezone(timedelta(hours=8))
@@ -138,18 +142,102 @@ def _minus(a: Any, b: Any) -> float | None:
     return None if a is None or b is None else a - b
 
 
-def _singles_from(cum: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
-    """一檔各季累計 → 單季（新到舊）。缺上一季累計的季（第 1 季除外）算不出來就跳過。"""
+# ------------------------------------------------------------------ 股數變動：EPS 換成同一個股數（2026-12-27）
+# 每股盈餘用「財報核准當時」的股數算：會計準則規定季底以後、財報核准以前發生的分割、股票股利也要回頭改進去，之後才發生的當然改不到。
+# 所以一件事算進哪一份財報，看的是公布那時候、不是季底。拿 2024～2026 年櫃買配股 10% 以上和減資的公司，用「淨利 ÷ EPS」反推股數逐件對過：
+# - 分割、配股：7 月底以前除權的，第 2 季財報（8/14 截止）就已經是新股數；8 月才除權的幾乎都到第 3 季財報才換
+#   （財報多半在截止日前一兩週就核准了；10/31 除權的，第 3 季財報已經換了，12 月的要到年報）→ 截止日前 REPORT_LEAD_DAYS 天為界。
+# - 彌補虧損減資：事件日是「恢復買賣」那天，減資基準日早一個月左右 → 截止日後 LOSS_REDUCTION_LAG_DAYS 天為界。
+# 界線附近總有幾家不一樣：反推股數在前一份／後一份財報剛好跳了那個倍數、而照日期那一份沒有跳，才改放那一份。
+# 反推股數只當這種旁證、不當通則（表上的淨利含非控制權益，有些公司每季都會跳）；沒有事件的股票一律不動。
+REPORT_LEAD_DAYS = 14
+LOSS_REDUCTION_LAG_DAYS = 20
+IMPLIED_MIN_EPS = 0.5         # EPS 只有兩位小數，太小反推出來的股數不準
+CHECK_MIN_CHANGE = 0.015      # 股數變動不到 1.5% 的不拿反推股數改日期（EPS 四捨五入的誤差就有這麼大）
+STEADY = 0.02                 # 配股率要靠反推股數的（證交所的除權息）：變動前兩份財報的反推股數差 2% 以內才可信
+
+
+def _next(season: str) -> str:
+    y, q = int(season[:4]), int(season[5])
+    return f"{y + 1}Q1" if q == 4 else f"{y}Q{q + 1}"
+
+
+def _home_by_date(event: ShareChange) -> str:
+    """照日期，這件事最早算進哪一季的財報。"""
+    shift = timedelta(days=LOSS_REDUCTION_LAG_DAYS if event.loss else -REPORT_LEAD_DAYS)
+    season = f"{int(event.date[:4]) - 1}Q3"
+    while date.fromisoformat(published_on(season)) + shift < date.fromisoformat(event.date):
+        season = _next(season)
+    return season
+
+
+def _place(events: list[ShareChange], cum: dict[str, dict[str, Any]]) -> list[tuple[str, float, str]]:
+    """[(事件日, 一股變成幾股, 最早已經用新股數的那一季)]。"""
+    shares = {s: c["net"] / c["eps"] for s, c in cum.items()
+              if c.get("net") and c.get("eps") and abs(c["eps"]) >= IMPLIED_MIN_EPS and c["net"] / c["eps"] > 0}
+    homes = [_home_by_date(e) for e in events]
+    out: list[tuple[str, float, str]] = []
+
+    def jump(season: str, skip: int) -> float | None:
+        """這一季財報的反推股數是上一季的幾倍（同一季的其他事件先除掉）。"""
+        now, before = shares.get(season), shares.get(_prev(season))
+        if not now or not before:
+            return None
+        others = math.prod(e.ratio for i, e in enumerate(events) if i != skip and homes[i] == season and e.ratio)
+        return now / before / others
+
+    for i, event in enumerate(events):
+        home, ratio = homes[i], event.ratio
+        near = (_prev(home), _next(home))
+        if ratio is None:         # 證交所的除權息：配股率從反推股數來，要在 1～上限之間、而且變動前股數是穩的
+            here = jump(home, i)
+            for season in (home, *near) if here and abs(here - 1) <= STEADY else (home,):
+                got, before = jump(season, i), jump(_prev(season), i)
+                if got and before and abs(before - 1) <= STEADY and 1 + STEADY < got <= event.upper * (1 + STEADY / 2):
+                    home, ratio = season, min(got, event.upper)
+                    break
+            if ratio is None:
+                continue          # 分不出來：照舊不動
+        elif abs(ratio - 1) >= CHECK_MIN_CHANGE:
+            def fit(season: str) -> float | None:      # 1＝剛好在這一份換股數、0＝這一份沒有換
+                got = jump(season, i)
+                return math.log(got) / math.log(ratio) if got else None
+
+            here = fit(home)
+            if (abs(here) <= 0.35) if here is not None else (abs(math.log(ratio)) >= math.log(1.25)):
+                fits = [s for s in near if abs((fit(s) or 0) - 1) <= 0.2]
+                if len(fits) == 1:
+                    home = fits[0]
+        homes[i] = home
+        out.append((event.date, ratio, home))
+    return out
+
+
+def _restated(cum: dict[str, dict[str, Any]], placed: list[tuple[str, float, str]]) -> dict[str, float | None]:
+    """{季: 累計 EPS，換成最新一季財報的股數}。沒有股數變動＝原樣。"""
+    latest = max((s for s, c in cum.items() if c["eps"] is not None), default="")
+    out = {}
+    for season, c in cum.items():
+        factor = math.prod(ratio for _day, ratio, home in placed if season < home <= latest)
+        out[season] = c["eps"] / factor if c["eps"] is not None and factor != 1 else c["eps"]
+    return out
+
+
+def _singles_from(cum: dict[str, dict[str, Any]], events: list[ShareChange] | None = None) -> list[dict[str, Any]]:
+    """一檔各季累計 → 單季（新到舊）。缺上一季累計的季（第 1 季除外）算不出來就跳過。
+    events＝這檔的股數變動：EPS 全部換成最新一季財報的股數（那一季跟財報寫的一樣），每一列多帶 shareChanges 給 eps4_steps、eps_now_factor 用。"""
     out = []
+    placed = _place(events, cum) if events else []
+    eps_of = _restated(cum, placed)
     for season in sorted(cum, reverse=True):
         c = cum[season]
         if season.endswith("Q1"):
-            eps, rev, opi, gro, net = c["eps"], c["revenue"], c["op_income"], c.get("gross"), c.get("net")
+            eps, rev, opi, gro, net = eps_of[season], c["revenue"], c["op_income"], c.get("gross"), c.get("net")
         else:
             p = cum.get(_prev(season))
             if p is None:
                 continue
-            eps, rev, opi = _minus(c["eps"], p["eps"]), _minus(c["revenue"], p["revenue"]), _minus(c["op_income"], p["op_income"])
+            eps, rev, opi = _minus(eps_of[season], eps_of[_prev(season)]), _minus(c["revenue"], p["revenue"]), _minus(c["op_income"], p["op_income"])
             gro, net = _minus(c.get("gross"), p.get("gross")), _minus(c.get("net"), p.get("net"))
         margin = round(opi / rev * 100, 1) if rev and opi is not None and rev > 0 else None
         out.append({"season": season, "label": label(season), "eps": round(eps, 2) if eps is not None else None,
@@ -160,16 +248,22 @@ def _singles_from(cum: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
                             "om": opi / rev * 100 if rev and opi is not None and rev > 0 else None,
                             "nm": net / rev * 100 if rev and net is not None and rev > 0 else None},
                     "firstSeen": c.get("first_seen"), "known": bool(c.get("known"))})
+    if placed:
+        latest = max((s for s, c in cum.items() if c["eps"] is not None), default="")
+        changes = [(day, ratio, home <= latest) for day, ratio, home in placed]      # (事件日, 一股變幾股, 最新財報算進去了沒)
+        for row in out:
+            row["shareChanges"] = changes
     return out
 
 
 def all_singles() -> dict[str, list[dict[str, Any]]]:
-    """{代號: 單季（新到舊）}（財報有更新才重算）。"""
+    """{代號: 單季（新到舊）}（財報、股數變動的事件有更新才重算）。"""
     initialize_database()
+    events_key = share_changes.version()
     with get_connection() as connection:
         _schema(connection)
         key_row = connection.execute("SELECT COUNT(*) AS n, MAX(updated_at) AS u FROM fin_season_cum").fetchone()
-        key = (key_row["n"], key_row["u"])
+        key = (key_row["n"], key_row["u"], *events_key)
         with _lock:
             if _cache["key"] == key and _cache["singles"] is not None:
                 return _cache["singles"]
@@ -179,7 +273,12 @@ def all_singles() -> dict[str, list[dict[str, Any]]]:
         by_code.setdefault(str(r["code"]), {})[str(r["season"])] = {
             "revenue": r["revenue"], "op_income": r["op_income"], "eps": r["eps"], "gross": r["gross"], "net": r["net"],
             "first_seen": r["first_seen"], "known": r["known"]}
-    singles = {code: _singles_from(cum) for code, cum in by_code.items()}
+    try:
+        changes = share_changes.load()
+    except Exception:  # noqa: BLE001  事件表讀不到：先不換算股數（跟以前一樣），不要讓整份季報出不來；下次再試
+        logger.warning("股數變動的事件讀不到，單季 EPS 先不換算股數", exc_info=True)
+        changes, key = {}, None
+    singles = {code: _singles_from(cum, changes.get(code)) for code, cum in by_code.items()}
     with _lock:
         _cache.update({"key": key, "singles": singles})
     return singles
@@ -241,14 +340,35 @@ def published_on(season: str) -> str:
     return f"{y + 1 if q == 4 else y}-{DEADLINE[q]}"
 
 
+def _share_factor(singles: list[dict[str, Any]], day: str) -> float:
+    """單季 EPS（最新一季財報的股數）× 這個＝換成 day 那天的股數，才能跟那天的股價比。"""
+    factor = 1.0
+    for when, ratio, included in (singles[0].get("shareChanges") or ()) if singles else ():
+        if included and when > day:
+            factor *= ratio
+        elif not included and when <= day:
+            factor /= ratio
+    return factor
+
+
+def eps_now_factor(singles: list[dict[str, Any]], today: str | None = None) -> float:
+    """最新一季財報公布以後才除權／分割的，拿現在的股價算本益比時近 4 季 EPS 要再乘上這個（平常＝1）。"""
+    return _share_factor(singles, today or datetime.now(TW_TZ).strftime("%Y-%m-%d"))
+
+
 def eps4_steps(singles: list[dict[str, Any]]) -> list[tuple[str, float]]:
-    """[(從哪天起, 近 4 季 EPS)]（舊到新）：每一季的公布期限一到，近 4 季 EPS 換成含那一季的合計。"""
+    """[(從哪天起, 近 4 季 EPS)]（舊到新）：每一季的公布期限一到，近 4 季 EPS 換成含那一季的合計。
+    股數有變動的：每一段都是那幾天的股數（配沒還原的股價用），除權／分割那天多換一次。"""
     steps = []
     for s in sorted(singles, key=lambda x: x["season"]):
         got = eps4_of(singles, s["season"])
         if got:
             steps.append((published_on(s["season"]), got["eps4"]))
-    return steps
+    changes = [c[0] for c in singles[0].get("shareChanges") or ()] if singles else []
+    if not changes or not steps:
+        return steps
+    days = sorted({day for day, _e in steps} | {day for day in changes if day > steps[0][0]})
+    return [(day, round([e for start, e in steps if start <= day][-1] * _share_factor(singles, day), 2)) for day in days]
 
 
 # ------------------------------------------------------------------ 季報 EPS 榜（2026-10-29 使用者：老師頁的 Q3 季報 EPS 族群分析、多觀察分析）

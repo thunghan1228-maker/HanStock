@@ -76,6 +76,7 @@ def _recover_if_stock_ticks_stale(service, status: dict) -> dict:
         stockQuoteStale=stale,
         stockActiveSubscriptionCount=health.get("active_subscription_count"),
         stockCachedQuoteCount=health.get("cached_quote_count"),
+        mainConnectionNeverTicked=bool(health.get("main_connection_never_ticked")),   # 只有主連線斷：reconnect_monitor 只重連主連線，不動共享連線
         watchdogThresholdSeconds=STALE_SECONDS,
     )
     if not _market_session_open() or not stale:
@@ -111,7 +112,8 @@ def _check_preopen_session(service, now: datetime | None = None) -> bool:
 
     2026-12-26 例行檢查：週末部署後行情 Session 斷掉，原本要等開盤後 90 秒（09:03 前後）才發現、再重連一兩分鐘，
     開盤那幾分鐘的大單、主力都沒收到。只要收到任何一檔的試撮就算連線正常。永豐的試撮有時候很少（11/23 只有 2 檔），所以
-    啟動後收過報價的（前一天正常）不在這裡重連，照舊交給開盤後的檢查；每天 08:45 有沒有試撮記在狀態 preopenTicksSeen、preopenTickStocks（幾檔），之後才知道正常的日子會不會是 0。"""
+    啟動後收過報價的（前一天正常）不在這裡重連，照舊交給開盤後的檢查。2026-12-27：共享連線收過、主連線從啟動到現在一筆都沒有，
+    就只重連主連線（共享連線好好的，不重建）。每天 08:45 有沒有試撮記在狀態 preopenTicksSeen、preopenTickStocks（幾檔），之後才知道正常的日子會不會是 0。"""
     global _preopen_done, _subscribed_at
     current = (now or datetime.now(TW_TZ)).astimezone(TW_TZ)
     today = current.strftime("%Y-%m-%d")
@@ -124,6 +126,14 @@ def _check_preopen_session(service, now: datetime | None = None) -> bool:
         return False
     age = health.get("stock_quote_age_seconds")
     since = datetime.combine(current.date(), PREOPEN_TICKS_FROM, TW_TZ).timestamp()
+    settled = _subscribed_at is not None and time.monotonic() - _subscribed_at >= PREOPEN_SETTLE_SECONDS
+    if age is not None and health.get("main_connection_never_ticked"):
+        if not settled or not service.recover_transient_p2p_session("盤前主連線啟動後一筆都沒收過，開盤前先重連主連線"):
+            return False
+        _preopen_done = today
+        get_intraday_large_order_monitor().update_status(preopenMainRecoveryAt=current.isoformat(timespec="seconds"))
+        logger.warning("盤前主連線啟動後一筆都沒收過（共享連線有），開盤前先重連主連線")
+        return True
     if age is not None:
         _preopen_done = today
         monitor = get_intraday_large_order_monitor()
@@ -133,7 +143,7 @@ def _check_preopen_session(service, now: datetime | None = None) -> bool:
         if not alive:
             logger.warning("盤前 08:30 起一筆試撮都沒有（啟動後收過報價，先不重連）")
         return False
-    if _subscribed_at is None or time.monotonic() - _subscribed_at < PREOPEN_SETTLE_SECONDS:
+    if not settled:
         return False
     from stock_futures_service import get_stock_futures_quote_service
 
