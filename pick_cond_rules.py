@@ -68,7 +68,8 @@ class Series:
         self.V = [x if x and x > 0 else 0 for x in v]
         self.n = len(self.C)
         self._memo: dict[Any, Any] = {}
-        self._longer, self._skip = self, 0
+        self._longer: Series | None = None      # 從哪一段切下來的（沒切過＝None；不要放自己，不然自己指著自己，要等 GC 才收得掉）
+        self._skip = 0
 
     @classmethod
     def of(cls, bars: Sequence[dict[str, Any]]) -> "Series":
@@ -299,7 +300,7 @@ class Series:
 
     def fox(self, i: int) -> int:
         """九尾狐：20、50、100 三組 DMI 在同一邊，而且三條 ADX 都比前一根高（網頁副圖的 rows[3]）。"""
-        if self._longer is not self:
+        if self._longer is not None:
             return self._longer.fox(i + self._skip)
         groups = [self.dmi(n) for n in FOX_LENS]
         d = [x[0][i] for x in groups]

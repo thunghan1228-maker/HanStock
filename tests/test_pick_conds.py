@@ -168,16 +168,28 @@ class MarketTests(DbCase):
             for frame, raw in raws.items():
                 self.assertEqual({k: raw[k] for k in ("status", "v", "date", "tf", "complete")}, {"status": "ok", "v": 1, "date": day, "tf": frame, "complete": outs[frame]["complete"]})
                 self.assertEqual((raw["fields"], {len(r) for r in raw["rows"]}, len(raw["rows"])), (pc.MA_FIELDS, {42}, len(raw["codes"])))
-                for code in ("9101", "9102", "9106"):
-                    bars = [b for b in adjust_daily_bar_dicts(code, load_daily_bars(code, limit=780))[0] if str(b["ts"])[:10] <= day]
+                for code in ("9101", "9102", "9105", "9106"):                          # 9105 最新那天除息：前一天的還原量跟真的成交量不一樣
+                    daily = load_daily_bars(code, limit=780)
+                    real = [b["volume"] for b in daily if str(b["ts"])[:10] <= day]
+                    volumes = [real[-1], sum(real[-20:]) / 20]
+                    bars = [b for b in adjust_daily_bar_dicts(code, daily)[0] if str(b["ts"])[:10] <= day]
                     t = rules.Series.of(bars)
-                    volumes = [t.V[-1], sum(t.V[-20:]) / 20]
                     if frame != "d":
                         marks = pc._period_keys([str(b["ts"])[:10] for b in bars])
                         t = pc._Long(t, [marks[str(b["ts"])[:10]][frame == "m"] for b in bars]).upto(len(bars) - 1)
                     want = [None if x is None else float(f"{x:.6g}") for x in (*rules.ma_row(t, t.n - 1), *volumes)]
                     self.assertEqual(raw["rows"][raw["codes"].index(code)], want, (day, frame, code))
         self.assertEqual(len(sigs), 3)
+
+    def test_volumes_are_the_ones_on_the_lamp_list(self):
+        """v、v20 是真的成交張數（沒還原），跟 /api/hub/lamp4 同一天的 vol、v20 一樣：網頁拿哪一份套量的門檻都是同一批股票。"""
+        self._market()
+        fv._book = fv.build(pause=0)
+        self._run()
+        for day in WEEKDAYS[:3]:
+            raw, lamp = json.loads(gzip.decompress(pc.ma_blob(day))), [dict(zip(lamp4.FIELDS, r)) for r in lamp4.payload(date=day)["rows"]]
+            at = [raw["fields"].index(k) for k in ("v", "v20")]
+            self.assertEqual([(c, *(r[k] for k in at)) for c, r in zip(raw["codes"], raw["rows"])], [(r["code"], *(float(f"{r[k]:.6g}") for k in ("vol", "v20"))) for r in lamp], day)
 
     def test_raw_numbers_give_the_same_answer_as_the_conditions(self):
         """網頁拿原料自己比出來的，跟後端算好的同一條一樣（6 位有效數字夠用）。"""
@@ -573,6 +585,17 @@ class ServiceTests(DbCase):
             _insert(_bars("9109", [(100.0, 101.0, 99.0, 100.0, 0)] * 30, end=DAY))
             self._run()
         self.assertEqual(len(pc.payload()["codes"]), 9)
+
+    def test_a_stock_that_breaks_halfway_is_left_out_everywhere(self):
+        """日線算完、週線才壞掉的那檔：每一份都不列。只有日線列的話，後面每一檔的索引都會差一格，sig 卻一樣。"""
+        self._bars_in()
+        _insert(_bars("9103", _flat(29) + [(100.0, 101.0, 99.0, 100.5, 30000)], end=DAY))
+        real = pc._Long.upto
+        with patch.object(pc._Long, "upto", lambda long, last: 1 / 0 if long.s.C[-1] == 100.5 else real(long, last)):
+            self._run()
+        for day in WEEKDAYS[:3]:
+            outs = [pc.payload(day, f) for f in pc.FRAMES] + [json.loads(gzip.decompress(pc.ma_blob(day, f))) for f in pc.FRAMES]
+            self.assertEqual({(x["sig"], tuple(x["codes"])) for x in outs}, {(outs[0]["sig"], tuple(f"{9101 + k}" for k in range(10) if k != 2))}, day)
 
     def test_old_days_are_pruned(self):
         for i, day in enumerate(WEEKDAYS[:9]):

@@ -56,7 +56,7 @@ NOTE = ("每一條條件符合的股票（codes 的索引）；_u＝多方、_d�
         "sig 一樣的幾份（日、週、月、/api/hub/pick-ma）codes 才一樣。只是名單，不是買賣訊號。")
 MA_FIELDS = [*rules.ROW_FIELDS, "v", "v20"]
 MA_NOTE = ("rows 跟 codes 一檔對一檔，每一列照 fields 的順序；_1＝前一根。c＝還原收盤、e＝指數均線、m＝均線、s＝收盤的標準差（母體）、t9＝轉換線、k26＝樞紐線，"
-           "v＝當天量、v20＝20 日均量（含當天）：張，週線、月線給的也是當天的。K 棒不夠＝null，數字留 6 位有效數字。只是算條件的原料，不是買賣訊號。")
+           "v＝當天量、v20＝20 日均量（含當天）：真的成交張數（沒還原），週線、月線給的也是當天的。K 棒不夠＝null，數字留 6 位有效數字。只是算條件的原料，不是買賣訊號。")
 
 _started = False
 _lock = threading.Lock()
@@ -307,13 +307,18 @@ def build_day(days: Sequence[str], *, codes: Sequence[str] | None = None, pause:
                 if fresh:
                     marks.update(_period_keys(fresh))
                 longer = {f: _Long(full, [marks[d][k] for d in stamps]) for k, f in enumerate(("w", "m"))}
+                done: list[tuple[_Sheet, tuple]] = []                                    # 整檔都算好才一起放進去：算到一半壞掉的，每一份都不列
                 for d, i in at.items():
                     limit = _limit_mark(raw, i, bases.get(code, ()), events.get(code, ()), len(raw) < LONG_WINDOW)
-                    volume = (full.V[i], full.vol_avg(20, i) if i >= 19 else None)
-                    sheets[d]["d"].add(code, [*rules.evaluate(daily, i - cut), limit], i - cut + 1, rules.quad(daily, i - cut), [*rules.ma_row(full, i), *volume])
+                    traded = [b["volume"] for b in raw[max(i - 19, 0):i + 1]]            # 真的成交張數（沒還原），跟 lamp4 名單上的 vol、v20 一樣
+                    volume = (traded[-1], sum(traded) / 20 if len(traded) == 20 else None)
+                    done.append((sheets[d]["d"], ([*rules.evaluate(daily, i - cut), limit], i - cut + 1, rules.quad(daily, i - cut), [*rules.ma_row(full, i), *volume])))
                     for f, long in longer.items():
                         t = long.upto(i)
-                        sheets[d][f].add(code, [*rules.evaluate(t, t.n - 1), None], t.n, rules.quad(t, t.n - 1), [*rules.ma_row(t, t.n - 1), *volume])
+                        done.append((sheets[d][f], ([*rules.evaluate(t, t.n - 1), None], t.n, rules.quad(t, t.n - 1), [*rules.ma_row(t, t.n - 1), *volume])))
+                for sheet, row in done:
+                    sheet.add(code, *row)
+                for d, i in at.items():
                     refs[d][code] = _Ref(code, events.get(code, ()), d, stamps[i - 1] if i else None, float(raw[i - 1]["close"]) if i else None)
             except Exception:  # noqa: BLE001 - 一檔算不出來不擋別檔
                 logger.warning("條件名單：%s 算不出來", code, exc_info=True)

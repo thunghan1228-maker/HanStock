@@ -3,6 +3,7 @@ K 棒不夠＝None；天燈跟 lamp4.py 一樣；九尾狐、大龍門、萬紫�
 黃布林那一組、大龍門、一目、四項另外用最直接的寫法（by_hand）每一根重算一次來對。"""
 from __future__ import annotations
 
+import gc
 import json
 import math
 import random
@@ -341,6 +342,25 @@ class IndicatorTests(Base):
             alone = Series(short.O, short.H, short.L, short.C, short.V)
             differ += sum(alone.fox(i) != full.fox(i + 270) for i in range(102, 150))
         self.assertGreater(differ, 0)                                                     # 只拿短的那段自己算，真的會不一樣
+
+
+    def test_a_finished_stock_is_freed_right_away(self):
+        """一檔算完就放掉，不用等 GC：全市場九千多段全靠 GC 收，會多佔記憶體，GC 也會一直跑、擋到別的請求。"""
+        def alive():
+            return sum(isinstance(x, Series) for x in gc.get_objects())
+        gc.collect()
+        before = alive()
+        gc.disable()
+        try:
+            full = series(noise(1, 420))
+            for t in (full, full.tail(365)):
+                rules.evaluate(t, t.n - 1)
+                rules.quad(t, t.n - 1)
+                rules.ma_row(t, t.n - 1)
+            del full, t
+            self.assertEqual(alive(), before)
+        finally:
+            gc.enable()
 
 
 class BandTests(Base):
