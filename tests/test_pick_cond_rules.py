@@ -472,7 +472,7 @@ class CloudTests(Base):
 class QuadTests(Base):
     """乖離／均線四項：至少幾項同方向。"""
     def test_at_least(self):
-        self.up("quad2", path([100.0] * 50 + [103]))                                      # 黃布林、均線助漲
+        self.up("quad2", path([100.0] * 50 + [103]))                                      # 黃布林、均線雙助漲
         self.up("quad3", path([100.0] * 52 + [103]))                                      # 再加二線貼合
         self.up("quad4", path([100.0] * 101 + [103]))                                     # 再加九尾狐
         for key in ("quad2", "quad3", "quad4"):
@@ -480,6 +480,22 @@ class QuadTests(Base):
         self.assertEqual(rules.quad(series(path([100.0] * 101 + [103])), 101), (15, 0))
         self.assertEqual(rules.quad(series(mirror(path([100.0] * 50 + [103]))), 50), (0, 9))
         self.assertEqual(rules.quad(series(path([100.0] * 5)), 4), (0, 0))                # K 棒不夠的當沒亮
+
+    def test_dual_needs_both_lines_opening(self):
+        """均線雙助漲：月線、季線的「指數均線減簡單均線」要一起往上（往下）張開，只有一條不算。"""
+        def at(closes):
+            t = series(path(closes))
+            return t.rising(t.n - 1)
+        up = [100.0] * 60 + [103, 105]
+        self.assertEqual((at(up), at([200 - c for c in up])), (1, -1))
+        self.assertEqual(at([100.0] * 62), 0)                                             # 沒動＝兩邊都不算
+        # 月線的差值已經縮回來、季線的還在張開：只剩一條，不算
+        t = series(path([100.0] * 60 + [100 + k for k in range(1, 26)]))
+        gap = lambda n, i: t.ema(n)[i] - t.ma(n, i)                                      # noqa: E731
+        i = t.n - 1
+        self.assertLess(gap(20, i), gap(20, i - 1))
+        self.assertGreater(gap(50, i), gap(50, i - 1))
+        self.assertEqual(t.rising(i), 0)
 
     def test_counts(self):
         """兩邊各數各的：每一種組合都看有沒有數對。"""
@@ -570,7 +586,11 @@ def by_hand(bars, fox):
         return mark(s) if start <= apart and any(min(start, k) == 0 for k in lamps) else 0
 
     touch = cloud(last) if mid(26, last) == mid(52, last) or mid(9, last) == mid(26, last) else 0
-    rising = out(ema(3, last), 20, 1, last) if opened(20, last) else 0
+    def gap(n, i):
+        return ema(n, i) - sum(C[i - n + 1:i + 1]) / n
+
+    opens = {(round(gap(n, last) - gap(n, last - 1), 9) > 0) - (round(gap(n, last) - gap(n, last - 1), 9) < 0) for n in (20, 50)}
+    rising = opens.pop() if len(opens) == 1 else 0
     four = (yellow(last), fox, touch, rising)
     fish = {out(C[last], 50, 3, last), out(C[last], 120, 3, last)}
     conv = [(mid(9, i) > mid(26, i)) - (mid(9, i) < mid(26, i)) for i in (last, last - 1)]

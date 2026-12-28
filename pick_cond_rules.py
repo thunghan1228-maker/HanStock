@@ -26,9 +26,10 @@ SQUEEZE_DAYS, SQUEEZE_PART = 120, 0.2
 BOOM_DAYS, BOOM_TIMES = 20, 2.0
 FLIP_LOOKBACK, FLIP_RECENT = 60, 10
 GATE_LENS, GATE_TIMES, GATE_EMA = (50, 120, 240), 1.5, 5      # 大龍門，跟網頁的 KIT_GATE 一樣
-OPEN_TIMES = 3                     # 黃布林、三布林、均線助漲：看 3 倍標準差的上下軌有沒有張開
+OPEN_TIMES = 3                     # 黃布林、三布林：看 3 倍標準差的上下軌有沒有張開
 CLOUD = (9, 26, 52)                # 一目均衡表：轉換線、樞紐線、第二條雲帶
-QUAD_BITS = ("黃布林", "九尾狐", "二線貼合", "均線助漲（近似）")      # 乖離／均線四項，依序是 1、2、4、8
+DUAL_LENS = (20, 50)               # 均線雙助漲：月線、季線各用幾根
+QUAD_BITS = ("黃布林", "九尾狐", "二線貼合", "均線雙助漲")      # 乖離／均線四項，依序是 1、2、4、8
 ROW_EMAS, ROW_BANDS = (5, 10, 20, 50, 60, 120, 240), (20, 50, 60, 120, 240)
 
 
@@ -142,8 +143,16 @@ class Series:
         return self._mark("three", i, lambda: self.yellow(i) if self.yellow(i) and all(self.widening(n, i, OPEN_TIMES) for n in (120, 240)) else 0)
 
     def rising(self, i: int) -> int:
-        """均線助漲（近似）：20 根的通道張開，而且 3 根指數均線在 20 根布林 1 倍標準差的外面。空方＝助跌。"""
-        return self._mark("rising", i, lambda: self.beyond(self.ema(3)[i], 20, 1, i) if self.widening(20, i, OPEN_TIMES) else 0)
+        """均線雙助漲：月線（20 根）、季線（50 根）的「指數均線減簡單均線」都比前一根大（兩個一起往上張開）。都比前一根小＝雙助跌。"""
+        def opening(n: int) -> int:
+            e, gap = self.ema(n), EPS * abs(self.C[i])
+            d = (e[i] - self.ma(n, i)) - (e[i - 1] - self.ma(n, i - 1))
+            return 1 if d > gap else -1 if d < -gap else 0
+
+        def build() -> int:
+            s = opening(DUAL_LENS[0])
+            return s if s and s == opening(DUAL_LENS[1]) else 0
+        return self._mark("rising", i, build)
 
     def _mark(self, name: str, i: int, build: Callable[[], int]) -> int:
         return self._once((name, i), build)
@@ -783,7 +792,7 @@ rule("conv_new", 27)(lambda t, i: _cross(t.mid(9, i - 1), t.mid(26, i - 1), t.mi
 
 # 乖離／均線四項
 
-QUAD = ((1, 51, Series.yellow), (2, 102, Series.fox), (4, 53, Series.touch), (8, 21, Series.rising))      # 依序是 QUAD_BITS 那四項：(記號, 至少要幾根, 怎麼算)
+QUAD = ((1, 51, Series.yellow), (2, 102, Series.fox), (4, 53, Series.touch), (8, 51, Series.rising))      # 依序是 QUAD_BITS 那四項：(記號, 至少要幾根, 怎麼算)
 
 
 def quad(t: Series, i: int) -> tuple[int, int]:

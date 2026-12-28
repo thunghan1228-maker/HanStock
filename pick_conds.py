@@ -37,7 +37,7 @@ logger = logging.getLogger("hanstock.pick_conds")
 TW_TZ = timezone(timedelta(hours=8))
 
 VERSION = 1
-RULES_VERSION = 2                  # 規則改了就加一：存著的全部重算
+RULES_VERSION = 3                  # 規則改了就加一：存著的全部重算
 FRAMES = ("d", "w", "m")
 MA = "ma_"                         # 資料庫裡換參數原料那幾份叫 ma_d、ma_w、ma_m
 FRAME_LABEL = {"d": "日", "w": "週", "m": "月"}
