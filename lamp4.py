@@ -113,7 +113,8 @@ def _past_day(cnt: Sequence[int], raw: Sequence[dict[str, Any]], back: int, st: 
 def summarize(bars: Sequence[dict[str, Any]], raw: Sequence[dict[str, Any]] | None = None) -> dict[str, Any] | None:
     """bars＝一檔的還原日K（舊到新）。回最後一根的 {n, prev, run, c5, st, vol}；沒有K棒回 None。
     另外給 raw（沒還原的，跟 bars 一根對一根）時多兩個：back＝倒數第二、第三根各自當成最後一根的整理（_past_day）；
-    hist＝最近 HIST_DAYS 根（舊到新）每根的 (日期, 四樓梯：多方 1／空方 −1／都不是 0, 量, 沒還原的收盤, 還原收盤)，那幾天都不可能上榜的是空的。"""
+    hist＝最近 HIST_DAYS 根（舊到新）每根的 (日期, 四樓梯：多方 1／空方 −1／都不是 0, 量, 沒還原的收盤, 還原收盤)，那幾天都不可能上榜的是空的。
+    lv、end＝下一根要比的四組高低價、最後一根的還原收盤（next_sides、盤中預估用）。"""
     if not bars:
         return None
     lengths = reach(bars)
@@ -136,7 +137,22 @@ def summarize(bars: Sequence[dict[str, Any]], raw: Sequence[dict[str, Any]] | No
     paired = raw is not None and len(raw) == size
     back = [_past_day(cnt, raw, k, sts[k]) for k in past] if paired else []
     hist = _hist(bars, raw, first, sums) if paired else ()
-    return {**_tail(cnt), "st": sts[0], "vol": (raw or bars)[-1].get("volume"), "back": back, "hist": hist}
+    return {**_tail(cnt), "st": sts[0], "vol": (raw or bars)[-1].get("volume"), "back": back, "hist": hist, "lv": _levels(bars), "end": float(bars[-1]["close"])}
+
+
+def _levels(bars: Sequence[dict[str, Any]]) -> tuple[tuple[float, float] | None, ...]:
+    """下一根要跟誰比：四組各自最近 N 根的 (最高價, 最低價)（還原價）；不滿 N 根＝None。盤中預估（stair_live.py）用。"""
+    highs, lows = [float(b["high"]) for b in bars[-MAX_WINDOW:]], [float(b["low"]) for b in bars[-MAX_WINDOW:]]
+    return tuple((max(highs[-w:]), min(lows[-w:])) if len(highs) >= w else None for w in WINDOWS)
+
+
+def next_sides(lamp: dict[str, Any], close: float) -> list[int]:
+    """下一根收在 close（還原價）時四組各在哪一邊（天燈 1、地燈 −1、都還沒亮過 0）：站上前 N 根最高＝1、跌破最低＝−1、都沒有＝維持原來那一邊。跟 reach_of 同一個比法。"""
+    out = []
+    for level, st in zip(lamp["lv"], lamp["st"]):
+        lit = 0 if level is None else 1 if level[0] < close / (1 + EPS) else -1 if level[1] > close / (1 - EPS) else 0
+        out.append(lit or (st > 0) - (st < 0))
+    return out
 
 
 def _hist(bars: Sequence[dict[str, Any]], raw: Sequence[dict[str, Any]], first: int, sums: Sequence[int]) -> tuple[tuple[str, int, Any, float, float], ...]:

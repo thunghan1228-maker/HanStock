@@ -808,6 +808,15 @@ def get_stair_streak() -> dict[str, Any]:
     return payload()
 
 
+@app.get("/api/hub/stair-live")
+def get_stair_live() -> dict[str, Any]:
+    """老師連三買／連三賣的預估名單（2026-12-28 使用者：「另外做一個預估名單」；stair_live.py）：同一個規則，但用盤中現價當收盤來算；
+    收盤後、日K到齊就換成下一個交易日的預估。另外列「價格差 3% 以內」的。只用現成的報價和記憶體裡的日K，不問永豐。"""
+    from stair_live import payload
+
+    return payload()
+
+
 def _day_param(date: str | None) -> str | None:
     if date is None:
         return None
