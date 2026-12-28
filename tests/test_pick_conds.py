@@ -140,7 +140,7 @@ class MarketTests(DbCase):
         lit = 0
         for day in WEEKDAYS[:3]:
             out = pc.payload(day)
-            self.assertEqual(out["quad"]["bits"], ["黃布林", "九尾狐", "二線貼合", "均線助漲（近似）"])
+            self.assertEqual(out["quad"]["bits"], ["黃布林", "九尾狐", "二線貼合", "均線雙助漲"])
             for s in "ud":
                 dots = out["quad"][s]
                 self.assertTrue(all(0 < bits < 16 for _i, bits in dots) and [i for i, _b in dots] == sorted({i for i, _b in dots}))
