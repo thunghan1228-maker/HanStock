@@ -57,6 +57,14 @@ def side(s: int) -> int:
     return 1 if s > 0 else 2 if s < 0 else 0
 
 
+def _streak(ok: Callable[[int], bool], i: int) -> int:
+    """從第 i 根往回數，連續幾根成立。"""
+    n = 0
+    while i - n >= 0 and ok(i - n):
+        n += 1
+    return n
+
+
 class Series:
     """一檔的 K 棒（舊到新）。指標都是「只看前面」的，第 i 根的值不會被後面的 K 棒影響，所以前一天、前兩天直接看前面那一根就好；用到才算、算過就記著。"""
 
@@ -359,6 +367,95 @@ class Series:
         total = self._once(("stair", i), build)[0]
         return 1 if total == FULL else -1 if total == -FULL else 0
 
+    def stair_lean(self, i: int) -> int:
+        """四樓梯多空混合，偏多＝1、偏空＝−1：最短那一組（13 根）和另外至少一組偏多、也有偏空的，今天沒有亮地燈，也沒有哪一組今天才翻空（偏空反過來）。跟網頁「4樓梯多空混合（偏多）」同一條。"""
+        def sides(k: int) -> list[int]:
+            lengths = self.reach()
+            last = [next((x for x in (lengths[j] for j in range(k, -1, -1)) if x >= w or -x >= w), 0) for w in lamp4.WINDOWS]
+            return [1 if x > 0 else -1 if x < 0 else 0 for x in last]
+
+        def build() -> tuple[int]:
+            now, before, lit = sides(i), sides(i - 1), self.lights()[i]
+            for s in (1, -1):
+                if now[0] == s and s in now[1:] and -s in now and lit * s >= 0 and not any(a == -s and b == s for a, b in zip(now, before)):
+                    return (s,)
+            return (0,)
+        return self._once(("lean", i), build)[0]
+
+    # -------------------------------------------------------------- 平均K線（Heikin-Ashi）
+
+    def avg_bars(self) -> tuple[list[float], list[float], list[float], list[float]]:
+        """平均K線的 (開, 高, 低, 收)，跟網頁 K 線圖的「平均K」一樣：收＝(開＋高＋低＋收)÷4，開＝前一根平均K（開＋收）÷2，
+        第一根的開＝(開＋收)÷2，高低要包住平均的開和收。"""
+        def build() -> tuple[list[float], list[float], list[float], list[float]]:
+            O, H, L, C = [], [], [], []
+            for o, h, l, c in zip(self.O, self.H, self.L, self.C):  # noqa: E741
+                close = (o + h + l + c) / 4
+                start = (O[-1] + C[-1]) / 2 if O else (o + c) / 2
+                O.append(start)
+                C.append(close)
+                H.append(max(h, start, close))
+                L.append(min(l, start, close))
+            return O, H, L, C
+        return self._once("avg_bars", build)
+
+    def tone(self, i: int) -> int:
+        """平均K線的顏色：紅 1、綠 −1、開收一樣 0。"""
+        O, _H, _L, C = self.avg_bars()
+        return 1 if gt(C[i], O[i]) else -1 if gt(O[i], C[i]) else 0
+
+    def tone_run(self, i: int) -> int:
+        """平均K線到第 i 根連續幾根同色（紅＋、綠−；開收一樣＝0）。"""
+        s = self.tone(i)
+        return s * _streak(lambda j: self.tone(j) == s, i) if s else 0
+
+    def tone_before(self, i: int) -> int:
+        """今天剛翻色時，前面連續幾根不是今天這個顏色；今天不是剛翻＝0。"""
+        s = self.tone(i)
+        return _streak(lambda j: self.tone(j) != s, i - 1) if s and i and self.tone(i - 1) != s else 0
+
+    # -------------------------------------------------------------- 寶塔線
+
+    def towers(self) -> list[int]:
+        """每一根寶塔線的顏色（紅 1、綠 −1）：收盤站上前 20 根收盤的最高翻紅、跌破前 20 根收盤的最低翻綠，沒翻就跟前一根一樣（跟網頁副圖「K線對照（寶塔線 20）」同一條）。"""
+        def build() -> list[int]:
+            C, out = self.C, [1 if self.C[0] >= self.O[0] else -1] if self.n else []
+            for i in range(1, self.n):
+                w, s = C[max(0, i - TOWER_DAYS):i], out[-1]
+                out.append(-1 if s > 0 and gt(min(w), C[i]) else 1 if s < 0 and gt(C[i], max(w)) else s)
+            return out
+        return self._once("towers", build)
+
+    def tower_run(self, i: int) -> int:
+        """寶塔線到第 i 根連續幾根同色（紅＋、綠−）。"""
+        T = self.towers()
+        return T[i] * _streak(lambda j: T[j] == T[i], i)
+
+    def three_kinds(self, i: int) -> int:
+        """傳統K線、平均K線、寶塔線三種都是紅的＝1、都是綠的＝−1（傳統K線開收一樣的不算）。"""
+        s = self.towers()[i]
+        return s if self.tone(i) == s and (gt(self.C[i], self.O[i]) if s > 0 else gt(self.O[i], self.C[i])) else 0
+
+    def climb(self, i: int) -> int:
+        """收盤連續幾根比前一根高（＋）、低（−）；跟前一根一樣＝0。"""
+        C = self.C
+        if not i or same(C[i], C[i - 1]):
+            return 0
+        if C[i] > C[i - 1]:
+            return _streak(lambda j: j > 0 and gt(C[j], C[j - 1]), i)
+        return -_streak(lambda j: j > 0 and gt(C[j - 1], C[j]), i)
+
+    def body(self, i: int) -> float:
+        return abs(self.C[i] - self.O[i])
+
+    def red(self, i: int) -> bool:
+        """紅K：收盤比開盤高；開收一樣的，收盤比前一根高才算（一開盤就漲停鎖住的那種）。"""
+        return gt(self.C[i], self.O[i]) or (i > 0 and same(self.C[i], self.O[i]) and gt(self.C[i], self.C[i - 1]))
+
+    def black(self, i: int) -> bool:
+        """黑K：收盤比開盤低。開收一樣又沒漲的不算黑也不算紅。"""
+        return gt(self.O[i], self.C[i])
+
     # -------------------------------------------------------------- 萬紫千紅、量
 
     def power(self) -> list[float]:
@@ -411,7 +508,7 @@ class Series:
 
 Rule = Callable[[Series, int], int]
 RULES: list[tuple[str, int, Rule]] = []        # (名字, 至少要幾根, 怎麼算)
-TECH_PREFIXES = ("ma_", "bias", "k_", "hi", "near240", "up3", "up5", "limit", "kd_", "rsi_", "macd_", "dmi_", "bb_", "bl", "yb_", "yy_", "fish_", "gate_", "fox",
+TECH_PREFIXES = ("ma_", "bias", "k_", "k3_", "tw_", "hi", "near240", "up3", "up5", "limit", "kd_", "rsi_", "macd_", "dmi_", "bb_", "bl", "yb_", "yy_", "fish_", "gate_", "fox",
                  "cloud2_", "conv_", "lamp", "purple", "stair4_", "quad", "pw_")
 
 
@@ -639,6 +736,192 @@ def _k_inside(t: Series, i: int) -> int:
 def _k_rev(t: Series, i: int) -> int:
     o, c, pc = t.O[i], t.C[i], t.C[i - 1]
     return pair(gt(pc, o) and gt(c, pc), gt(o, pc) and gt(pc, c))
+
+
+# K線分頁「傳統K線」那一排（紅K、黑K 照 Series.red、Series.black；跟上面的長紅、吞噬、紅三兵是另外一套定義，名字分開）
+
+BIG_PCT, EAT_PCT, EAT_BODY, LOW_DAYS = 0.05, 0.02, 0.5, 20
+
+
+@rule("k_big5", 2)
+def _k_big5(t: Series, i: int) -> int:
+    """長紅（漲 5% 以上）：比前一根收盤漲 5% 以上，收盤不低於開盤。"""
+    o, c, pc = t.O[i], t.C[i], t.C[i - 1]
+    return pair(ge(c, pc * (1 + BIG_PCT)) and ge(c, o), ge(pc * (1 - BIG_PCT), c) and ge(o, c))
+
+
+@rule("k_top", 2)
+def _k_top(t: Series, i: int) -> int:
+    """紅K收最高：收盤就是當天最高。黑K收最低：收盤就是當天最低（一開盤就鎖在跌停的也算）。"""
+    c, pc = t.C[i], t.C[i - 1]
+    return pair(t.red(i) and ge(c, t.H[i]), ge(t.L[i], c) and (t.black(i) or (same(c, t.O[i]) and gt(pc, c))))
+
+
+@rule("k_eat", 6)
+def _k_eat(t: Series, i: int) -> int:
+    """紅吃黑K：昨天黑K、今天紅K 漲 2% 以上，收盤不低於昨天開盤；昨天那根實體不能太小（至少是到昨天為止 5 根平均的一半）。"""
+    o1, c, c1 = t.O[i - 1], t.C[i], t.C[i - 1]
+    if not ge(t.body(i - 1) * 5, sum(map(t.body, range(i - 5, i))) * EAT_BODY):
+        return 0
+    return pair(t.black(i - 1) and t.red(i) and ge(c, o1) and ge(c, c1 * (1 + EAT_PCT)),
+                t.red(i - 1) and t.black(i) and ge(o1, c) and ge(c1 * (1 - EAT_PCT), c))
+
+
+@rule("k_eat2", 4)
+def _k_eat2(t: Series, i: int) -> int:
+    """首連續紅吃紅：黑K之後剛連兩根紅K，今天收得比昨天高。"""
+    c, c1 = t.C[i], t.C[i - 1]
+    return pair(t.black(i - 2) and t.red(i - 1) and t.red(i) and gt(c, c1), t.red(i - 2) and t.black(i - 1) and t.black(i) and gt(c1, c))
+
+
+@rule("k_run3", 4)
+def _k_run3(t: Series, i: int) -> int:
+    """K線連3紅：連三根紅K，今天收得比昨天高。"""
+    days = (i - 2, i - 1, i)
+    return pair(all(map(t.red, days)) and gt(t.C[i], t.C[i - 1]), all(map(t.black, days)) and gt(t.C[i - 1], t.C[i]))
+
+
+# K線分頁「平均K線」那一排
+
+TOWER_DAYS = 20                    # 寶塔線：跟前 20 根的收盤比
+PIVOT_DAYS, PIVOT_BODY, PIVOT_PART = 5, 0.7, 0.75
+
+
+def _pivot(t: Series, i: int) -> int:
+    """變盤紅K：平均K線是紅的，但實體縮到近 5 根（含今天）平均的 7 成以下，而且有影線（實體不到整根的 75%）。綠的一樣算。"""
+    O, H, L, C = t.avg_bars()
+    body = abs(C[i] - O[i])
+    mean = sum(abs(C[j] - O[j]) for j in range(i - PIVOT_DAYS + 1, i + 1)) / PIVOT_DAYS
+    return t.tone(i) if ge(mean * PIVOT_BODY, body) and ge((H[i] - L[i]) * PIVOT_PART, body) else 0
+
+
+@rule("k_ha_run3", 4)
+def _k_ha_run3(t: Series, i: int) -> int:
+    """平均K線連3紅：連三根平均K紅，今天的平均收比昨天的平均收高。"""
+    C, run = t.avg_bars()[3], t.tone_run(i)
+    return pair(run >= 3 and gt(C[i], C[i - 1]), run <= -3 and gt(C[i - 1], C[i]))
+
+
+def _k_ha_turn(t: Series, i: int) -> int:
+    """平均K線翻紅：今天紅、前一根不是。"""
+    return side(t.tone(i)) if t.tone_before(i) else 0
+
+
+rule("k_ha_on", 2)(lambda t, i: side(t.tone(i)))
+rule("k_ha_turn", 2)(_k_ha_turn)
+rule("k_ha_eat2", 4)(lambda t, i: side(t.tone_run(i)) & _k_eat2(t, i) if abs(t.tone_run(i)) == 2 else 0)      # 平均K線剛連兩根紅，K線也是首連續紅吃紅
+rule("k_ha_pivot", 6)(lambda t, i: side(_pivot(t, i)))
+rule("k_ha_ma20", 20)(lambda t, i: _k_ha_turn(t, i) & pair(gt(t.C[i], t.ma(20, i)), gt(t.ma(20, i), t.C[i])))
+rule("k_ha_stair", 56)(lambda t, i: _k_ha_turn(t, i) & side(t.stair(i)))
+
+
+# 寶塔線：一根畫「前一根收盤到這一根收盤」，顏色看 Series.towers
+
+def _tower_edge(t: Series, i: int, pick: Callable[..., float]) -> bool:
+    """寶塔線這一根的低點（pick＝min）或高點（max）跟前一根一樣高。"""
+    C = t.C
+    return same(pick(C[i], C[i - 1]), pick(C[i - 1], C[i - 2]))
+
+
+def _tower_flat(t: Series, i: int, red: Callable[..., float], green: Callable[..., float]) -> int:
+    run = t.tower_run(i)                                                 # 今天才翻色的不算（那一根是從翻的價位切開的）
+    return pair(run >= 2 and _tower_edge(t, i, red), run <= -2 and _tower_edge(t, i, green))
+
+
+def _with_price(t: Series, i: int, s: int) -> int:
+    """方向是 s，而且今天收盤也往那一邊。"""
+    return side(s) & pair(gt(t.C[i], t.C[i - 1]), gt(t.C[i - 1], t.C[i]))
+
+
+rule("tw_on", 22)(lambda t, i: side(t.towers()[i]))
+rule("tw_turn", 22)(lambda t, i: side(t.towers()[i]) if t.towers()[i] != t.towers()[i - 1] else 0)
+rule("tw_high", 2)(lambda t, i: _with_price(t, i, 1) | _with_price(t, i, -1))
+rule("tw_eat2", 23)(lambda t, i: _with_price(t, i, t.tower_run(i)) if abs(t.tower_run(i)) == 2 else 0)
+rule("tw_run3", 24)(lambda t, i: _with_price(t, i, t.tower_run(i)) if abs(t.tower_run(i)) >= 3 else 0)
+rule("tw_low", 23)(lambda t, i: _tower_flat(t, i, min, max))              # 紅寶塔低走平；空方＝綠寶塔高走平
+rule("tw_top", 23)(lambda t, i: _tower_flat(t, i, max, min))              # 紅寶塔高走平；空方＝綠寶塔低走平
+
+
+# 三種K線（傳統K線、平均K線、寶塔線）一起看
+
+rule("k3_on", 22)(lambda t, i: side(t.three_kinds(i)))
+rule("k3_run", 23)(lambda t, i: side(t.three_kinds(i)) if t.three_kinds(i) == t.three_kinds(i - 1) else 0)
+rule("k3_lean", 57)(lambda t, i: side(t.three_kinds(i)) & side(t.stair_lean(i)))
+rule("k3_against", 57)(lambda t, i: side(t.stair_lean(i)) & side(-t.three_kinds(i)))      # 混合偏多可是三種都是綠的；空方反過來
+
+
+# K線分頁「我們加的」那一排
+
+@rule("k_gap3", 5)
+def _k_gap3(t: Series, i: int) -> int:
+    """跳空後三天沒補：三天前跳空，那天和後面三天的最低都還在缺口下緣上面。"""
+    j = i - 3
+    return pair(gt(min(t.L[j:i + 1]), t.H[j - 1]), gt(t.L[j - 1], max(t.H[j:i + 1])))
+
+
+@rule("k_trap", LOW_DAYS + 1)
+def _k_trap(t: Series, i: int) -> int:
+    """跌破前低又收回：今天最低跌破前 20 根的最低，收盤又回到那個低點上面，而且是紅K。"""
+    lo, hi = min(t.L[i - LOW_DAYS:i]), max(t.H[i - LOW_DAYS:i])
+    return pair(gt(lo, t.L[i]) and gt(t.C[i], lo) and t.red(i), gt(t.H[i], hi) and gt(hi, t.C[i]) and t.black(i))
+
+
+@rule("k_spring", LOW_DAYS + 6)
+def _k_spring(t: Series, i: int) -> int:
+    """破底翻：最近 5 根裡有一根收盤跌破它前面 20 根的最低，之後一直收在那個低點下面，今天收盤才站回來。"""
+    C = t.C
+    up = down = False
+    for j in range(i - 1, i - 6, -1):
+        lo, hi = min(t.L[j - LOW_DAYS:j]), max(t.H[j - LOW_DAYS:j])
+        up = up or (gt(C[i], lo) and all(gt(lo, x) for x in C[j:i]))
+        down = down or (gt(hi, C[i]) and all(gt(x, hi) for x in C[j:i]))
+    return pair(up, down)
+
+
+@rule("k_wrap2", 3)
+def _k_wrap2(t: Series, i: int) -> int:
+    """紅K包住前兩根：今天紅K的實體把前兩根的實體都包在裡面。"""
+    before = [t.O[i - 2], t.C[i - 2], t.O[i - 1], t.C[i - 1]]
+    lo, hi, o, c = min(before), max(before), t.O[i], t.C[i]
+    return pair(gt(c, o) and ge(lo, o) and ge(c, hi) and gt(hi, lo), gt(o, c) and ge(o, hi) and ge(lo, c) and gt(hi, lo))
+
+
+@rule("k_tail20", 20)
+def _k_tail20(t: Series, i: int) -> int:
+    """長下影線踩月線：長下影（同 k_shadow），最低碰到月線（差 1% 以內也算），收盤在月線上面。"""
+    m, c = t.ma(20, i), t.C[i]
+    return _k_shadow(t, i) & pair(ge(m * 1.01, t.L[i]) and gt(c, m), ge(t.H[i], m * 0.99) and gt(m, c))
+
+
+@rule("k_doji_dry", 20)
+def _k_doji_dry(t: Series, i: int) -> int:
+    """量縮十字：十字線（同 k_doji），量在前 5 根均量的 7 成以下；收盤在月線上面算多方（拉回休息）、下面算空方（反彈沒力）。"""
+    if not _k_doji(t, i) or not t.vol_avg(5, i - 1) or not ge(t.vol_avg(5, i - 1) * 0.7, t.V[i]):
+        return 0
+    return pair(gt(t.C[i], t.ma(20, i)), gt(t.ma(20, i), t.C[i]))
+
+
+@rule("k_big5_hold", 3)
+def _k_big5_hold(t: Series, i: int) -> int:
+    """長紅後沒跌破一半：昨天長紅（漲 5% 以上），今天最低還在昨天「前天收盤到昨天收盤」這一段的一半上面。"""
+    big, half = _k_big5(t, i - 1), (t.C[i - 2] + t.C[i - 1]) / 2
+    return big & pair(ge(t.L[i], half), ge(half, t.H[i]))
+
+
+@rule("k_big5_hi20", 20)
+def _k_big5_hi20(t: Series, i: int) -> int:
+    """創 20 日新高的長紅：漲 5% 以上的長紅，收盤比前面 19 根的收盤都高。"""
+    rest = t.C[i - 19:i]
+    return _k_big5(t, i) & pair(gt(t.C[i], max(rest)), gt(min(rest), t.C[i]))
+
+
+# 網頁那幾顆「幾根以內／以上」的下拉用的原料：每檔一個數字，網頁自己比
+RUNS = {"ha": (2, Series.tone_run), "hb": (2, Series.tone_before), "up": (2, Series.climb)}      # 名字 → (至少要幾根, 怎麼算)
+
+
+def runs(t: Series, i: int) -> list[int]:
+    """順序跟 RUNS 一樣；K 棒不夠＝0。"""
+    return [fn(t, i) if i + 1 >= need else 0 for need, fn in RUNS.values()]
 
 
 @rule("near240", 240)

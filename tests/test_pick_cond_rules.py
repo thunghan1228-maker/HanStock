@@ -225,6 +225,196 @@ class CandleTests(Base):
             self.no(f"up{n}", path([100, 100] + [100 + i for i in range(1, n)]))
 
 
+class CandleTabTests(Base):
+    """K線分頁「傳統K線」「平均K線」「我們加的」那三排。"""
+
+    def test_big_day(self):
+        self.up("k_big5", flat(1) + [(100, 106, 100, 105, 1)])                            # 剛好 5%
+        self.no("k_big5", flat(1) + [(100, 106, 100, 104.9, 1)])
+        self.no("k_big5", flat(1) + [(107, 108, 105, 106, 1)])                            # 漲了 6% 但開高走低
+        self.up("k_big5", flat(1) + [(110, 110, 110, 110, 1)])                            # 一開盤就鎖住：開收一樣也算
+        self.no("k_long", flat(1) + [(102, 105, 101.9, 105, 1)])                          # 跟「長紅」是兩套：這根實體只有 3%
+        self.up("k_big5", flat(1) + [(102, 105, 101.9, 105, 1)])
+
+    def test_close_at_the_top(self):
+        self.up("k_top", flat(1) + [(100, 103, 99, 103, 1)])
+        self.no("k_top", flat(1) + [(100, 103.1, 99, 103, 1)])
+        self.up("k_top", flat(1) + [(110, 110, 110, 110, 1)])                             # 鎖漲停：只算收最高，不會同時算收最低
+        self.no("k_top", flat(1) + [(100, 100, 100, 100, 1)])
+
+    def test_red_eats_black(self):
+        before, black = path([100.0] * 4), (102, 103, 98, 99, 1)
+        self.up("k_eat", before + [black, (100, 103, 99, 102, 1)])                        # 收盤剛好＝昨天開盤
+        self.no("k_eat", before + [black, (99, 103, 98, 101.9, 1)])                       # 沒有吃回昨天的開盤
+        self.no("k_eat", before + [(101, 102, 99.4, 99.5, 1), (99, 103, 98, 101.3, 1)])   # 只漲 1.8%
+        self.no("k_eat", before + [(99, 102, 98, 101, 1), (99, 104, 98, 103.5, 1)])       # 昨天不是黑K
+        busy = [(100, 111, 99, 110, 1), (110, 111, 99, 100, 1)] * 2                       # 前 4 根實體都是 10
+        self.no("k_eat", busy + [(101, 102, 98, 99, 1), (99, 104, 98, 103, 1)], flip=False)      # 昨天的實體 2，不到平均 8.4 的一半
+        self.up("k_eat", busy + [(105, 106, 99, 100, 1), (100, 107, 99, 106, 1)], flip=False)
+
+    def test_two_reds_after_a_black(self):
+        black, red = (101, 102, 98, 99, 1), (99, 101, 98.5, 100, 1)
+        self.up("k_eat2", flat(1) + [black, red, (100, 102, 99, 101, 1)])
+        self.no("k_eat2", flat(1) + [black, red, (99.5, 102, 99, 100, 1)])                # 收盤跟昨天一樣
+        self.no("k_eat2", flat(2) + [red, (100, 102, 99, 101, 1)])                        # 前天開收一樣，不是黑K
+        self.no("k_eat2", flat(1) + [black, red, red, (100, 102, 99, 101, 1)])            # 第三根了
+
+    def test_three_of_a_colour(self):
+        a, b = (100, 102, 99, 101, 1), (99, 102, 98, 100.5, 1)
+        self.up("k_run3", flat(1) + [a, b, (100, 102, 99, 100.6, 1)])                     # 中間那根收得比前一根低也算（「紅三兵」就不算）
+        self.no("k_three", flat(1) + [a, b, (100, 102, 99, 100.6, 1)])
+        self.no("k_run3", flat(1) + [a, b, (100, 102, 99, 100.5, 1)])                     # 今天沒有收得比昨天高
+        self.up("k_run3", flat(1) + [a, (102, 102, 102, 102, 1), (102, 104, 101, 103, 1)], flip=False)      # 開收一樣但比昨天高＝紅K
+        self.no("k_run3", flat(1) + [(200 - o, 200 - x, 200 - h, 200 - c, v) for o, h, x, c, v in (a, (102, 102, 102, 102, 1), (102, 104, 101, 103, 1))], flip=False)
+
+    def test_gap_three_days_later(self):
+        gap, stay = [(103, 104, 101.1, 103, 1)], [(103, 104, 102, 103, 1)] * 3
+        self.up("k_gap3", flat(2) + gap + stay)
+        self.no("k_gap3", flat(2) + gap + stay[:2])                                       # 才兩天
+        self.no("k_gap3", flat(2) + gap + stay[:2] + [(103, 104, 101, 103, 1)])           # 最低剛好碰到缺口下緣
+        self.no("k_gap3", flat(2) + gap + stay * 2)                                       # 已經過了
+
+    def test_under_the_low_and_back(self):
+        self.up("k_trap", flat(20) + [(99.5, 101, 98, 100, 1)])
+        self.no("k_trap", flat(20) + [(99.5, 101, 99, 100, 1)])                           # 最低一樣低，沒有跌破
+        self.no("k_trap", flat(20) + [(98.5, 100, 98, 99, 1)])                            # 收盤剛好在前低，沒有站上
+        self.no("k_trap", flat(20) + [(100, 101, 98, 99.5, 1)])                           # 收回來了但是黑K
+        broke = [(98.5, 99, 97, 98, 1)]
+        self.up("k_spring", flat(25) + broke + [(98, 100, 97, 99.1, 1)])
+        self.up("k_spring", flat(25) + broke * 5 + [(98, 100, 97, 99.1, 1)])
+        self.no("k_spring", flat(25) + broke * 6 + [(98, 100, 97, 99.1, 1)])              # 跌破超過 5 根
+        self.no("k_spring", flat(25) + broke + [(98, 100, 97, 99, 1)])
+        self.no("k_spring", flat(25) + broke + [(98, 100, 97, 99.5, 1), (99, 101, 98, 100, 1)])      # 昨天就站回來了
+
+    def test_wrap_two(self):
+        two = [(100, 102, 98, 101, 1), (101, 102, 98, 99, 1)]
+        self.up("k_wrap2", two + [(99, 103, 98, 101, 1)])
+        self.no("k_wrap2", two + [(99.1, 103, 98, 101, 1)])
+        self.no("k_wrap2", two + [(99, 103, 98, 100.9, 1)])
+
+    def test_shadow_on_the_monthly_line(self):
+        self.up("k_tail20", flat(19) + [(101, 102, 98, 102, 1)])
+        self.no("k_tail20", flat(19) + [(101, 104, 98, 102, 1)])                          # 上影太長
+        self.no("k_tail20", flat(19) + [(105, 106, 102.5, 106, 1)])                       # 離月線太遠
+
+    def test_dry_doji(self):
+        self.up("k_doji_dry", flat(19) + [(100.2, 101, 99.4, 100.3, 700)])                # 量剛好 7 成
+        self.no("k_doji_dry", flat(19) + [(100.2, 101, 99.4, 100.3, 701)])
+        self.no("k_doji_dry", flat(19) + [(100, 101, 99, 101, 700)])                      # 不是十字
+
+    def test_after_a_big_day(self):
+        big = [(100, 110, 100, 110, 1)]
+        self.up("k_big5_hold", flat(1) + big + [(108, 109, 105, 106, 1)])                 # 最低剛好在一半
+        self.no("k_big5_hold", flat(1) + big + [(108, 109, 104.9, 106, 1)])
+        self.no("k_big5_hold", flat(1) + [(100, 105, 100, 104, 1), (104, 105, 103, 104, 1)])
+        self.up("k_big5_hi20", flat(19) + [(100, 106, 100, 105, 1)])
+        self.no("k_big5_hi20", [(105, 106, 104, 105, 1)] + flat(18) + [(100, 106, 100, 105, 1)])      # 前面收過一樣高的
+
+    def test_average_bars_by_hand(self):
+        """平均K線那一排：另外照定義從頭算一次，每一根都要一樣。"""
+        def bars(rows):
+            out, po, pc = [], None, None
+            for o, h, lo, c, _v in rows:
+                close = (o + h + lo + c) / 4
+                start = (o + c) / 2 if po is None else (po + pc) / 2
+                out.append((start, max(h, start, close), min(lo, start, close), close))
+                po, pc = start, close
+            return out
+        sign = lambda x: (x > 0) - (x < 0)  # noqa: E731
+        for seed in range(4):
+            rows = noise(seed, 200)
+            t, hand = series(rows), bars(rows)
+            tone = [sign(c - o) for o, _h, _l, c in hand]
+            for i in range(60, 200):
+                got = dict(zip([k for k, _n, _f in RULES], rules.evaluate(t, i)))
+                run = next(k for k in range(1, 300) if tone[i - k] != tone[i])
+                turned = run == 1
+                before = next(k for k in range(1, 300) if tone[i - 1 - k] != tone[i - 1]) if turned else 0
+                name = {1: 1, -1: 2}[tone[i]]
+                body = [abs(c - o) for o, _h, _l, c in hand[i - 4:i + 1]]
+                pivot = body[-1] <= sum(body) / 5 * 0.7 and body[-1] <= (hand[i][1] - hand[i][2]) * 0.75
+                three = run >= 3 and sign(hand[i][3] - hand[i - 1][3]) == tone[i]
+                month = sum(r[3] for r in rows[i - 19:i + 1]) / 20
+                want = {"k_ha_on": name, "k_ha_turn": name * turned, "k_ha_run3": name * three, "k_ha_pivot": name * pivot,
+                        "k_ha_ma20": name * (turned and sign(rows[i][3] - month) == tone[i]), "k_ha_stair": name * turned & rules.side(t.stair(i)),
+                        "k_ha_eat2": name * (run == 2) & got["k_eat2"]}
+                self.assertEqual({k: got[k] for k in want}, want, (seed, i))
+                for k in want:
+                    SEEN.setdefault(k, set()).add(got[k])
+                closes = [sign(rows[j][3] - rows[j - 1][3]) for j in range(1, i + 1)][::-1]
+                climb = closes[0] * next((k for k, x in enumerate(closes) if x != closes[0]), len(closes)) if closes[0] else 0
+                self.assertEqual(rules.runs(t, i), [tone[i] * run, before, climb], (seed, i))
+        self.assertEqual(rules.runs(series(flat(5)), 4), [0, 0, 0])                       # 開收一樣：不紅不綠
+
+    def test_tower_examples(self):
+        """寶塔線：跟前 20 根收盤比，剛好一樣高不翻；翻色那天不算走平。"""
+        base = [101.0] + [100.0] * 20                                                     # 一開始就跌破＝綠的
+        self.up("tw_turn", path(base + [101]))
+        self.assertIsNone(mark("tw_on", path(base)))                                      # 不夠 22 根不算
+        self.no("tw_turn", path([101.0] + [100.0, 98.0] * 10 + [100.0]))                   # 只碰到一樣高
+        self.up("tw_on", path(base + [101, 100.5]))                                       # 拉回沒破低，照舊紅
+        self.up("tw_eat2", path(base + [101, 102]))
+        self.no("tw_eat2", path(base + [101, 100.5]))
+        self.up("tw_run3", path(base + [101, 102, 103]))
+        self.no("tw_run3", path(base + [101, 102, 101.5]))
+        self.up("tw_low", path(base + [103, 102, 104]))                                   # 昨天跌、今天漲：低點一樣
+        self.up("tw_top", path(base + [103, 104, 102]))                                   # 昨天漲、今天跌：高點一樣
+        self.no("tw_low", path(base + [100.0, 103]))                                             # 低點一樣，可是今天才翻紅
+        self.up("k3_on", path(base + [103]))
+        self.up("k3_run", path(base + [103, 105]))
+        self.no("k3_run", path(base + [100.0, 103]))
+
+    def test_tower_and_three_kinds_by_hand(self):
+        """寶塔線、三種K線：換一種寫法（往回找最近一次突破）從頭算，每一根都要一樣。"""
+        sign = lambda x: (x > 0) - (x < 0)  # noqa: E731
+        for seed in range(6):
+            rows = noise(seed, 260)
+            t = series(rows)
+            C = [r[3] for r in rows]
+
+            def last_break(k, n, highs, lows):
+                for j in range(k, 0, -1):
+                    a = max(0, j - n)
+                    if j < n and highs is not C:
+                        break
+                    if C[j] > max(highs[a:j]):
+                        return 1
+                    if C[j] < min(lows[a:j]):
+                        return -1
+                return 0 if highs is not C else sign(C[0] - rows[0][0]) or 1
+
+            tops, bottoms = [r[1] for r in rows], [r[2] for r in rows]
+            red = [last_break(k, 20, C, C) for k in range(len(rows))]
+            three = [red[k] if red[k] == t.tone(k) == sign(C[k] - rows[k][0]) else 0 for k in range(len(rows))]
+            name = {1: 1, -1: 2, 0: 0}
+            for i in range(60, 260):
+                got = dict(zip([k for k, _n, _f in RULES], rules.evaluate(t, i)))
+                run = next((k for k in range(1, i + 1) if red[i - k] != red[i]), i + 1)
+                go = name[sign(C[i] - C[i - 1])]
+                low, low1, top, top1 = min(C[i - 1:i + 1]), min(C[i - 2:i]), max(C[i - 1:i + 1]), max(C[i - 2:i])
+                sides = [last_break(i, w, tops, bottoms) for w in (13, 21, 34, 55)]
+                before = [last_break(i - 1, w, tops, bottoms) for w in (13, 21, 34, 55)]
+                lit = sum((C[i] > max(tops[i - w:i])) - (C[i] < min(bottoms[i - w:i])) for w in (13, 21, 34, 55))
+                lean = sides[0] if sides[0] and sides.count(sides[0]) > 1 and -sides[0] in sides and lit * sides[0] >= 0 \
+                    and not any(a == -sides[0] and a != b and b for a, b in zip(sides, before)) else 0
+                want = {"tw_on": name[red[i]], "tw_turn": name[red[i]] * (run == 1), "tw_high": go, "tw_eat2": name[red[i]] & go if run == 2 else 0,
+                        "tw_run3": name[red[i]] & go if run >= 3 else 0,
+                        "tw_low": 0 if run < 2 else 1 if red[i] > 0 and low == low1 else 2 if red[i] < 0 and top == top1 else 0,
+                        "tw_top": 0 if run < 2 else 1 if red[i] > 0 and top == top1 else 2 if red[i] < 0 and low == low1 else 0,
+                        "k3_on": name[three[i]], "k3_run": name[three[i]] * (three[i] == three[i - 1]),
+                        "k3_lean": name[lean] * (lean == three[i]), "k3_against": name[lean] * (lean == -three[i])}
+                self.assertEqual({k: got[k] for k in want}, want, (seed, i))
+                for k in want:
+                    SEEN.setdefault(k, set()).add(got[k])
+
+    def test_average_bars_first_two_reds(self):
+        self.no("k_ha_on", flat(5))                                                       # 開收一樣：不紅不綠
+        rows = path([110, 108, 106, 104, 102, 100]) + [(100, 110, 99.5, 109.5, 1), (109.5, 115, 109, 114, 1)]
+        self.up("k_ha_eat2", rows)
+        self.no("k_ha_eat2", rows[:-1])
+        self.no("k_ha_eat2", rows + [(114, 119, 113, 118, 1)])
+
+
 class IndicatorTests(Base):
     def test_kd(self):
         high = (100, 101, 99, 101, 1)                                                     # 收在 9 天最高：RSV 100
@@ -814,7 +1004,7 @@ class NeedTests(unittest.TestCase):
             self.skipTest("只跑了一部分")
         for key in NEED:
             seen = SEEN.get(key, set())
-            self.assertTrue(any(x & 1 for x in seen) and any(x & 2 for x in seen) and 0 in seen, (key, seen))
+            self.assertTrue(any(x & 1 for x in seen) and any(x & 2 for x in seen) and (0 in seen or key == "tw_on"), (key, seen))      # 寶塔線不是紅就是綠
 
 
 if __name__ == "__main__":

@@ -132,6 +132,26 @@ class MarketTests(DbCase):
                             hits = out["conds"].get(f"{key}_{suffix}")
                             self.assertEqual(at in (hits or []), bool((mark or 0) & bit) and hits is not None, (day, frame, code, key))
                     self.assertEqual(tuple(dict(out["quad"][s]).get(at, 0) for s in "ud"), rules.quad(t, t.n - 1), (day, frame, code))
+                    self.assertEqual([out["runs"][k][at] for k in rules.RUNS], rules.runs(t, t.n - 1), (day, frame, code))
+                    self.assertTrue(all(len(x) == len(out["codes"]) for x in out["runs"].values()), (day, frame))
+
+    def test_depositary_receipts_are_left_out_of_the_candle_tab(self):
+        """名稱最後是 -DR 的：K線那一頁的條件、連續根數都不列，其他頁照舊。"""
+        self._market()
+        plain = {f: v for f, v in ((f, pc.build_day([DAY], pause=0)[DAY][f]) for f in pc.FRAMES)}
+        with patch.object(fv, "_names", lambda: (lambda code: {"9105": "編的-DR", "9106": "編的"}.get(code, ""))):
+            built = pc.build_day([DAY], pause=0)[DAY]
+        dropped = 0
+        for f in pc.FRAMES:
+            out, at = built[f], built[f]["codes"].index("9105")
+            for name, hits in out["conds"].items():
+                want = plain[f]["conds"][name]
+                if name.startswith(pc.NO_DR):
+                    dropped += at in want
+                    want = [i for i in want if i != at]
+                self.assertEqual(hits, want, (f, name))
+            self.assertEqual({k: v[at] for k, v in out["runs"].items()}, {"ha": 0, "hb": 0, "up": 0})
+        self.assertGreater(dropped, 3)
 
     def test_quad_dots_are_the_quad_lists(self):
         """quad 每檔亮哪幾項，跟 quad2、quad3、quad4 的名單、單獨那幾條的名單對得起來。"""
@@ -675,12 +695,12 @@ class ServiceTests(DbCase):
         for name in ("gate_on_u", "gate_on_d"):
             old["conds"].pop(name, None)
             old["none"].pop(name, None)
-        old = {k: v for k, v in old.items() if k not in ("sig", "quad")}
+        old = {k: v for k, v in old.items() if k not in ("sig", "quad", "runs")}
         with get_connection() as connection:
             connection.execute("DELETE FROM pick_conds_daily")
         pc._save(DAY, "1|x", {"d": old})
         out = pc.payload()
-        self.assertEqual((out["status"], out["sig"], out["quad"]["u"], out["none"]["gate_on_u"]), ("ok", None, [], "這一天是規則更新前算的，還沒有這一條"))
+        self.assertEqual((out["status"], out["sig"], out["quad"]["u"], out["runs"], out["none"]["gate_on_u"]), ("ok", None, [], {}, "這一天是規則更新前算的，還沒有這一條"))
         self.assertEqual(json.loads(gzip.decompress(pc.ma_blob(DAY)))["status"], "warming")
         self._run()
         self.assertEqual((pc.payload()["sig"] is None, json.loads(gzip.decompress(pc.ma_blob(DAY)))["status"]), (False, "ok"))
