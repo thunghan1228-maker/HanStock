@@ -253,6 +253,20 @@ def _day_of(e: Any, day: str) -> dict[str, Any] | None:
     return next((d for d in e.band["days"] if d["date"] == day), None)
 
 
+def live_ref(e: Any, q: dict[str, Any], day: str, events: dict[str, Any], prev_day: str) -> tuple[float, float] | None:
+    """盤中：回 (今天的參考價＝算漲跌用, 接在昨天日K後面的起點＝算位階、天燈用)；昨天有成交、日K沒到的（接上去會少一根）＝None。prev_day＝day 的前一個交易日。"""
+    import flip_live
+    import lamp4
+
+    factor = e.factor_between(e.last_date, day)
+    base, same = lamp4.base_of(events.get(e.code, ()), e.raw_last, e.last_date, day, factor)
+    ref = float(q["ref"]) if q.get("ref") else base or e.raw_last * factor      # 報價沒帶參考價：平常就是昨收，除權息日照事件算（不然缺口會被當成跌破）
+    known = same and flip_live.ref_ok(ref, base, 1.0)          # 今天除權息、事件已經有：位階照事件因子算（跟收盤後的日K、K 線圖一樣），漲跌照交易所的參考價
+    if e.last_date < prev_day and not (q.get("ref") and (known or flip_live.ref_ok(ref, e.raw_last, factor))):
+        return None                                            # 只是昨天沒成交的，參考價會等於最後一根收盤
+    return ref, e.raw_last * factor if known else ref
+
+
 def _rows(book: dict[str, Any], day: str, quotes: dict[str, dict[str, Any]], margin: dict[str, tuple[float | None, float | None]]) -> tuple[list[list[Any]], int, int, int]:
     """day 那天的每一檔。回 (列, 用日K的檔數, 事件對不上不列的檔數, 前一天的日K沒到不列的檔數)。"""
     import flip_live
@@ -286,14 +300,11 @@ def _rows(book: dict[str, Any], day: str, quotes: dict[str, dict[str, Any]], mar
         q = quotes.get(code)
         if q is None or e.last_date >= day:
             continue
-        factor = e.factor_between(e.last_date, day)
-        base, same = lamp4.base_of(events.get(code, ()), e.raw_last, e.last_date, day, factor)
-        ref = float(q["ref"]) if q.get("ref") else base or e.raw_last * factor      # 報價沒帶參考價：平常就是昨收，除權息日照事件算（不然缺口會被當成跌破）
-        known = same and flip_live.ref_ok(ref, base, 1.0)      # 今天除權息、事件已經有：位階照事件因子算（跟收盤後的日K、K 線圖一樣），漲跌照交易所的參考價
-        if e.last_date < prev_day and not (q.get("ref") and (known or flip_live.ref_ok(ref, e.raw_last, factor))):
-            behind += 1                                    # 昨天有成交、日K沒到（只是昨天沒成交的，參考價會等於最後一根收盤）
+        pair = live_ref(e, q, day, events, prev_day)
+        if pair is None:
+            behind += 1
             continue
-        start = e.raw_last * factor if known else ref
+        ref, start = pair
         d = live_day(e.band["seed"], e.raw_last, q["price"], start, q["volume"], q.get("open"))
         if d["brk"] and q.get("mid"):                          # 價格是委買委賣取中間的：要買的（跌破看要賣的）那一邊也過了才算
             sure = q["mid"][0 if d["brk"][0] > 0 else 1]
