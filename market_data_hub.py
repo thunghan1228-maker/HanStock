@@ -21,7 +21,7 @@ import logging
 import os
 import threading
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
@@ -34,6 +34,7 @@ TW_TZ = timezone(timedelta(hours=8))
 
 # K 棒聚合間隔（毫秒）
 BAR_INTERVAL_1M_MS = 60 * 1000
+RECENT_TRADES_KEPT = 128   # 每檔記最近幾筆成交，用來認出「同一筆從兩條連線進來」
 BAR_INTERVAL_5M_MS = 5 * 60 * 1000
 # 向下相容：既有程式若引用 BAR_INTERVAL_MS，仍代表 5 分 K。
 BAR_INTERVAL_MS = BAR_INTERVAL_5M_MS
@@ -416,6 +417,8 @@ class MarketDataHub:
         # Tick Cache: code → latest tick dict
         self._tick_cache: dict[str, dict[str, Any]] = {}
         self._tick_timestamps: dict[str, float] = {}
+        # code → (最近幾筆成交的指紋集合, 依先後排的同一批)：同一筆從兩條連線進來只算一次，見 _already_counted
+        self._recent_trades: dict[str, tuple[set[int], deque[int]]] = {}
         # Bar Aggregators：1 分 K 與既有 5 分 K 同時由同一份 tick 更新。
         self.bars_1m = BarAggregator(BAR_INTERVAL_1M_MS, "1m")
         self.bars = BarAggregator(BAR_INTERVAL_5M_MS, "5m")
@@ -449,6 +452,24 @@ class MarketDataHub:
     # Tick 接收（由 QuoteService callback 呼叫，在 Shioaji 執行緒中）
     # ------------------------------------------------------------------
 
+    def _already_counted(self, code: str, tick_data: dict[str, Any]) -> bool:
+        """這筆成交是不是剛剛就算過了（成交時間、累計量、單量、價格都一樣）。
+        2026-12-29 盤中：同一檔被訂在兩三條共享連線上，每筆成交進來兩三次，那天的大單量、大戶力、分K 成交量多算兩三倍。
+        訂閱那邊已經改成一檔只佔一條，這裡再擋一次。沒有累計量、單量、成交時間的（盤前試撮、測試資料）不判斷，照舊收。"""
+        total, volume, tick_time = tick_data.get("total_volume"), tick_data.get("volume"), tick_data.get("tick_time")
+        if not total or not volume or not tick_time:
+            return False
+        key = hash((tick_time, total, volume, tick_data.get("close"), bool(tick_data.get("simtrade")), bool(tick_data.get("intraday_odd"))))
+        with self._lock:
+            keys, order = self._recent_trades.setdefault(code, (set(), deque()))
+            if key in keys:
+                return True
+            keys.add(key)
+            order.append(key)
+            if len(order) > RECENT_TRADES_KEPT:
+                keys.discard(order.popleft())
+        return False
+
     def on_stock_tick(self, tick_data: dict[str, Any]) -> None:
         """接收台股 tick，更新 cache 與 bar aggregator，並廣播。"""
         code = tick_data.get("code", "")
@@ -458,6 +479,8 @@ class MarketDataHub:
         price = tick_data.get("close")
         volume = tick_data.get("volume", 0) or 0
         if price is None:
+            return
+        if self._already_counted(code, tick_data):
             return
         side = _trade_side(tick_data)
         is_main_force = _is_main_force_trade(tick_data)
