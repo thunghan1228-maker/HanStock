@@ -84,6 +84,8 @@ class _HistoryEntry:
     deferred: bool = False   # 這次根本沒去抓（額度保留、名額滿、連線冷卻），不是抓失敗（2026-12-11 例行檢查）
     # 13:30 收盤撮合那一分鐘逐筆的外盤／內盤／中性量（張）；歷史 1 分K 沒有 13:30 那根，只給落盤用（見 _main_force_save_bars）
     close_match_io: Optional[dict[str, int]] = None
+    # 同一分鐘的整組逐筆統計（主力大單、老師版大戶、內外盤、累計成交額）：單日回補用它寫 5 分K 13:25 那根（見 _with_close_match_bar）
+    close_match: Optional[dict[str, Any]] = None
 
 
 _cache_lock = threading.RLock()
@@ -643,6 +645,7 @@ def _bootstrap_history_once(
         main_force_ok = False
         main_force_error: Optional[str] = None
         close_match_io: Optional[dict[str, int]] = None
+        close_match: Optional[dict[str, Any]] = None
         try:
             ticks = _fetch_historical_ticks(api, contract, trade_date)
             metrics = _historical_tick_metrics(ticks, trade_date=trade_date)
@@ -650,6 +653,7 @@ def _bootstrap_history_once(
             close_metrics = metrics.get(_trade_date_ms(trade_date, 13, 30))
             if close_metrics:
                 close_match_io = {key: int(close_metrics.get(key, 0) or 0) for key in _IO_KEYS}
+                close_match = dict(close_metrics)
             main_force_ok = bool(metrics)
             if not main_force_ok:
                 main_force_error = "Shioaji 今日 ticks 暫無資料"
@@ -673,6 +677,7 @@ def _bootstrap_history_once(
             main_force_ok=main_force_ok,
             main_force_error=main_force_error,
             close_match_io=close_match_io,
+            close_match=close_match,
         )
         _store_entry(code, entry)
         logger.info(
@@ -714,7 +719,7 @@ def _main_force_save_bars(
        不能蓋掉完整的（圖表照舊是即時蓋歷史）。
     2. 5 分K 13:25 那根加上 13:30 收盤撮合：即時路徑本來就把收盤撮合併進這根（market_data_hub），歷史 1 分K 沒有 13:30 那根，
        不補的話回補／巡檢寫進去的這根少了收盤撮合，跟即時收到的口徑不一樣。平常 13:25～13:30 只有試撮、沒有成交，歷史根本
-       沒有 13:25 那根，這根只會從即時路徑來；只靠回補的日子少這根，load_daily_io_volumes 根數不滿就不給，不會給少收盤撮合的數字。
+       沒有 13:25 那根，這裡不補（這根從即時路徑來）；單日回補另外用 _with_close_match_bar 補出這根（2026-12-29）。
        1 分K 的 13:30 那根本來就不存，兩條路徑都不含。
     3. 不在歷史裡、又是即時這個程序第一根只收到一部分逐筆的那根（partial_ts，見 MarketDataHub.io_partial_bar_ts）標成不完整。"""
     from main_force_store import IO_PARTIAL_KEY
@@ -743,6 +748,29 @@ def _main_force_save_bars(
         elif partial_ts is not None and ts == partial_ts:
             bar = {**bar, IO_PARTIAL_KEY: True}
         out.append(bar)
+    return out
+
+
+_CLOSE_MATCH_SUM_KEYS = ("main_buy_volume", "main_sell_volume", "main_net_volume", "main_buy_amount", "main_sell_amount",
+                         "main_net_amount", "main_tick_count", "big_buy_amount", "big_sell_amount")
+
+
+def _with_close_match_bar(bars: list[dict[str, Any]], entry: _HistoryEntry) -> list[dict[str, Any]]:
+    """單日回補要寫進 main_force_bars 的 5 分K：13:25 那根補成「13:25～13:29＋13:30 收盤撮合」，跟即時路徑同一個口徑。
+    2026-12-29：歷史 1 分K 沒有 13:30 那根、平常也沒有 13:25 那根，回補一直不寫這根 → 即時那份多算兩三倍的日子，
+    收盤撮合那筆大量補完還是錯的；只靠回補的日子則是少這根。bars 是 _main_force_save_bars 的結果（內外盤已經加過收盤撮合）。"""
+    close = entry.close_match
+    if not close or any(bar.get("ts") == _trade_date_ms(entry.trade_date, 13, 30) for bar in entry.bars_1m):
+        return bars   # 沒有收盤撮合的逐筆，或 1 分K 自己就有 13:30 那根（已經併進 5 分K）
+    last_ts = _trade_date_ms(entry.trade_date, 13, 25)
+    out = [dict(bar) for bar in bars]
+    for bar in out:
+        if bar.get("ts") == last_ts:
+            for key in _CLOSE_MATCH_SUM_KEYS:
+                bar[key] = (bar.get(key) or 0) + (close.get(key) or 0)
+            bar["total_amount"] = max(bar.get("total_amount") or 0, close.get("total_amount") or 0)
+            return out
+    out.append({**close, "ts": last_ts})
     return out
 
 
@@ -890,14 +918,15 @@ def backfill_main_force_date(
         code, trade_date, service=service, now_ms=effective_now, monotonic_fn=time.monotonic,
     )
     saved_1m = saved_5m = 0
+    close_bar = entry.main_force_ok and bool(entry.close_match)
     if entry.main_force_ok:
         from main_force_store import save_main_force_bars
         saved_1m = save_main_force_bars(code, "1m", _main_force_save_bars(entry.bars_1m, entry, "1m"))
-        saved_5m = save_main_force_bars(code, "5m", _main_force_save_bars(entry.bars_5m, entry, "5m"))
+        saved_5m = save_main_force_bars(code, "5m", _with_close_match_bar(_main_force_save_bars(entry.bars_5m, entry, "5m"), entry))
     return {
         "code": code, "trade_date": trade_date, "history_ok": entry.ok,
         "main_force_ok": entry.main_force_ok, "error": entry.main_force_error or entry.error,
-        "saved_1m": saved_1m, "saved_5m": saved_5m,
+        "saved_1m": saved_1m, "saved_5m": saved_5m, "close_bar": close_bar,
     }
 
 

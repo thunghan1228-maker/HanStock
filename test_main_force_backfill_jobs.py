@@ -112,6 +112,18 @@ class MainForceBackfillJobTests(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["main_net_volume"], 11)
 
+    def test_old_style_repairs_of_recent_days_can_run_once_more(self):
+        # 2026-12-29：以前補完的不含收盤撮合那根；最近 7 天的可以再補一次，補過新版的不重跑
+        def run(result):
+            return process_main_force_backfill_job(now=self.now, backfill=lambda *a, **k: {**self.success, **result})
+        for date in ("2026-09-08", "2026-08-28"):
+            request_main_force_backfill("2317", date, now=self.now)
+            self.assertEqual(run({})["status"], "complete")
+        self.assertFalse(request_main_force_backfill("2317", "2026-08-28", now=self.now)["queued"], "太舊的不重跑")
+        self.assertTrue(request_main_force_backfill("2317", "2026-09-08", now=self.now)["queued"])
+        self.assertEqual(run({"close_bar": True})["tradeDate"], "2026-09-08")
+        self.assertFalse(request_main_force_backfill("2317", "2026-09-08", now=self.now)["queued"])
+
     def test_failed_job_survives_new_connection_and_date_rollover_then_completes(self):
         request_main_force_backfill("2455", "2026-09-08", now=self.now)
         process_main_force_backfill_job(now=self.now, backfill=lambda *a, **kw: {"error": QUOTA_EXHAUSTED})
