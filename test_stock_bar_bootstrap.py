@@ -602,6 +602,52 @@ class MainForceSaveIoTests(unittest.TestCase):
         self.assertEqual([(bar["buy_volume"], bar["sell_volume"]) for bar in self.saved["1m"]], [(5, 0), (0, 6)])
 
 
+class CloseMatchBarTests(unittest.TestCase):
+    """2026-12-29：單日回補要連 5 分K 13:25 那根（收盤撮合）一起重寫，不然即時那份多算兩三倍的日子，收盤那筆大量補完還是錯的。"""
+
+    CLOSE = {"buy_volume": 1500, "sell_volume": 0, "neutral_volume": 1, "main_buy_volume": 1500, "main_sell_volume": 0,
+             "main_net_volume": 1500, "main_buy_amount": 900, "main_sell_amount": 0, "main_net_amount": 900, "main_tick_count": 1,
+             "total_amount": 5000, "big_buy_amount": 900, "big_sell_amount": 0, "main_force_available": True}
+
+    def _entry(self, bars_1m=(), close=None):
+        from stock_bar_bootstrap import _HistoryEntry
+        return _HistoryEntry("2026-08-07", list(bars_1m), [], 0.0, True, main_force_ok=True, close_match=close)
+
+    def test_bar_is_created_when_history_has_none(self):
+        from stock_bar_bootstrap import _with_close_match_bar
+        before = {"ts": ts(2026, 8, 7, 13, 20), "main_buy_volume": 3}
+        out = _with_close_match_bar([before], self._entry(close=self.CLOSE))
+        self.assertEqual(out, [before, {**self.CLOSE, "ts": ts(2026, 8, 7, 13, 25)}])
+
+    def test_existing_bar_gets_the_close_added_but_not_io_twice(self):
+        from stock_bar_bootstrap import _with_close_match_bar
+        bar = {"ts": ts(2026, 8, 7, 13, 25), "main_buy_volume": 30, "main_sell_volume": 20, "main_net_volume": 10, "big_buy_amount": 5,
+               "total_amount": 4100, "buy_volume": 1540, "sell_volume": 20}      # 內外盤 _main_force_save_bars 已經加過收盤撮合
+        out = _with_close_match_bar([bar], self._entry(close=self.CLOSE))[0]
+        self.assertEqual((out["main_buy_volume"], out["main_sell_volume"], out["main_net_volume"]), (1530, 20, 1510))
+        self.assertEqual((out["big_buy_amount"], out["total_amount"], out["buy_volume"], out["sell_volume"]), (905, 5000, 1540, 20))
+        self.assertEqual(bar["main_buy_volume"], 30, "不能改到快取裡那根")
+
+    def test_left_alone_without_close_trade_or_when_already_merged(self):
+        from stock_bar_bootstrap import _with_close_match_bar
+        bars = [{"ts": ts(2026, 8, 7, 13, 25), "main_buy_volume": 30}]
+        self.assertIs(_with_close_match_bar(bars, self._entry()), bars)
+        self.assertIs(_with_close_match_bar(bars, self._entry([{"ts": ts(2026, 8, 7, 13, 30)}], self.CLOSE)), bars)
+
+    def test_repair_replaces_a_tripled_closing_bar_in_the_database(self):
+        import tempfile
+        from pathlib import Path
+        import database
+        from main_force_store import load_main_force_bars, save_main_force_bars
+        from stock_bar_bootstrap import _with_close_match_bar
+        with tempfile.TemporaryDirectory() as folder, patch.object(database, "DATABASE_PATH", Path(folder) / "t.db"):
+            tripled = {k: (v * 3 if isinstance(v, int) and k != "main_force_available" and k != "total_amount" else v) for k, v in self.CLOSE.items()}
+            save_main_force_bars("9101", "5m", [{**tripled, "ts": ts(2026, 8, 7, 13, 25)}])
+            save_main_force_bars("9101", "5m", _with_close_match_bar([], self._entry(close=self.CLOSE)))
+            row = load_main_force_bars("9101", "5m", trade_date="2026-08-07")[-1]
+        self.assertEqual((row["main_buy_volume"], row["big_buy_amount"], row["buy_volume"]), (1500, 900, 1500))
+
+
 class StoredTodayBarsIoTests(unittest.TestCase):
     """2026-12-21 使用者（後端存內外盤）：main_force_bars 讀回來會多帶 buy_volume／sell_volume／neutral_volume，
     資料庫備援的今天 5 分K 只併主力欄位，給圖表的 K 棒內容維持原樣。"""
