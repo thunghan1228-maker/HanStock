@@ -621,7 +621,7 @@ class CloseMatchBarTests(unittest.TestCase):
 
     def test_existing_bar_gets_the_close_added_but_not_io_twice(self):
         from stock_bar_bootstrap import _with_close_match_bar
-        bar = {"ts": ts(2026, 8, 7, 13, 25), "main_buy_volume": 30, "main_sell_volume": 20, "main_net_volume": 10, "big_buy_amount": 5,
+        bar = {"ts": ts(2026, 8, 7, 13, 25), "main_force_available": True, "main_buy_volume": 30, "main_sell_volume": 20, "main_net_volume": 10, "big_buy_amount": 5,
                "total_amount": 4100, "buy_volume": 1540, "sell_volume": 20}      # 內外盤 _main_force_save_bars 已經加過收盤撮合
         out = _with_close_match_bar([bar], self._entry(close=self.CLOSE))[0]
         self.assertEqual((out["main_buy_volume"], out["main_sell_volume"], out["main_net_volume"]), (1530, 20, 1510))
@@ -633,6 +633,35 @@ class CloseMatchBarTests(unittest.TestCase):
         bars = [{"ts": ts(2026, 8, 7, 13, 25), "main_buy_volume": 30}]
         self.assertIs(_with_close_match_bar(bars, self._entry()), bars)
         self.assertIs(_with_close_match_bar(bars, self._entry([{"ts": ts(2026, 8, 7, 13, 30)}], self.CLOSE)), bars)
+
+    def test_repair_end_to_end_when_history_pads_the_untraded_minutes(self):
+        """正式環境的樣子：永豐歷史 1 分K 把沒成交的 13:25～13:29 也補成量 0 的 K 棒，所以 5 分K 13:25 那根在、只是沒有逐筆。"""
+        import tempfile
+        from pathlib import Path
+        import database
+        from main_force_store import load_main_force_bars, save_main_force_bars
+        from stock_bar_bootstrap import backfill_main_force_date
+
+        class PaddedApi(CloseMatchApi):
+            def kbars(self, *, contract, start, end):
+                ends = [datetime(2026, 8, 7, 13, minute, tzinfo=TW_TZ) for minute in range(21, 31)]
+                return {"ts": ends, "Open": [50] * 10, "High": [50] * 10, "Low": [50] * 10, "Close": [50] * 10, "Volume": [5] + [0] * 9}
+
+            def ticks(self, *, contract, date, **_kwargs):
+                return {"ts": [datetime(2026, 8, 7, 13, 20, 10, tzinfo=TW_TZ), datetime(2026, 8, 7, 13, 30, 0, tzinfo=TW_TZ)],
+                        "close": [50, 50], "volume": [5, 400], "tick_type": [1, 1], "simtrade": [0, 0]}
+
+        clear_stock_bar_bootstrap_cache()
+        service = FakeService()
+        service._resolve_stock_contract = lambda code: object()
+        service.api = PaddedApi()
+        with tempfile.TemporaryDirectory() as folder, patch.object(database, "DATABASE_PATH", Path(folder) / "t.db"):
+            save_main_force_bars("9101", "5m", [{**self.CLOSE, "main_buy_volume": 1200, "buy_volume": 1200, "ts": ts(2026, 8, 7, 13, 25)}])
+            result = backfill_main_force_date("9101", "2026-08-07", service=service, now_ms=ts(2026, 8, 7, 14, 40))
+            rows = {row["ts"]: row for row in load_main_force_bars("9101", "5m", trade_date="2026-08-07")}
+        last = rows[ts(2026, 8, 7, 13, 25)]
+        self.assertEqual((last["main_buy_volume"], last["buy_volume"], last["total_amount"]), (400, 400, 405 * 50 * 1000))
+        self.assertEqual((result["saved_5m"], result["closing_bar"]), (2, True))
 
     def test_repair_replaces_a_tripled_closing_bar_in_the_database(self):
         import tempfile
