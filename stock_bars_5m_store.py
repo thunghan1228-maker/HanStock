@@ -341,7 +341,7 @@ def coverage_reports_for_day(trade_date: str, codes: Any = None) -> dict[str, di
             (day, day, OTC_INDEX_HUB_CODE),
         ).fetchall()
         daily_rows = connection.execute(
-            "SELECT stock_code, open, high, low, close FROM bars_1d WHERE bar_time >= ? AND bar_time < ? || 'z'",
+            "SELECT stock_code, open, high, low, close, volume FROM bars_1d WHERE bar_time >= ? AND bar_time < ? || 'z'",
             (day, day),
         ).fetchall()
     for row in rows:
@@ -358,13 +358,16 @@ def coverage_reports_for_day(trade_date: str, codes: Any = None) -> dict[str, di
             "ts": int(moment.timestamp() * 1000), "open": float(row["open"]), "high": float(row["high"]),
             "low": float(row["low"]), "close": float(row["close"]), "volume": int(row["volume"] or 0),
         })
+    official_volume: dict[str, float] = {}
     for row in daily_rows:
         prices = _official_prices(row)
         if prices is not None:
             official[str(row["stock_code"]).strip().upper()] = prices
+            official_volume[str(row["stock_code"]).strip().upper()] = float(row["volume"] or 0)
     targets = wanted if wanted is not None else set(by_code)
     return {
         code: {"code": code, "tradeDate": day, "officialAvailable": code in official,
+               "volumeSum": sum(bar["volume"] for bar in by_code.get(code, [])), "officialVolume": official_volume.get(code),
                **check_day_bars_5m(by_code.get(code, []), official.get(code))}
         for code in sorted(targets)
     }
