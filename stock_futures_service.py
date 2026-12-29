@@ -245,6 +245,9 @@ def resolve_front_month_contract(api: Any, underlying_code: str, mode: StockFutu
     return candidates[0]
 
 
+STOCK_POOL_DOWN_GRACE = 120.0   # 共享連線斷線幾秒內先等它自己恢復，超過才把現貨改訂到別條
+
+
 @dataclass
 class _PoolConnection:
     index: int
@@ -253,6 +256,8 @@ class _PoolConnection:
     error: Optional[str] = None
     subscriptions: OrderedDict[tuple[StockFuturesMode, str], float] = field(default_factory=OrderedDict)
     stock_subscriptions: OrderedDict[str, float] = field(default_factory=OrderedDict)
+    moved_stocks: dict[str, Any] = field(default_factory=dict)   # 斷線太久、已經改訂到別條的現貨（代號→合約）：這條恢復後要退訂
+    down_since: Optional[float] = None                           # 這條從什麼時候斷線（monotonic），恢復就清掉
     created_at_monotonic: float = field(default_factory=time.monotonic)
 
 
@@ -404,12 +409,16 @@ class StockFuturesQuoteService:
             def _event(resp_code: int, event_code: int, info: str, event: str):
                 if event_code in (1, 2, 12):
                     pool.healthy = False
+                    if pool.down_since is None:
+                        pool.down_since = time.monotonic()
                     pool.error = f"event={event_code} resp={resp_code} {info} {event}"
                 elif event_code in (0, 13, 16):
+                    was_down = pool.down_since is not None
                     pool.healthy = True
+                    pool.down_since = None
                     if event_code in (0, 13):
                         pool.error = None
-                    if event_code == 13:
+                    if event_code == 13 or (event_code == 0 and was_down):
                         threading.Thread(
                             target=self._resubscribe_pool,
                             args=(index,),
@@ -598,16 +607,24 @@ class StockFuturesQuoteService:
             if index >= len(self._pools):
                 return
             pool = self._pools[index]
+            moved, pool.moved_stocks = dict(pool.moved_stocks), {}
+            moved = {code: contract for code, contract in moved.items() if code not in pool.stock_subscriptions}
             stock_contracts = [
                 self._stock_contracts[code]
-                for code, pool_index in self._stock_assignments.items()
-                if pool_index == index and code in self._stock_contracts
+                for code in pool.stock_subscriptions
+                if code in self._stock_contracts
             ]
             futures_contracts = [
                 self._contracts[key]
                 for key, pool_index in self._assignments.items()
                 if pool_index == index and key in self._contracts
             ]
+        for code, contract in moved.items():
+            # 斷線時已經改訂到別條：這條恢復後伺服器可能還在送，退掉才不會同一筆 Tick 算兩次
+            try:
+                pool.api.unsubscribe(contract, quote_type=sj.QuoteType.Tick)
+            except Exception as exc:
+                logger.debug("[Shared Quote][pool=%s] 退訂已搬走的 %s 失敗: %s", index, code, exc)
         for contract in stock_contracts:
             try:
                 pool.api.subscribe(contract, quote_type=sj.QuoteType.Tick)
@@ -639,22 +656,37 @@ class StockFuturesQuoteService:
             return pool
 
     def _choose_stock_pool(self, code: str) -> _PoolConnection:
+        """這檔現貨該用哪一條共享連線。同一檔只能佔一條的名額。
+        2026-12-29 盤中：連線短暫斷一下，程式就把那條上的股票改訂到別條、舊的名額沒還，斷幾次以後 784 個名額只剩 506 檔不同的股票，
+        兩百多檔族群股（含大型股）整天沒有逐筆。改成：短暫斷線先等它自己恢復（恢復時 _resubscribe_pool 會重新訂閱）；
+        斷超過 STOCK_POOL_DOWN_GRACE 秒、別條又有空位才搬，搬的同時把舊的名額還掉。"""
         self._ensure_pools()
         with self._lock:
-            assigned = self._stock_assignments.get(code)
-            if assigned is not None and assigned < len(self._pools):
-                pool = self._pools[assigned]
-                if pool.healthy and code in pool.stock_subscriptions:
-                    return pool
-            candidates = [
-                p for p in self._pools
-                if p.healthy and self._pool_load(p) < self._per_connection_cap
-            ]
-            if not candidates:
-                raise RuntimeError("共享即時行情連線容量已滿")
-            pool = min(candidates, key=self._pool_load)
-            self._stock_assignments[code] = pool.index
-            return pool
+            holders = [p for p in self._pools if code in p.stock_subscriptions]
+            keep = next((p for p in holders if p.healthy), None)
+            if keep is None:
+                now = time.monotonic()
+                keep = next((p for p in holders if p.down_since is None or now - p.down_since < STOCK_POOL_DOWN_GRACE), None)
+            if keep is None:
+                candidates = [
+                    p for p in self._pools
+                    if p.healthy and self._pool_load(p) < self._per_connection_cap
+                ]
+                if candidates:
+                    keep = min(candidates, key=self._pool_load)
+                elif holders:
+                    keep = holders[0]   # 別條都滿了：留在原來那條等它恢復，不要弄丟
+                else:
+                    raise RuntimeError("共享即時行情連線容量已滿")
+            for pool in holders:
+                if pool is not keep:
+                    pool.stock_subscriptions.pop(code, None)
+                    contract = self._stock_contracts.get(code)
+                    if contract is not None:
+                        pool.moved_stocks[code] = contract
+            keep.moved_stocks.pop(code, None)
+            self._stock_assignments[code] = keep.index
+            return keep
 
     @staticmethod
     def _resolve_stock_contract(api: Any, code: str) -> Any:

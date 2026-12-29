@@ -22,10 +22,12 @@ POLL_SECONDS = max(30, int(os.getenv("HANSTOCK_STOCK_UNIVERSE_SUBSCRIBE_SECONDS"
 WINDOW_START = dt_time(8, 35)
 WINDOW_END = dt_time(13, 35)
 MAX_BACKOFF_SECONDS = 15 * 60
+BUSY_LIMIT = 30   # 2026-12-29 使用者：手機當沖軟體跳竭盡的熱門股我們要看得到。族群股訂完還有空位，再訂這麼多檔「上一個交易日成交值最大、又不在名單裡」的
 
 _started = False
 _lock = threading.Lock()
 _status: dict = {"state": "idle"}
+_busy: dict = {"day": "", "codes": []}
 
 
 def in_subscribe_window(now: datetime | None = None) -> bool:
@@ -68,6 +70,46 @@ def subscribe_once(service=None) -> dict:
     }
 
 
+def busy_codes(today: str, limit: int = BUSY_LIMIT) -> list[str]:
+    """上一個交易日成交值最大、又不在逐筆名單（tick_scan_codes）裡的股票。日K 自己資料庫就有，不打永豐。"""
+    from database import get_connection
+    from stock_groups import tick_scan_codes
+
+    known = tick_scan_codes()
+    with get_connection() as connection:
+        row = connection.execute(
+            "SELECT MAX(bar_time) FROM bars_1d WHERE stock_code = '2330' AND bar_time < ?", (today,)).fetchone()
+        day = str(row[0] or "")[:10] if row else ""
+        if not day:
+            return []
+        rows = connection.execute(
+            "SELECT stock_code FROM bars_1d WHERE bar_time >= ? AND bar_time < ? || 'z' ORDER BY close * volume DESC LIMIT 600",
+            (day, day)).fetchall()
+    codes = [str(r[0]) for r in rows]
+    return [c for c in codes if len(c) == 4 and c.isdigit() and c[0] != "0" and not c.startswith("91") and c not in known][:limit]
+
+
+def subscribe_busy(service=None, now: datetime | None = None) -> dict:
+    """族群股訂完以後，用剩下的名額訂上一個交易日的熱門股（不擠掉別人；換一天就把昨天多訂的退掉）。"""
+    if service is None:
+        from quote_service import get_quote_service
+
+        service = get_quote_service()
+    if not bool(getattr(getattr(service, "state", None), "logged_in", False)):
+        return {"skipped": "shioaji_not_ready"}
+    today = (now or datetime.now(TW_TZ)).astimezone(TW_TZ).date().isoformat()
+    if _busy["day"] != today:
+        codes = busy_codes(today)
+        if not codes:
+            return {"skipped": "no_daily_bars"}
+        gone = [c for c in _busy["codes"] if c not in codes]
+        _busy.update(day=today, codes=codes)
+        if gone:
+            service.release_stocks(gone)
+    result = service.ensure_stock_subscriptions(_busy["codes"])
+    return {"requested": len(_busy["codes"]), "failed": len(result.get("failed") or {})}
+
+
 def status() -> dict:
     return dict(_status)
 
@@ -79,6 +121,10 @@ def _loop() -> None:
         try:
             if in_subscribe_window():
                 summary = subscribe_once()
+                try:
+                    summary["busy"] = subscribe_busy()
+                except Exception:  # noqa: BLE001 — 熱門股只是多訂的，失敗不影響族群股
+                    logger.exception("熱門股逐筆訂閱失敗")
                 summary["at"] = datetime.now(TW_TZ).isoformat(timespec="seconds")
                 _status.clear()
                 _status.update(summary)

@@ -290,8 +290,17 @@ class QuoteService:
         if pool is not None:
             try: candidates.update({code: ts for code, ts in pool.stock_subscription_times().items() if code not in keep})
             except Exception: pass  # noqa: BLE001
+        return self._release_stocks([code for code, _ts in sorted(candidates.items(), key=lambda item: item[1])[:max(0, need)]], pool)
+
+    def release_stocks(self, stock_codes: Iterable[str]) -> list[str]:
+        """把這幾檔的逐筆退掉（昨天的熱門股今天不用了）；族群股（tick_scan_codes）不退。"""
+        from stock_groups import tick_scan_codes
+        keep = tick_scan_codes()
+        return self._release_stocks([code for code in stock_codes if code not in keep], _shared_pool_service())
+
+    def _release_stocks(self, codes: Iterable[str], pool: Any) -> list[str]:
         evicted: list[str] = []
-        for code, _ts in sorted(candidates.items(), key=lambda item: item[1])[:max(0, need)]:
+        for code in codes:
             with self._stock_lock:
                 on_main = self._stock_assignments.get(code) == "main"
             if on_main:
