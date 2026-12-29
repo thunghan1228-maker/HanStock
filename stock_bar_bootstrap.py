@@ -757,8 +757,9 @@ _CLOSE_MATCH_SUM_KEYS = ("main_buy_volume", "main_sell_volume", "main_net_volume
 
 def _with_close_match_bar(bars: list[dict[str, Any]], entry: _HistoryEntry) -> list[dict[str, Any]]:
     """單日回補要寫進 main_force_bars 的 5 分K：13:25 那根補成「13:25～13:29＋13:30 收盤撮合」，跟即時路徑同一個口徑。
-    2026-12-29：歷史 1 分K 沒有 13:30 那根、平常也沒有 13:25 那根，回補一直不寫這根 → 即時那份多算兩三倍的日子，
-    收盤撮合那筆大量補完還是錯的；只靠回補的日子則是少這根。bars 是 _main_force_save_bars 的結果（內外盤已經加過收盤撮合）。"""
+    2026-12-29：歷史 1 分K 沒有 13:30 那根；13:25～13:29 平常只有試撮，永豐會補成量 0、沒有逐筆的 K 棒（冷門股可能整根沒有），
+    存檔時當成沒資料跳過 → 即時那份多算兩三倍的日子，收盤撮合那筆大量補完還是錯的；只靠回補的日子則是少這根。
+    bars 是 _main_force_save_bars 的結果（有逐筆的那根，內外盤已經加過收盤撮合）。"""
     close = entry.close_match
     if not close or any(bar.get("ts") == _trade_date_ms(entry.trade_date, 13, 30) for bar in entry.bars_1m):
         return bars   # 沒有收盤撮合的逐筆，或 1 分K 自己就有 13:30 那根（已經併進 5 分K）
@@ -766,6 +767,9 @@ def _with_close_match_bar(bars: list[dict[str, Any]], entry: _HistoryEntry) -> l
     out = [dict(bar) for bar in bars]
     for bar in out:
         if bar.get("ts") == last_ts:
+            if not bar.get("main_force_available"):      # 那 5 分鐘沒有逐筆：這根就只有收盤撮合
+                bar.update({**close, "ts": last_ts})
+                return out
             for key in _CLOSE_MATCH_SUM_KEYS:
                 bar[key] = (bar.get(key) or 0) + (close.get(key) or 0)
             bar["total_amount"] = max(bar.get("total_amount") or 0, close.get("total_amount") or 0)
@@ -918,7 +922,7 @@ def backfill_main_force_date(
         code, trade_date, service=service, now_ms=effective_now, monotonic_fn=time.monotonic,
     )
     saved_1m = saved_5m = 0
-    close_bar = entry.main_force_ok and bool(entry.close_match)
+    closing_bar = entry.main_force_ok and bool(entry.close_match)
     if entry.main_force_ok:
         from main_force_store import save_main_force_bars
         saved_1m = save_main_force_bars(code, "1m", _main_force_save_bars(entry.bars_1m, entry, "1m"))
@@ -926,7 +930,7 @@ def backfill_main_force_date(
     return {
         "code": code, "trade_date": trade_date, "history_ok": entry.ok,
         "main_force_ok": entry.main_force_ok, "error": entry.main_force_error or entry.error,
-        "saved_1m": saved_1m, "saved_5m": saved_5m, "close_bar": close_bar,
+        "saved_1m": saved_1m, "saved_5m": saved_5m, "closing_bar": closing_bar,
     }
 
 

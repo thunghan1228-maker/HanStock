@@ -205,6 +205,21 @@ class ApplyDayTests(unittest.TestCase):
         self.assertIn("13:25", result["targets"][0]["problems"][-1])
         self.assertEqual(result["skippedComplete"], 2)
 
+    def test_volume_counted_twice_is_picked_and_fixed_by_shioaji(self):
+        # 2026-12-29：同一檔兩三條連線都有訂閱，價格都對、量多算兩倍；檢查原本只看價格，這種永遠不會被重抓
+        once = _session(10)
+        total = sum(bar["volume"] for bar in once)
+        save_stock_bars_5m("9101", [dict(bar, volume=bar["volume"] * 2) for bar in once])
+        save_stock_bars_5m("9102", once)
+        for code in ("9101", "9102"):
+            save_bars("bars_1d", code, [{"time": datetime(2026, 12, 10, tzinfo=timezone.utc), "open": 100.0, "high": 101.0,
+                                         "low": 99.0, "close": 100.0, "volume": total}])
+        pick = lambda: [(t["code"], t["kind"]) for t in rebuild.select_rebuild_targets(["2026-12-10"], ["9101", "9102"])["targets"]]  # noqa: E731
+        self.assertEqual(pick(), [("9101", "volume_over")])
+        self.assertEqual(rebuild.apply_day("9101", "2026-12-10", once, "shioaji")["outcome"], "fixed")
+        self.assertEqual(sum(bar["volume"] for bar in load_stock_bars_5m_on("9101", "2026-12-10")), total)
+        self.assertEqual(pick(), [])
+
 
 class FakeUsageApi:
     """usage() 每次回 remaining 清單的下一個值（用完就停在最後一個）。"""

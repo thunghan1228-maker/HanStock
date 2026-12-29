@@ -60,10 +60,10 @@ def request_main_force_backfill(code, trade_date, *, now=None):
             (stock_code, trade_date, next_attempt) VALUES (?, ?, 0)
             ON CONFLICT(stock_code, trade_date) DO UPDATE SET next_attempt = 0
             WHERE status = 'pending' AND attempts = 0""", (code, trade_date))
-        # 2026-12-29：以前補完的不含 5 分K 13:25 那根（收盤撮合），最近幾天的可以再補一次；補過新版的（結果裡有 close_bar）不會重跑
+        # 2026-12-29：以前補完的不含 5 分K 13:25 那根（收盤撮合），最近幾天的可以再補一次；補過新版的（結果裡有 closing_bar）不會重跑
         if requested_date >= today - timedelta(days=REDO_DAYS):
             connection.execute("""UPDATE main_force_backfill_jobs SET status = 'pending', attempts = 0, next_attempt = 0
-                WHERE stock_code = ? AND trade_date = ? AND status = 'complete' AND COALESCE(result_json, '') NOT LIKE '%"close_bar"%'""",
+                WHERE stock_code = ? AND trade_date = ? AND status = 'complete' AND COALESCE(result_json, '') NOT LIKE '%"closing_bar"%'""",
                 (code, trade_date))
         row = connection.execute("""SELECT status, attempts, next_attempt, result_json
             FROM main_force_backfill_jobs WHERE stock_code=? AND trade_date=?""", (code, trade_date)).fetchone()

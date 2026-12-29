@@ -121,7 +121,7 @@ class MainForceBackfillJobTests(unittest.TestCase):
             self.assertEqual(run({})["status"], "complete")
         self.assertFalse(request_main_force_backfill("2317", "2026-08-28", now=self.now)["queued"], "太舊的不重跑")
         self.assertTrue(request_main_force_backfill("2317", "2026-09-08", now=self.now)["queued"])
-        self.assertEqual(run({"close_bar": True})["tradeDate"], "2026-09-08")
+        self.assertEqual(run({"closing_bar": True})["tradeDate"], "2026-09-08")
         self.assertFalse(request_main_force_backfill("2317", "2026-09-08", now=self.now)["queued"])
 
     def test_failed_job_survives_new_connection_and_date_rollover_then_completes(self):

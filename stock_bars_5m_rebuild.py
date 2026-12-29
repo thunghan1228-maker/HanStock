@@ -5,6 +5,7 @@
   - 台積電和其他逐筆股（tick_scan_codes 多出來那些）每天少 13:25 收盤撮合那根（53 根、收盤價對不上官方）；
   - 12/11 09:00 重新部署漏掉開盤那幾分鐘的族群股（09:00 那根開盤、當天最高跟官方日K對不上）；
   - 額度保留時收盤後校正用 Yahoo 補的 13:25 那根：價格對、量是 0（kind=close_volume_zero，只有永豐補得回來）。
+  - 12/29 同一檔在兩三條連線都有訂閱，量多算兩三倍：價格對、加總比官方日K 還多（kind=volume_over，也只有永豐補得回來）。
 
 怎麼用（不會自己跑，只有人打 POST 才動）：
   1. 先試算：POST /api/hub/stock-bars/rebuild-days?dates=2026-12-07,...&dry_run=1 → 列出哪些「檔×天」沒過檢查、估要用多少永豐流量；
@@ -79,6 +80,15 @@ def _close_volume_missing(report: dict[str, Any], official_available: bool) -> b
     return bool(report.get("complete")) and bool(report.get("closeVolumeZero")) and bool(official_available)
 
 
+VOLUME_OVER = "volume_over"
+
+
+def _volume_over(report: dict[str, Any]) -> bool:
+    """5 分K 加總比官方日K 的量還多（2026-12-29）：官方多算盤後定價、鉅額交易，正常只會比較少；多出 5% 又超過 2 張就是重複算。"""
+    official = float(report.get("officialVolume") or 0)
+    return official > 0 and float(report.get("volumeSum") or 0) > official * 1.05 + 2
+
+
 def select_rebuild_targets(
     dates: Iterable[str],
     codes: Optional[Iterable[str]] = None,
@@ -98,7 +108,10 @@ def select_rebuild_targets(
         for code in universe:
             report = reports.get(code) or {"barCount": 0, "structureOk": False, "pricesOk": None, "complete": False, "problems": []}
             problems = list(report.get("problems") or [])
-            if _close_volume_missing(report, bool(report.get("officialAvailable"))):
+            if _volume_over(report):
+                kind = VOLUME_OVER
+                problems.append(f"量 {report['volumeSum']}，比官方 {report['officialVolume']:g} 還多")
+            elif _close_volume_missing(report, bool(report.get("officialAvailable"))):
                 kind = CLOSE_VOLUME_ZERO
                 problems.append(CLOSE_VOLUME_ZERO_PROBLEM)
             elif report.get("complete"):
@@ -367,8 +380,8 @@ def start_rebuild(
     selection = select_fn(day_list, code_list, include_empty=include_empty)
     candidates = list(selection["targets"])
     skipped_for_source = 0
-    if source == "yahoo":   # Yahoo 13:30 那分鐘的量一律 0，補不回收盤撮合的量，這種只能用永豐
-        kept = [t for t in candidates if t.get("kind") != CLOSE_VOLUME_ZERO]
+    if source == "yahoo":   # Yahoo 13:30 那分鐘的量一律 0，補不回收盤撮合的量；價格對的日子也不蓋：這兩種只能用永豐
+        kept = [t for t in candidates if t.get("kind") not in (CLOSE_VOLUME_ZERO, VOLUME_OVER)]
         skipped_for_source, candidates = len(candidates) - len(kept), kept
     # 永豐：最近的日子先做（額度不夠時至少週一要用的前一天先修好）；Yahoo：同一檔排在一起（一檔只打一次）
     ordered = sorted(candidates, key=(lambda t: (t["code"], t["date"])) if source == "yahoo"
