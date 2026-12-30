@@ -10,6 +10,8 @@
   - 什麼時候算：背景每分鐘看一次日K有沒有新的（flip_live.book_key），連續兩次看到一樣的（資料停下來了）才算；盤中（交易日 08:25～13:35）不算。
     上櫃還沒到齊的先等 20 分鐘，還是不齊就照有的算、complete＝False，到齊了再算一次。籌碼晚上才陸續公布，只重算籌碼那幾條（一兩秒）。
   - 一檔一檔算、算完就丟，每幾檔停一下，不佔記憶體也不擋別的請求；全部約 2000 檔。
+  - ETF 專區（2026-12-30 使用者）：同一套規則、同樣的格式，名單換成 ETF（etf_list.is_etf），另外存一份（part 前面加 etf_）；問的時候帶 u=etf。
+    ETF 沒有的（籌碼那幾條、漲跌停）寫在 none 裡。那一份的版本跟一般股票分開記，改 ETF 不會讓一般股票整份重算。
   - 不問永豐、不問 FinMind、不連外。這些只是名單，不是買賣訊號。
 """
 
@@ -28,6 +30,7 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 
 import pick_cond_chips as chips
 import pick_cond_rules as rules
+import etf_list
 from database import get_connection, initialize_database
 from packed_rows import fetch_rows
 from pick_cond_rules import Series
@@ -40,6 +43,8 @@ VERSION = 1
 RULES_VERSION = 5                  # 規則改了就加一：存著的全部重算
 FRAMES = ("d", "w", "m")
 MA = "ma_"                         # 資料庫裡換參數原料那幾份叫 ma_d、ma_w、ma_m
+ETF = "etf_"                       # ETF 那幾份叫 etf_d、etf_ma_d…
+ETF_VERSION = 1                    # 只有 ETF 那幾份的算法改了就加一
 FRAME_LABEL = {"d": "日", "w": "週", "m": "月"}
 NO_DR = ("k_", "k3_", "tw_", "god5_", "hi", "near240", "up2", "up3", "up4", "up5", "limit", "v_", "lamp", "sup_turn", "near20_", "near_top")      # 這幾條（網頁「K線」「量價」那兩頁）不列存託憑證（名稱最後是 -DR）：跟著國外的股票跑，跟台股的比沒有意義
 SHOW_DAYS = 3                      # 最新一天＋前兩個交易日
@@ -63,9 +68,9 @@ MA_NOTE = ("rows 跟 codes 一檔對一檔，每一列照 fields 的順序；_1�
 _started = False
 _lock = threading.Lock()
 _run_lock = threading.Lock()       # 同時只算一次
-_state: dict[str, Any] = {"lastLook": None, "lastBuild": None, "lastChips": None, "lastError": None}
+_state: dict[str, Any] = {"lastLook": None, "lastBuild": None, "lastEtf": None, "lastChips": None, "lastError": None}
 _bodies: "OrderedDict[tuple, bytes]" = OrderedDict()     # (資料庫, 日期, tf, 技術版本, 籌碼版本) → 回應（JSON bytes）
-MAX_BODIES = SHOW_DAYS * len(FRAMES)
+MAX_BODIES = SHOW_DAYS * len(FRAMES) * 2      # 一般股票、ETF
 
 
 def enabled() -> bool:
@@ -185,7 +190,7 @@ class _Sheet:
         rows = ",".join(row for code, row in zip(self.codes, self.rows) if code not in skip)
         return _pack(head)[:-1] + f',"rows":[{rows}]}}'.encode()
 
-    def payload(self, day: str, frame: str, complete: bool, skip: set[str], sig: str, dr: set[str]) -> dict[str, Any]:
+    def payload(self, day: str, frame: str, complete: bool, skip: set[str], sig: str, dr: set[str], etf: bool = False) -> dict[str, Any]:
         keep = [i for i, c in enumerate(self.codes) if c not in skip]
         foreign = {i for i in keep if self.codes[i] in dr}
         place = {old: new for new, old in enumerate(keep)}
@@ -195,12 +200,14 @@ class _Sheet:
             why = None
             if frame != "d" and not rules.on_long_tf(key):
                 why = "只有日線有這一條"
+            elif etf and key == "limit":
+                why = "ETF 沒有這一條（每一種 ETF 的漲跌幅限制不一樣）"
             elif frame != "d" and key == "limit":
                 why = "週線、月線沒有漲停、跌停"
             elif not self.able[k]:
                 why = f"要 {rules.NEED.get(key, 2)} 根{FRAME_LABEL[frame]}K，現在最多只有 {self.most} 根"
             elif self.able[k] < len(self.codes) * ABLE_PART:
-                why = f"要 {rules.NEED.get(key, 2)} 根{FRAME_LABEL[frame]}K，現在大部分股票都不夠"
+                why = f"要 {rules.NEED.get(key, 2)} 根{FRAME_LABEL[frame]}K，現在大部分{' ETF ' if etf else '股票'}都不夠"
             for suffix, hits in (("u", self.up[k]), ("d", self.down[k])):
                 if why:
                     none[f"{key}_{suffix}"] = why
@@ -265,9 +272,9 @@ def _limit_mark(raw: Sequence[dict[str, Any]], i: int, events: Sequence[Any], ad
 
 
 def build_day(days: Sequence[str], *, codes: Sequence[str] | None = None, pause: float = PAUSE_SECONDS,
-              keep_going: Callable[[], bool] = lambda: True, versions: Mapping[str, str] | None = None) -> dict[str, dict[str, Any]]:
+              keep_going: Callable[[], bool] = lambda: True, versions: Mapping[str, str] | None = None, etf: bool = False) -> dict[str, dict[str, Any]]:
     """days＝要哪幾天的（都在最近 SHOW_DAYS 個交易日裡）。回 {日期: {哪一份: 內容}}，每一份直接交給 _save。keep_going 回 False 就中途停（快開盤了），回空的。
-    versions＝{日期: 技術版本}，跟名單一起做成 sig。"""
+    versions＝{日期: 技術版本}，跟名單一起做成 sig。etf＝名單換成 ETF，每一份的名字前面加 etf_。"""
     import day_base
     import flip_live
     import lamp4
@@ -282,7 +289,7 @@ def build_day(days: Sequence[str], *, codes: Sequence[str] | None = None, pause:
         if codes is None:
             codes = [str(r[0]).strip().upper() for r in connection.execute(
                 "SELECT DISTINCT stock_code FROM bars_1d WHERE bar_time >= ? AND bar_time < ?", (recent[-1], until))]
-    codes = sorted({c for c in codes if lamp4._is_stock(c)})
+    codes = sorted({c for c in codes if (etf_list.is_etf if etf else lamp4._is_stock)(c)})
     events = flip_live._load_events(codes)
     bases = day_base.load(recent[-1], recent[0])
     names = flip_live._names()
@@ -317,7 +324,7 @@ def build_day(days: Sequence[str], *, codes: Sequence[str] | None = None, pause:
                 longer = {f: _Long(full, [marks[d][k] for d in stamps]) for k, f in enumerate(("w", "m"))}
                 done: list[tuple[_Sheet, tuple]] = []                                    # 整檔都算好才一起放進去：算到一半壞掉的，每一份都不列
                 for d, i in at.items():
-                    limit = _limit_mark(raw, i, bases.get(code, ()), events.get(code, ()), len(raw) < LONG_WINDOW)
+                    limit = None if etf else _limit_mark(raw, i, bases.get(code, ()), events.get(code, ()), len(raw) < LONG_WINDOW)
                     traded = [b["volume"] for b in raw[max(i - 19, 0):i + 1]]            # 真的成交張數（沒還原），跟 lamp4 名單上的 vol、v20 一樣
                     volume = (traded[-1], sum(traded) / 20 if len(traded) == 20 else None)
                     done.append((sheets[d]["d"], ([*rules.evaluate(daily, i - cut), limit], i - cut + 1, rules.quad(daily, i - cut), [*rules.ma_row(full, i), *volume], rules.runs(daily, i - cut))))
@@ -336,9 +343,9 @@ def build_day(days: Sequence[str], *, codes: Sequence[str] | None = None, pause:
         listed = len(refs[d])
         complete = bool(listed) and listed >= total * flip_live.COMPLETE_RATIO
         sig = _sig((versions or {}).get(d, ""), sheets[d]["d"].kept(skip))
-        out[d] = {}
+        out[d], head = {}, ETF if etf else ""
         for f, sheet in sheets.pop(d).items():
-            out[d][f], out[d][MA + f] = sheet.payload(d, f, complete, skip, sig, dr), sheet.raw(d, f, complete, skip, sig)
+            out[d][head + f], out[d][head + MA + f] = sheet.payload(d, f, complete, skip, sig, dr, etf), sheet.raw(d, f, complete, skip, sig)
     return out
 
 
@@ -352,10 +359,10 @@ def quiet_time(now: datetime) -> bool:
     return is_trading_day(now) and QUIET[0] <= now.hour * 60 + now.minute < QUIET[1]
 
 
-def _tech_version(day: str) -> str:
+def _tech_version(day: str, etf: bool = False) -> str:
     import flip_live
 
-    return f"{RULES_VERSION}|{flip_live.book_key(day)}"
+    return f"{RULES_VERSION}|{flip_live.book_key(day)}" + (f"|etf{ETF_VERSION}" if etf else "")
 
 
 def _bars_ready(day: str, before: str | None) -> bool:
@@ -388,10 +395,12 @@ class Watcher:
         days = recent_bar_dates(SHOW_DAYS + chips.LOOK_DAYS + chips.WINDOW)
         if not days:
             return ""
-        shown, stored, did, stale = days[:SHOW_DAYS], _versions(), [], []
+        shown, stored, did, stale = days[:SHOW_DAYS], _versions(), [], {"": [], ETF: []}
         for k, day in enumerate(shown):
             version = _tech_version(day)
-            if stored.get(day, {}).get("d") == version or self._failed("tech:" + day, version):      # 一天的每一份是一起存的，看一份就好
+            due = [(head, v) for head, v in (("", version), (ETF, _tech_version(day, True)))
+                   if stored.get(day, {}).get(head + "d") != v and not self._failed(f"tech:{head}{day}", v)]      # 一天的每一份是一起存的，看一份就好
+            if not due:
                 continue
             last, since = self.seen.get(day, ("", 0.0))
             if last != version:                                                       # 還在一批一批進來：下次再看
@@ -400,35 +409,39 @@ class Watcher:
             elif not k and not _bars_ready(day, days[1] if len(days) > 1 else None) and time.monotonic() - since < PARTIAL_WAIT_SECONDS:
                 did.append("wait")
             else:
-                stale.append((day, version))
-        if stale and "wait" not in did:
-            if self._tech(stale, pause):
-                did.append("tech")
-                stored = _versions()
+                for head, v in due:
+                    stale[head].append((day, v))
+        if "wait" not in did and any([self._tech(items, pause, head) for head, items in stale.items() if items]):      # 股票先算；其中一份壞了，另一份照樣算
+            did.append("tech")
+            stored = _versions()
         for day in shown:
             if stored.get(day, {}).get("d") and self._chips(day, days[days.index(day):], stored[day], now):
                 did.append("chips")
         return ",".join(did)
 
-    def _tech(self, stale: Sequence[tuple[str, str]], pause: float) -> bool:
-        started = time.monotonic()
+    def _tech(self, stale: Sequence[tuple[str, str]], pause: float, head: str = "") -> bool:
+        started, etf = time.monotonic(), head == ETF
         try:
-            built = build_day([d for d, _v in stale], pause=pause, keep_going=lambda: not quiet_time(_now()), versions=dict(stale))
+            built = build_day([d for d, _v in stale], pause=pause, keep_going=lambda: not quiet_time(_now()), versions=dict(stale), etf=etf)
             for day, version in stale:
                 if day in built:
                     _save(day, version, built[day])
             prune()
         except Exception as error:  # noqa: BLE001
-            logger.exception("條件名單這次算不出來")
-            _state["lastError"] = f"{type(error).__name__}: {error}"[:300]
+            logger.exception("條件名單%s這次算不出來", "（ETF）" if etf else "")
+            if not etf or not _state["lastError"]:            # 兩份都壞：留股票那個
+                _state["lastError"] = ("ETF：" if etf else "") + f"{type(error).__name__}: {error}"[:300]
             for day, version in stale:
-                self.retry["tech:" + day] = (version, time.monotonic() + RETRY_SECONDS)
+                self.retry[f"tech:{head}{day}"] = (version, time.monotonic() + RETRY_SECONDS)
             return False
         if not built:
             return False
-        _state.update({"lastError": None, "lastBuild": {"at": _now().isoformat(timespec="seconds"), "days": sorted(built), "seconds": round(time.monotonic() - started, 1),
-                                                        "codes": max(len(x["d"]["codes"]) for x in built.values())}})
-        logger.info("條件名單：算好 %s", _state["lastBuild"])
+        which = "lastEtf" if etf else "lastBuild"
+        if etf == str(_state["lastError"] or "").startswith("ETF："):      # 只清掉自己上次的錯誤
+            _state["lastError"] = None
+        _state[which] = {"at": _now().isoformat(timespec="seconds"), "days": sorted(built), "seconds": round(time.monotonic() - started, 1),
+                         "codes": max(len(x[head + "d"]["codes"]) for x in built.values())}
+        logger.info("條件名單%s：算好 %s", "（ETF）" if etf else "", _state[which])
         return True
 
     def _chips(self, day: str, days: Sequence[str], stored: dict[str, str], now: datetime) -> bool:
@@ -472,8 +485,8 @@ def _empty_ma(status: str, day: str | None, frame: str) -> dict[str, Any]:
     return {"status": status, "v": VERSION, "date": day, "tf": frame, "complete": False, "sig": None, "note": MA_NOTE, "fields": MA_FIELDS, "codes": [], "rows": []}
 
 
-def _merge(day: str, frame: str) -> dict[str, Any]:
-    tech = _read(day, frame)
+def _merge(day: str, frame: str, etf: bool = False) -> dict[str, Any]:
+    tech = _read(day, (ETF if etf else "") + frame)
     if tech is None:
         return _empty("warming", day, frame)
     as_of = {"price": day, "inst": None, "margin": None, "lend": None, "holder": None, "hedge": None}
@@ -482,8 +495,8 @@ def _merge(day: str, frame: str) -> dict[str, Any]:
            "runs": tech.get("runs") or {}, "note": NOTE}
     listed = {f"{k}_{s}" for k in KEYS for s in "ud"}
     out["none"].update({name: "這一天是規則更新前算的，還沒有這一條" for name in listed - set(out["conds"]) - set(out["none"])})
-    if frame != "d":
-        why = "籌碼只有日線有"
+    if etf or frame != "d":
+        why = "ETF 專區沒有籌碼這幾條" if etf else "籌碼只有日線有"
         out["none"].update({f"{k}_{s}": why for k in chips.KEYS for s in ("u", "d")})
         return out
     part = _read(day, "c")
@@ -511,26 +524,28 @@ def _which(day: str | None, frame: str, part: str) -> tuple[str, str | None, dic
     return "warming" if day is None or day in recent_bar_dates(SHOW_DAYS) else "none", day, {}
 
 
-def ma_blob(day: str | None = None, frame: str = "d") -> bytes:
+def ma_blob(day: str | None = None, frame: str = "d", etf: bool = False) -> bytes:
     """GET /api/hub/pick-ma 的回應（JSON，gzip 壓好的）：算條件的時候就整包壓好存起來，這裡只拿出來，不解開、不重算。"""
-    status, day, _parts = _which(day, frame, MA + frame)
-    return (_blob(day, MA + frame) if status == "ok" else None) or gzip.compress(_pack(_empty_ma("warming" if status == "ok" else status, day, frame)))
+    part = (ETF if etf else "") + MA + frame
+    status, day, _parts = _which(day, frame, part)
+    return (_blob(day, part) if status == "ok" else None) or gzip.compress(_pack(_empty_ma("warming" if status == "ok" else status, day, frame)))
 
 
-def body(day: str | None = None, frame: str = "d") -> bytes:
+def body(day: str | None = None, frame: str = "d", etf: bool = False) -> bytes:
     """GET /api/hub/pick-conds 的回應（JSON bytes；整包有幾萬個數字，直接回存好的字串，不要每個人問都重新轉一次）。"""
     import database
 
-    status, day, parts = _which(day, frame, frame)
+    part = (ETF if etf else "") + frame
+    status, day, parts = _which(day, frame, part)
     if status != "ok":
         return _pack(_empty(status, day, frame))
-    key = (str(database.DATABASE_PATH), day, frame, parts[frame], parts.get("c"), parts.get("d"))
+    key = (str(database.DATABASE_PATH), day, part, parts[part], *(() if etf else (parts.get("c"), parts.get("d"))))
     with _lock:
         hit = _bodies.get(key)
         if hit is not None:
             _bodies.move_to_end(key)
             return hit
-    out = _pack(_merge(day, frame))
+    out = _pack(_merge(day, frame, etf))
     with _lock:
         _bodies[key] = out
         while len(_bodies) > MAX_BODIES:
@@ -542,8 +557,8 @@ def _pack(payload: dict[str, Any]) -> bytes:
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
-def payload(day: str | None = None, frame: str = "d") -> dict[str, Any]:
-    return json.loads(body(day, frame))
+def payload(day: str | None = None, frame: str = "d", etf: bool = False) -> dict[str, Any]:
+    return json.loads(body(day, frame, etf))
 
 
 def status() -> dict[str, Any]:

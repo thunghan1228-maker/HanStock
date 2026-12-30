@@ -248,6 +248,8 @@ class EventTests(BaseCase):
                                         "data": [["113/01/22", "3432", "台端", "10.65", "19.69"]]},
             module.TWSE_PAR_URL: {"stat": "OK", "fields": ["恢復買賣日期", "股票代號", "名稱", "停止買賣前收盤價格", "恢復買賣參考價"],
                                   "data": [["113/11/11", "8476", "台境", "58.80", "29.40"]]},
+            module.TWSE_ETF_SPLIT_URL: {"stat": "OK", "fields": ["恢復買賣日期", "ETF代號", "名稱", "分割(反分割)", "停止買賣前收盤價格", "恢復買賣參考價", "漲停價格"],
+                                        "data": [["113/11/26", "00T01", "編的", "分割", "245.30", "35.04", "38.54"], ["113/12/11", "00T02", "編的", "反分割", "3.28", "22.96", "9,999.95"]]},
         }
 
         def fetcher(url: str, params: dict) -> dict:
@@ -260,9 +262,10 @@ class EventTests(BaseCase):
             raise FileNotFoundError(url)
 
         out = module.refresh_official_events(2024, 2025, fetcher=fetcher, raw=raw, sleep=lambda s: None)
-        self.assertEqual((out["twse"], out["tpex"]), (2, 1))
+        self.assertEqual((out["twse"], out["tpex"]), (4, 1))
         self.assertEqual(len(out["errors"]), 1)          # 2025 櫃買鏡像沒有那一年
-        self.assertEqual(sorted(price_adjust.load_events()), ["3064", "3432", "8476"])
+        self.assertEqual(sorted(price_adjust.load_events()), ["00T01", "00T02", "3064", "3432", "8476"])
+        self.assertEqual([round(price_adjust.load_events()[c][0][1], 3) for c in ("00T01", "00T02")], [0.143, 7.0])      # 一拆七、七併一：官方表的不用是整數倍清單裡的
 
         # 推測：0050 停止買賣 5 天後一拆四
         from official_daily_bars import _save_day

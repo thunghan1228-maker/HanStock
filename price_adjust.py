@@ -7,7 +7,7 @@
 除權息不還原（跟對方一樣只還原分割減資）。原始日K（bars_1d）不改，算特徵的時候才套用。
 
 事件來源（優先順序由高到低，同一檔同一天只留一筆）：
-- twse：證交所「減資恢復買賣參考價格」TWTAUU、「變更股票面額恢復買賣參考價格」TWTB8U（正式站主機直接抓得到）。
+- twse：證交所「減資恢復買賣參考價格」TWTAUU、「變更股票面額恢復買賣參考價格」TWTB8U、「ETF 分割（反分割）恢復買賣參考價格」TWTCAU（正式站主機直接抓得到）。
 - tpex：櫃買「減資恢復買賣參考價格」（櫃買擋正式站主機，走 tw-groups data 分支的鏡像）。
 - tpex-quote：櫃買每日行情的漲跌是跟參考價比，停止買賣後恢復那天，參考價＝收盤−漲跌（同樣走鏡像）。
 - inferred：上面都沒有、但日K看得出來的：這檔中間有交易日沒成交（停止買賣），恢復那天開盤跟停止前收盤
@@ -221,8 +221,8 @@ def _price(text: Any) -> float | None:
 
 
 def parse_official_table(payload: Any, *, source: str, kind: str) -> list[dict[str, Any]]:
-    """證交所 TWTAUU／TWTB8U（fields＋data）、櫃買 revivt（tables[0] 或鏡像存的 fields＋data）→ 事件列。
-    欄位用名稱找：恢復買賣日期、股票代號、停止買賣前收盤價格（櫃買叫最後交易日之收盤價格）、恢復買賣參考價（櫃買叫減資恢復買賣開始日參考價格）。"""
+    """證交所 TWTAUU／TWTB8U／TWTCAU（fields＋data）、櫃買 revivt（tables[0] 或鏡像存的 fields＋data）→ 事件列。
+    欄位用名稱找：恢復買賣日期、股票代號（ETF 那張叫 ETF代號）、停止買賣前收盤價格（櫃買叫最後交易日之收盤價格）、恢復買賣參考價（櫃買叫減資恢復買賣開始日參考價格）。"""
     if not isinstance(payload, dict):
         return []
     fields = payload.get("fields")

@@ -45,6 +45,7 @@ OTC_REPAIR_MONTHS = 4     # 每輪拿鏡像核對最近幾個月的上櫃日K
 OTC_DAY_COMPLETE_RATIO = 0.9
 TWSE_REDUCTION_URL = "https://www.twse.com.tw/rwd/zh/reducation/TWTAUU"
 TWSE_PAR_URL = "https://www.twse.com.tw/rwd/zh/change/TWTB8U"
+TWSE_ETF_SPLIT_URL = "https://www.twse.com.tw/rwd/zh/split/TWTCAU"      # ETF 分割（反分割）恢復買賣參考價格：一拆七、一拆二十二這種只看日K猜不出倍數
 
 _state: dict[str, Any] = {
     "running": False, "phase": None, "startedAt": None, "finishedAt": None, "error": None,
@@ -429,12 +430,12 @@ def repair_otc_from_mirror(today: date, *, months: int = OTC_REPAIR_MONTHS, raw:
 
 def refresh_official_events(start_year: int, end_year: int, *, fetcher: Callable[..., Any] = fetch_json,
                             raw: Callable[[str], bytes] = _download, sleep: Callable[[float], None] = time.sleep) -> dict[str, Any]:
-    """證交所減資＋變更面額（直接抓），櫃買減資（鏡像）。"""
+    """證交所減資＋變更面額＋ETF 分割（直接抓），櫃買減資（鏡像）。"""
     out: dict[str, Any] = {"twse": 0, "tpex": 0, "errors": []}
     events: list[dict[str, Any]] = []
     for year in range(start_year, end_year + 1):
         params = {"startDate": f"{year}0101", "endDate": f"{year}1231", "response": "json"}
-        for url, kind in ((TWSE_REDUCTION_URL, "reduction"), (TWSE_PAR_URL, "par")):
+        for url, kind in ((TWSE_REDUCTION_URL, "reduction"), (TWSE_PAR_URL, "par"), (TWSE_ETF_SPLIT_URL, "split")):
             try:
                 rows = parse_official_table(fetcher(url, params), source="twse", kind=kind)
                 events.extend(rows)
@@ -558,15 +559,17 @@ def run_once(*, rebuild_heilong: bool = True) -> dict[str, Any]:
         repair = repair_otc_from_mirror(today)
         _update(otcRepair={k: repair.get(k) for k in ("months", "checked", "repaired", "days", "filled", "filledDays", "volumeRaised", "volumeDays", "error")})
         _update(phase="events")
+        splits = load_events()
         official = refresh_official_events(start.year, today.year)
         inferred = infer_events(start)
+        resplit = load_events() != splits      # 分割、減資的事件有新的、有改過：算好的還原日K要重來（跟除權息有變一樣）
         try:
             dividends = refresh_dividends(start, today)
         except Exception as exc:  # noqa: BLE001
             logger.exception("bars history: dividend refresh failed")
             dividends = {"twse": 0, "tpex": 0, "changed": 0, "errors": [f"{type(exc).__name__}: {exc}"[:200]]}
         _update(dividends={**dividends, "errors": dividends["errors"][:10], "counts": dividend_adjust.event_counts()})
-        if dividends.get("changed"):
+        if dividends.get("changed") or resplit:
             try:
                 _forget_adjusted()
             except Exception:  # noqa: BLE001
@@ -576,7 +579,7 @@ def run_once(*, rebuild_heilong: bool = True) -> dict[str, Any]:
         after = coverage()
         _update(coverage=after)
         heilong: dict[str, Any] | None = None
-        changed = (tse.get("inserted", 0) or otc.get("inserted", 0) or otc.get("events", 0) or inferred or dividends.get("changed", 0) or repair.get("repaired", 0)
+        changed = (tse.get("inserted", 0) or otc.get("inserted", 0) or otc.get("events", 0) or inferred or resplit or dividends.get("changed", 0) or repair.get("repaired", 0)
                    or repair.get("filled", 0) or repair.get("volumeRaised", 0) or (before.get("bars") != after.get("bars")))
         if rebuild_heilong and changed:
             _update(phase="heilong")
