@@ -15,6 +15,10 @@
 - grp:<族群名稱 sha1 前 8 碼>：網站自己的族群（stock_groups.py），跟產業一樣市值加權、1000 點起算。
 同一天稍晚使用者：泡泡圖要能只看「4 樓梯呈多方」的族群、也要看 5 日 → 每天多記一欄 stairs（四樓梯：13／21／34／55 根四組，
 最後一次亮天燈的那組 +1、亮地燈的 −1，加起來 +4＝四組都是多方、−4＝四組都是空方；規則跟個股同一份，lamp4.stair_sums）。
+
+2026-12-30 使用者：細產業指標的漲跌、成交值要跟他給的參考版面一樣 → 同一份 xq-ic.json 多算一種：
+- cap:<代號>：市值加權（跟產業一樣用前一天收盤市值當權重、還原價），100 點起算。成分股用那一項的 own（網站自己整理的），沒有 own 就用 XQ 的 members。
+  xq: 照舊是 XQ 的等權，兩種都留著，網頁可以切。只有 own、沒有 members 的項目＝XQ 那邊沒有這一組，只算 cap:。
 """
 
 from __future__ import annotations
@@ -42,11 +46,13 @@ TW_GROUPS_BASE_URL = os.getenv("TW_GROUPS_BASE_URL", "https://tw-groups.judystoc
 CHAIN_URL = os.getenv("IC_CHAIN_URL", TW_GROUPS_BASE_URL + "/ic-chain.json")
 XQ_URL = os.getenv("IC_XQ_URL", TW_GROUPS_BASE_URL + "/xq-ic.json")
 CHAIN_TTL_SECONDS = 12 * 3600
+XQ_CHECK_SECONDS = 3600     # 每小時看一次名單有沒有改；有改就重算（日K沒變也算），不必等隔天
 XQ_RETRY_SECONDS = 600      # XQ 名單抓不到、資料庫也沒有上一份：隔 10 分鐘再試
-KEY_PATTERN = r"^(ind|node|sub|xq|grp):[0-9A-Z:]{2,30}$"   # 跟 Worker、persistent_app 的端點同一條
+KEY_PATTERN = r"^(ind|node|sub|xq|cap|grp):[0-9A-Z:]{2,30}$"   # 跟 Worker、persistent_app 的端點同一條
 SIG_TTL_SECONDS = 60
 HISTORY_DAYS = 400          # 往回讀幾天日K（日K只留一年）
 BASE_LEVEL = 1000.0
+CAP_BASE_LEVEL = 100.0      # cap: 那一組（市值加權的細產業指標）從 100 點起算
 VALUE_DAYS, VALUE_MIN_DAYS = 20, 5   # 20 日均成交值；不到 5 天不給
 # 那天、收盤、前一天收盤、成交值（億）、20 日均成交值、四樓梯（+4 都是多方、−4 都是空方）、4／5 個交易日前的收盤、最近 4／5 天成交值合計
 LEVEL_FIELDS = ("date", "close", "prevClose", "value", "value20", "stairs", "close4", "close5", "value4", "value5")
@@ -186,6 +192,24 @@ def parse_xq(xq: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
     return out
 
 
+def parse_cap(xq: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+    """市值加權的細產業指標：成分股用 own（網站自己整理的名單），沒有就用 XQ 的 members。"""
+    out: dict[str, dict[str, Any]] = {}
+    for item in (xq or {}).get("indices") or []:
+        codes = list(dict.fromkeys(str(m["code"]).upper() for m in item.get("own") or item.get("members") or [] if m.get("code")))
+        if not item.get("name") or not codes:
+            continue
+        key = f"cap:{xq_id(item)}"
+        if key not in out and re.match(KEY_PATTERN, key):
+            out[key] = {"name": str(item["name"]), "industry": None, "codes": codes, "base": CAP_BASE_LEVEL}
+    return out
+
+
+def _list_sig(xq: dict[str, Any] | None) -> str:
+    """名單的內容（代號、名稱、成分股、對點）；跟上次重算用的不一樣才要重算。"""
+    return hashlib.sha1(json.dumps([sorted(parse_xq(xq).items()), sorted(parse_cap(xq).items())], ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
 def load_xq(*, fetcher: Callable[[], str] | None = None, force: bool = False) -> dict[str, Any] | None:
     """抓 XQ 細產業指標的名單（12 小時一次）；抓不到用資料庫存的上一份，兩邊都沒有就回 None（那就沒有 xq: 這些組）。"""
     ensure_schema()
@@ -254,7 +278,7 @@ def compute(chain: dict[str, Any], xq: dict[str, Any] | None = None, *, today: d
 
     ensure_schema()
     xq_groups = parse_xq(xq)
-    groups = {**parse_groups(chain), **xq_groups, **site_groups()}
+    groups = {**parse_groups(chain), **xq_groups, **parse_cap(xq), **site_groups()}
     keys = list(groups)
     equal = [bool(g.get("equal")) for g in groups.values()]
     need = [(len(g["codes"]) + 1) // 2 if g.get("equal") else 1 for g in groups.values()]   # 等權的要一半以上的成分股有資料
@@ -330,9 +354,10 @@ def compute(chain: dict[str, Any], xq: dict[str, Any] | None = None, *, today: d
         if not days:
             continue
         ratio = {i: (a[1][i] / a[0][i], a[2][i] / a[0][i], a[3][i] / a[0][i], a[4][i] / a[0][i]) for i in days}
-        # level[i]＝第 i 天收盤點數；先假設第一天前一天＝1000，再整條平移到存著的錨點
+        # level[i]＝第 i 天收盤點數；先假設第一天前一天＝1000（cap: 是 100），再整條平移到存著的錨點
         level: dict[int, float] = {}
-        prev = BASE_LEVEL
+        base = groups[key].get("base", BASE_LEVEL)
+        prev = base
         for i in days:
             prev = prev * ratio[i][3]
             level[i] = prev
@@ -349,7 +374,7 @@ def compute(chain: dict[str, Any], xq: dict[str, Any] | None = None, *, today: d
             factor = scale / stored_scale
             if stored.get(key) and abs(factor - 1) > 1e-4:         # 對到的點數換了：這次算不到的更早那段一起平移，才不會斷開
                 rescale.append((factor, factor, factor, factor, key, dates[days[0]]))
-        prev = BASE_LEVEL * scale
+        prev = base * scale
         bars = []
         for i in days:
             ro, rh, rl, rc = ratio[i]
@@ -377,9 +402,10 @@ def _build(sig: tuple[str | None, int]) -> None:
         chain = load_chain()
         if not chain:
             raise RuntimeError("沒有細產業分類")
-        info = compute(chain, load_xq())
+        xq = load_xq()
+        info = compute(chain, xq)
         with _lock:
-            _state.update({"built": sig, "builtAt": _now().isoformat(timespec="seconds"), "error": None, "summary": None,
+            _state.update({"built": sig, "listSig": _list_sig(xq), "builtAt": _now().isoformat(timespec="seconds"), "error": None, "summary": None,
                            "info": {**info, "seconds": round(time.monotonic() - started, 1)}})
         logger.info("細產業指數重算：%s", _state["info"])
     except Exception as exc:  # noqa: BLE001
@@ -393,11 +419,11 @@ def _build(sig: tuple[str | None, int]) -> None:
 
 def _retry_xq(sig: tuple[str | None, int]) -> None:
     try:
-        got = load_xq()
+        got = load_xq(force=True)
     except Exception:  # noqa: BLE001
         logger.exception("XQ 細產業名單重抓失敗")
         got = None
-    if got:
+    if got and _list_sig(got) != _state.get("listSig"):
         _build(sig)
     else:
         with _lock:
@@ -415,11 +441,12 @@ def ensure_fresh(*, background: bool = True) -> None:
     with _lock:
         if not sig[0] or _state["building"]:
             return
-        retry_xq = sig == _state["built"] and (_state.get("info") or {}).get("xq") == 0 and time.monotonic() - _state["xqAt"] >= XQ_RETRY_SECONDS
+        wait = XQ_RETRY_SECONDS if (_state.get("info") or {}).get("xq") == 0 else XQ_CHECK_SECONDS
+        retry_xq = sig == _state["built"] and time.monotonic() - _state["xqAt"] >= wait
         if sig == _state["built"] and not retry_xq:
             return
         _state["building"] = True
-    if retry_xq:          # 上次重算時沒有 XQ 名單：隔 10 分鐘自己再抓，抓到就補算
+    if retry_xq:          # 名單：上次重算時沒有就隔 10 分鐘再抓；有就每小時看一次，內容改了才重算
         if background:
             threading.Thread(target=_retry_xq, args=(sig,), name="industry-index", daemon=True).start()
         else:
@@ -507,8 +534,9 @@ def bars_payload(key: str, limit: int = 260, *, start: bool = True) -> dict[str,
              "close": float(r["close"]), "volume": int(round(float(r["volume"]))), "value": float(r["value"]), "members": int(r["members"])} for r in reversed(rows)]
     if key.startswith("grp:"):
         group = site_groups().get(key)
-    elif key.startswith("xq:"):
-        group = parse_xq(load_xq()).get(key)
+    elif key.startswith(("xq:", "cap:")):
+        xq = load_xq()
+        group = (parse_xq(xq) if key.startswith("xq:") else parse_cap(xq)).get(key)
     else:
         chain = load_chain()
         group = parse_groups(chain).get(key) if chain else None
