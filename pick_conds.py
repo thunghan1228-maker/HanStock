@@ -37,11 +37,11 @@ logger = logging.getLogger("hanstock.pick_conds")
 TW_TZ = timezone(timedelta(hours=8))
 
 VERSION = 1
-RULES_VERSION = 4                  # 規則改了就加一：存著的全部重算
+RULES_VERSION = 5                  # 規則改了就加一：存著的全部重算
 FRAMES = ("d", "w", "m")
 MA = "ma_"                         # 資料庫裡換參數原料那幾份叫 ma_d、ma_w、ma_m
 FRAME_LABEL = {"d": "日", "w": "週", "m": "月"}
-NO_DR = ("k_", "hi", "near240", "up3", "up5", "limit")      # 這幾條（網頁「K線」那一頁）不列存託憑證（名稱最後是 -DR）：跟著國外的股票跑，跟台股的比沒有意義
+NO_DR = ("k_", "k3_", "tw_", "god5_", "hi", "near240", "up2", "up3", "up4", "up5", "limit", "v_", "lamp", "sup_turn", "near20_", "near_top")      # 這幾條（網頁「K線」「量價」那兩頁）不列存託憑證（名稱最後是 -DR）：跟著國外的股票跑，跟台股的比沒有意義
 SHOW_DAYS = 3                      # 最新一天＋前兩個交易日
 KEEP_DAYS = 6                      # 資料庫留幾個交易日
 LONG_WINDOW = 780                  # 週線、月線：跟 K 線圖（long=1）一樣讀 780 根日K

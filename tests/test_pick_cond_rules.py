@@ -220,7 +220,7 @@ class CandleTests(Base):
         self.no("near240", base + [(106, 107, 104, 105.1, 1)], flip=False)
 
     def test_up_days(self):
-        for n in (3, 5):
+        for n in (2, 3, 4, 5):
             self.up(f"up{n}", path([100 + i for i in range(n + 1)]))
             self.no(f"up{n}", path([100, 100] + [100 + i for i in range(1, n)]))
 
@@ -403,6 +403,59 @@ class CandleTabTests(Base):
                         "tw_top": 0 if run < 2 else 1 if red[i] > 0 and top == top1 else 2 if red[i] < 0 and low == low1 else 0,
                         "k3_on": name[three[i]], "k3_run": name[three[i]] * (three[i] == three[i - 1]),
                         "k3_lean": name[lean] * (lean == three[i]), "k3_against": name[lean] * (lean == -three[i])}
+                self.assertEqual({k: got[k] for k in want}, want, (seed, i))
+                for k in want:
+                    SEEN.setdefault(k, set()).add(got[k])
+
+    def test_dual_rise_and_single_stairs_against_slow_version(self):
+        """雙助漲、壓力轉支撐、5 財神、走平＋三種K線：換一種寫法從頭算，每一根都要一樣。"""
+        name = {1: 1, -1: 2, 0: 0}
+        for seed in (3, 11, 29, 47, 58):
+            rng, rows, p = random.Random(seed), [], 100.0
+            for k in range(260):
+                o = p
+                p = max(5.0, p * (1 + rng.gauss(0.002 if k // 40 % 2 else -0.002, 0.02)))
+                rows.append((o, max(o, p) * (1 + rng.random() * 0.01), min(o, p) * (1 - rng.random() * 0.01), p, 1000))
+            t, C = series(rows), [r[3] for r in rows]
+
+            def gap(n: int) -> list:
+                e, out = C[0], []
+                for k, c in enumerate(C):
+                    e = c * 2 / (n + 1) + e * (1 - 2 / (n + 1)) if k else c
+                    out.append(e - sum(C[k - n + 1:k + 1]) / n if k >= n - 1 else None)
+                return out
+
+            def step(k: int, w: int) -> int:
+                for j in range(k, w - 1, -1):
+                    if C[j] > max(r[1] for r in rows[j - w:j]):
+                        return 1
+                    if C[j] < min(r[2] for r in rows[j - w:j]):
+                        return -1
+                return 0
+
+            gaps, lens = [gap(20), gap(50)], (13, 21, 34, 55)
+            st = [[step(k, w) for w in lens] for k in range(len(C))]
+            five = [step(k, 5) for k in range(len(C))]
+
+            def dual(k: int) -> int:
+                for s in (1, -1):
+                    if all((g[k] - g[k - 1]) * s > 0 for g in gaps) and st[k][0] == s and s in st[k][1:]:
+                        return s
+                return 0
+
+            def far(k: int) -> int:
+                s = dual(k)
+                return s if s and all(g[k] * s > 0 for g in gaps) else 0
+
+            for i in range(70, 260):
+                got = dict(zip([k for k, _n, _f in RULES], rules.evaluate(t, i)))
+                d, touch = name[dual(i)], got["cloud2_touch"]
+                lit = any(C[i] > max(r[1] for r in rows[i - w:i]) or C[i] < min(r[2] for r in rows[i - w:i]) for w in lens)
+                turned = [five[k] != five[k - 1] for k in range(i, i - 5, -1)]
+                want = {"dual_on": d, "dual_new": d * (dual(i) != dual(i - 1)), "dual_pos": name[far(i)], "dual_pos_new": name[far(i)] * (far(i) != far(i - 1)),
+                        "sup_turn": name[st[i][1]] * (st[i][1] != st[i - 1][1]), "cloud2_dual": touch & d, "cloud2_or_dual": touch | d,
+                        "k3_flat": got["k3_on"] & got["lamp_stair"] if not lit else 0}
+                want.update({f"god5_{n}": name[five[i]] * any(turned[:n]) for n in (1, 2, 3, 5)})
                 self.assertEqual({k: got[k] for k in want}, want, (seed, i))
                 for k in want:
                     SEEN.setdefault(k, set()).add(got[k])
@@ -821,14 +874,19 @@ class LampTests(Base):
             bars = noise(seed, 200)
             dicts = [{"ts": f"d{i}", "open": o, "high": h, "low": lo, "close": c, "volume": v} for i, (o, h, lo, c, v) in enumerate(bars)]
             s = Series.of(dicts)
-            for i in range(58, 200):
+            for i in range(59, 200):
                 r = lamp4.summarize(dicts[:i + 1])
                 got = dict(zip([k for k, _n, _f in RULES], rules.evaluate(s, i)))
                 want = {}
                 for bit, sign in ((1, 1), (2, -1)):
                     four = r["n"] == 4 * sign
-                    for key, ok in (("lamp4", four), ("lamp_first", four and r["prev"] != 4 * sign), ("lamp4_run", four and r["run"] >= 4),
-                                    ("lamp4_dense", sum(x == 4 * sign for x in r["c5"]) >= 3), ("lamp_stair", all(x * sign > 0 for x in r["st"]))):
+                    n, st = r["n"] * sign, [x * sign for x in r["st"]]
+                    mix = st[0] > 0 and max(st[1:]) > 0 > min(st) and n >= 0
+                    for key, ok in (("lamp4", four), ("lamp_first", four and r["prev"] != 4 * sign),
+                                    ("lamp4_dense", four and sum(x == 4 * sign for x in r["c5"]) >= 3), ("lamp_stair", min(st) > 0),
+                                    *((f"lamp4_run{'' if k == 4 else k}", four and r["run"] >= k) for k in (2, 3, 4, 5)),
+                                    *((f"lamp_up{k}", st.count(1) >= k) for k in (1, 2, 3, 4)), *((f"lamp_{k}", n == k) for k in (1, 2, 3)),
+                                    ("lamp_13", 1 <= n <= 3), ("lamp_flat", min(st) > 0 and not n), ("lamp_mix", mix), ("lamp_lean", st[0] > 0 and max(st[1:]) > 0)):
                         want[key] = want.get(key, 0) | (bit if ok else 0)
                 self.assertEqual({k: got[k] for k in want}, want, (seed, i))
                 for k, x in want.items():
@@ -861,6 +919,46 @@ class LampTests(Base):
         self.no("purple", path([100.0] * 13 + [101, 102, 103, 103, 104, 105, 106]))       # 中間斷過，重新數
         self.up("purple", path([100.0] * 13 + [101, 102, 101, 103, 104, 105, 106]))       # 斷掉以後再亮的不是翻過來的：第一根也算
         self.up("purple", path([100.0] * 13 + [95] + up))                                 # 從地燈翻過來
+
+    def test_four_lamps_in_a_row(self):
+        for n in (2, 3, 4, 5):
+            key = "lamp4_run" + ("" if n == 4 else str(n))
+            self.up(key, path([100.0] * 55 + [101 + k for k in range(n)]))
+            self.no(key, path([100.0] * 56 + [101 + k for k in range(n - 1)]))
+
+    def test_stairs_with_the_rising_channel(self):
+        """四組都在多方，而且月線的布林通道正在張開、3 根指數均線在上緣外面。"""
+        calm = [100.0 + 0.1 * (k % 2) for k in range(56)]
+        self.up("lamp_rise", path(calm + [105, 107]))
+        self.no("lamp_rise", path(calm + [105, 107] + [107 + 0.1 * (k % 2) for k in range(25)]))      # 樓梯還在多方，通道已經收起來了
+
+    def test_dense_needs_today(self):
+        """密集：最近 5 根有 3 根 4 盞，而且今天也是。"""
+        start = [100.0] * 56 + [101, 102]
+        self.up("lamp4_dense", path(start + [101.5, 103]))                                # 4、4、沒亮、4
+        self.no("lamp4_dense", path(start + [103, 102]))                                  # 三根 4 盞，今天沒亮
+        self.no("lamp4_dense", path(start))                                               # 只有兩根
+        self.no("lamp4_dense", path(start + [101, 101, 101, 103]))                        # 5 根裡只剩今天
+
+    def test_buy_point_before_four_lamps(self):
+        """前 4 天燈起買點：上一次的 4 盞是地燈，之後 5 根或 21 根那一組今天剛由空翻多。"""
+        fall = [100.0] * 55 + [96, 92, 88, 84] + [80] * 6
+        self.up("lamp4_buy", path(fall + [82]))                                          # 站上前 5 根的最高，前 13 根的還沒
+        self.no("lamp4_buy", path(fall + [82, 83]))                                      # 昨天就翻過來了
+        self.no("lamp4_buy", path(fall + [80.4]))                                        # 還沒站上前 5 根的最高
+        self.no("lamp4_buy", path([100.0] * 60 + [100 - 0.6 * k for k in range(1, 3)] + [104]))      # 前面沒有出現過 4 盞地燈
+        self.no("lamp4_buy", path(fall + [102]))                                         # 今天就是 4 盞天燈：已經起來了
+        wide = fall + [90] + [84 + k % 2 for k in range(12)] + [86, 87, 88, 89, 90]      # 5 根、13 根那兩組早就翻多，21 根的還沒
+        self.no("lamp4_buy", path(wide))
+        self.up("lamp4_buy", path(wide + [92]))                                          # 21 根那一組今天才翻過來
+
+    def test_how_many_went_up_today(self):
+        """剛剛上樓梯：先跌破再一次站上幾組的前高。"""
+        for top, groups in ((103, 1), (105, 2), (107, 3), (109, 4)):
+            closes = [108.0] * 25 + [106.0] * 13 + [104.0] * 8 + [102.0] * 11 + [95.0] + [100.0] * 2      # 13、21、34、55 根的前高：102.5、104.5、106.5、108.5
+            bars = path(closes) + [(100, top + 0.2, 99.5, top, 1000)]
+            for k in (1, 2, 3, 4):
+                (self.up if k <= groups else self.no)(f"lamp_up{k}", bars)
 
     def test_pressure_turns_into_support(self):
         fell = path([100.0] * 60 + [95])
@@ -901,36 +999,125 @@ class PowerTests(Base):
         self.down("pw_rsi24", path([100 + sum(steps[:i + 1]) for i in range(25)]))
 
 
+def volume_by_hand(bars):
+    """量價那幾條照規格用最直接的寫法算最後一根（不用 Series 裡的任何東西）。"""
+    O, H, L, C, V = zip(*bars)
+
+    def ema(n, i):
+        e = C[0]
+        for x in C[1:i + 1]:
+            e += (x - e) * 2 / (n + 1)
+        return e
+
+    def avg(n, i):
+        return sum(V[i - n + 1:i + 1]) / n
+
+    def boom(i):
+        if i < 20:
+            return 0
+        a, b, c = ema(5, i), ema(10, i), ema(20, i)
+        s = 1 if C[i] > O[i] and a > b > c else -1 if C[i] < O[i] and a < b < c else 0
+        big = V[i] >= 2 * V[i - 1] or all(V[i] > avg(n, i) for n in (5, 10, 20)) or any(V[i - 1] <= avg(n, i - 1) and V[i] > avg(n, i) for n in (5, 10, 20))
+        return s if big else 0
+
+    i = len(bars) - 1
+    booms = [boom(j) for j in range(i + 1)]
+    past = [x for x in booms[:-1] if x]
+    older = [x for x in booms[:-2] if x]
+    month, ratio = sum(C[i - 19:i + 1]) / 20, round(V[i] / (sum(V[i - 20:i]) / 20), 2)
+    want = {}
+    for bit, s in ((1, 1), (2, -1)):
+        far = (C[i] / month - 1) * 100 * s
+        end = H[i] - C[i] if s > 0 else C[i] - L[i]
+        rows = {"v_boom": booms[-1] == s, "v_boom2": booms[-1] == booms[-2] == s, "v_flip": booms[-1] == s and past[-1:] == [-s],
+                "v_flip2": booms[-1] == booms[-2] == s and older[-1:] == [-s], "v_dry": ratio < 0.5, "v_rise": (C[i] - C[i - 1]) * s > 0 and V[i] > V[i - 1],
+                "near_top": (C[i] - O[i]) * s > 0 and (C[i] - C[i - 1]) * s > 0 and end <= (H[i] - L[i]) * 0.1, **{f"near20_{n}": 0 <= far <= n for n in (1, 3, 5)},
+                **{f"v_x{str(n).replace('.', '')}": ratio > n for n in (1, 1.5, 2, 3, 5)}, **{f"up{n}": all((C[j] - C[j - 1]) * s > 0 for j in range(i - n + 1, i + 1)) for n in (2, 4)}}
+        for key, ok in rows.items():
+            want[key] = want.get(key, 0) | (bit if ok else 0)
+    return want
+
+
 class VolumeTests(Base):
     RED, BLACK = (100, 103, 99.5, 102, 2000), (100, 100.5, 97, 98, 2000)
 
+    def test_same_as_the_plain_way(self):
+        for seed in range(30):
+            bars = noise(seed, 140)
+            s = series(bars)
+            for i in range(60, 140, 3):
+                got = dict(zip([k for k, _n, _f in RULES], rules.evaluate(s, i)))
+                want = volume_by_hand(bars[:i + 1])
+                self.assertEqual({k: got[k] for k in want}, want, (seed, i))
+                for k, x in want.items():
+                    SEEN.setdefault(k, set()).add(x)
+
     def test_boom(self):
-        self.up("v_boom", flat(20) + [self.RED])                                          # 剛好 2 倍
-        self.no("v_boom", flat(20) + [(*self.RED[:4], 1999)])
-        self.no("v_boom", flat(20) + [(97, 100, 96, 99, 5000)])                           # 收紅但比昨天低
-        self.up("v_boom2", flat(20) + [self.RED, (102, 105, 101, 104, 2100)])             # 第二天的均量要 1050
-        self.no("v_boom2", flat(20) + [self.RED, (102, 105, 101, 104, 2099)])
+        def bars(*volumes, last=self.RED):
+            return [(100, 101, 99, 100, v) for v in volumes[:-1]] + [(*last[:4], volumes[-1])]
+        big = [10000] * 19
+        self.up("v_boom", bars(*big, 1000, 2000))                                         # 只有「前一天的 2 倍」這一項：剛好 2 倍
+        self.no("v_boom", bars(*big, 1000, 1999))
+        dry = [10000] * 15 + [1000] * 5
+        self.up("v_boom", bars(*dry, 1500))                                               # 只有穿過 5 日均量：昨天剛好等於均量也算在下面
+        self.no("v_boom", bars(*dry[:-2], 900, 1100, 1500))                               # 昨天就在 5 日均量上面了，10、20 日的還沒過
+        self.up("v_boom", bars(*[1000] * 19, 1100, 1200))                                 # 只有「同時大於 5、10、20 日均量」
+        self.no("v_boom", bars(*[1000] * 19, 1100, 1019))
+        self.no("v_boom", bars(*[1000] * 20, 5000, last=(100, 103, 99.5, 100)))           # 開收一樣：不是紅K
+        self.no("v_boom", flat(20, c=120.0) + [(100, 103, 99.5, 102, 5000)])              # 紅K，但均線往下排
+        self.no("v_boom", flat(20, v=0) + [(*self.RED[:4], 0)])
+
+    def test_boom_again(self):
+        self.up("v_boom2", flat(20) + [self.RED, (102, 105, 101, 104, 2100)])
+        self.no("v_boom2", flat(21) + [self.RED])
+        self.no("v_boom2", flat(20) + [self.RED, (102, 105, 101, 104, 900)])
 
     def test_flip(self):
-        for apart, hit in ((60, 1), (61, 0)):
-            bars = flat(20) + [self.BLACK] + flat(apart - 1) + [(100, 103, 99.5, 102, 3000)]
-            self.assertEqual((mark("v_flip", bars), mark("v_flip", mirror(bars))), (hit, hit * 2), apart)
-        self.up("v_flip", flat(20) + [self.BLACK, (98, 103, 97, 102, 3000)])
-        self.no("v_flip", flat(20) + [self.RED] + flat(3) + [(100, 103, 99.5, 102, 3000)])      # 上一次爆量就是多方的
+        for apart in (0, 3, 90):                                                          # 不限隔幾天
+            self.up("v_flip", flat(20) + [self.BLACK] + flat(apart) + [(100, 103, 99.5, 102, 5000)])
+        self.no("v_flip", flat(20) + [self.RED] + flat(3) + [(100, 103, 99.5, 102, 5000)])      # 上一次爆量就是多方的
+        self.no("v_flip", flat(25) + [self.RED])                                          # 以前沒有爆量過
 
     def test_flip_and_again(self):
-        turn = flat(21) + [self.BLACK, (98, 103, 97, 102, 3000)]
-        again = turn + [(102, 106, 101, 105, 4000)]
+        turn = flat(21) + [self.BLACK, (98, 103, 97, 102, 5000)]
+        again = turn + [(102, 106, 101, 105, 6000)]
         self.no("v_flip2", turn)                                                          # 只有一次
         self.up("v_flip2", again)
-        self.up("v_flip2", again + flat(8))                                               # 翻過來那天算第 1 天，今天第 10 天
-        self.no("v_flip2", again + flat(9))
-        self.no("v_flip2", again + [(105, 105.5, 97, 98, 9000)])                          # 中間又一次空方爆量
+        self.no("v_flip2", again + [(105, 109, 104, 108, 7000)])                          # 第三天：再往前一次已經是多方的
+        self.no("v_flip2", turn + flat(1, c=102.0) + [(102, 106, 101, 105, 6000)])        # 要連著兩天
 
     def test_above_average(self):
         for n in (5, 10, 20, 60):
             self.both(f"v_ma{n}", flat(n - 1) + [(100, 101, 99, 100, 1001)])
             self.no(f"v_ma{n}", flat(n), flip=False)
+
+    def test_volume_ratio(self):
+        """量比是四捨五入到兩位的那個數字：名單上寫 2.00 的不算大於 2。"""
+        for name, times in rules.VOL_TIMES:
+            self.both(f"v_x{name}", flat(20) + [(100, 101, 99, 100, times * 1000 + 10)])
+            self.no(f"v_x{name}", flat(20) + [(100, 101, 99, 100, times * 1000 + 4)], flip=False)
+        self.both("v_dry", flat(20) + [(100, 101, 99, 100, 490)])
+        self.no("v_dry", flat(20) + [(100, 101, 99, 100, 496)], flip=False)
+        self.no("v_dry", flat(21, v=0), flip=False)                                       # 一直沒有量：不是量縮
+
+    def test_volume_with_price(self):
+        self.up("v_rise", [(100, 101, 99, 100, 1000), (100, 102, 99, 101, 1001)])
+        self.no("v_rise", [(100, 101, 99, 100, 1000), (100, 102, 99, 101, 1000)])
+        self.no("v_rise", [(100, 101, 99, 100, 1000), (100, 102, 99, 100, 2000)])
+
+    def test_near_the_monthly_line(self):
+        for n in (1, 3, 5):
+            edge = 100 * (1 + n / 100) * 19 / (20 - (1 + n / 100))                        # 收在這裡剛好離月線 n%
+            self.up(f"near20_{n}", path([100.0] * 19 + [edge]), flip=False)
+            self.no(f"near20_{n}", path([100.0] * 19 + [edge + 0.01]))
+            edge = 100 * (1 - n / 100) * 19 / (20 - (1 - n / 100))
+            self.down(f"near20_{n}", path([100.0] * 19 + [edge]))
+        self.both("near20_1", path([100.0] * 20))
+
+    def test_close_near_the_top(self):
+        self.up("near_top", [(100, 101, 99, 100, 1), (100, 110, 100, 109, 1)])            # 離最高剛好一成
+        self.no("near_top", [(100, 101, 99, 100, 1), (100, 110, 100, 108.9, 1)])
+        self.no("near_top", [(100, 113, 99, 112, 1), (100, 110, 100, 110, 1)])            # 收在最高，但比昨天低
 
 
 class ParityTests(unittest.TestCase):

@@ -89,7 +89,7 @@ class MarketTests(DbCase):
             self.assertEqual((want["status"], got["status"], got["codes"], got["complete"]), ("ok", "ok", [r[0] for r in want["rows"]], want["complete"]), day)
             for suffix, s in (("u", 1), ("d", -1)):
                 for key, test in (("lamp4", lambda r: r["n"] == 4 * s), ("lamp_first", lambda r: r["n"] == 4 * s and r["prev"] != 4 * s),
-                                  ("lamp4_run", lambda r: r["n"] == 4 * s and r["run"] >= 4), ("lamp4_dense", lambda r: r["c5"].count(4 * s) >= 3),
+                                  ("lamp4_run", lambda r: r["n"] == 4 * s and r["run"] >= 4), ("lamp4_dense", lambda r: r["n"] == 4 * s and r["c5"].count(4 * s) >= 3),
                                   ("lamp_stair", lambda r: all(x * s > 0 for x in r["st"]))):
                     names = [r[0] for r in want["rows"] if test(dict(zip(lamp4.FIELDS, r)))]
                     self.assertEqual(self._names(got, f"{key}_{suffix}"), names, (day, key, suffix))
@@ -151,6 +151,23 @@ class MarketTests(DbCase):
                     want = [i for i in want if i != at]
                 self.assertEqual(hits, want, (f, name))
             self.assertEqual({k: v[at] for k, v in out["runs"].items()}, {"ha": 0, "hb": 0, "up": 0})
+        self.assertGreater(dropped, 3)
+
+    def test_depositary_receipts_are_left_out_of_the_volume_tab(self):
+        """名稱最後是 -DR 的：量價那一頁的條件不列，其他頁照舊。"""
+        self._market()
+        plain = pc.build_day([DAY], pause=0)[DAY]
+        with patch.object(fv, "_names", lambda: (lambda code: {"9105": "編的-DR", "9106": "編的"}.get(code, ""))):
+            built = pc.build_day([DAY], pause=0)[DAY]
+        dropped = 0
+        for f in pc.FRAMES:
+            at = built[f]["codes"].index("9105")
+            for name, hits in built[f]["conds"].items():
+                want = plain[f]["conds"][name]
+                if name.startswith(pc.NO_DR):
+                    dropped += at in want
+                    want = [i for i in want if i != at]
+                self.assertEqual(hits, want, (f, name))
         self.assertGreater(dropped, 3)
 
     def test_quad_dots_are_the_quad_lists(self):
@@ -245,9 +262,10 @@ class MarketTests(DbCase):
         self.assertEqual((built["none"]["ma_on120_u"], "ma_on20_u" in built["conds"]), ("要 120 根日K，現在大部分股票都不夠", True))
         self.assertIn("根週K", week["none"]["ma_on60_d"])
         self.assertIn("根月K", month["none"]["ma_on10_u"])
-        self.assertEqual((week["none"]["limit_u"], week["none"]["v_boom_u"], week["none"]["fi_3_u"]),
+        self.assertEqual((week["none"]["limit_u"], week["none"]["sup_turn_u"], week["none"]["fi_3_u"]),
                          ("週線、月線沒有漲停、跌停", "只有日線有這一條", "籌碼只有日線有"))
-        self.assertIn("pw_on_u", week["conds"])                                        # 萬紫千紅那一頁也有週、月可以切
+        self.assertIn("pw_on_u", week["conds"])                                        # 萬紫千紅、量價那兩頁也有週、月可以切
+        self.assertTrue({"v_boom_u", "v_x15_u", "near20_3_d", "near_top_u", "up2_u", "up4_d"} <= set(week["conds"]) & set(out["conds"]))
         keys = {f"{k}_{s}" for k in (*pc.KEYS, *chips.KEYS) for s in "ud"}
         for x in (out, week, month):                                                   # 每一個 key 不是在 conds 就是在 none，沒有漏的、沒有兩邊都放的
             self.assertEqual((set(x["conds"]) | set(x["none"]), set(x["conds"]) & set(x["none"])), (keys, set()))
