@@ -23,8 +23,11 @@ MA_ORDER = (5, 10, 20, 60)
 MA_ALL = (5, 10, 20, 60, 120, 240)
 FOX_LENS = (20, 50, 100)
 SQUEEZE_DAYS, SQUEEZE_PART = 120, 0.2
-BOOM_DAYS, BOOM_TIMES = 20, 2.0
-FLIP_LOOKBACK, FLIP_RECENT = 60, 10
+BOOM_LENS, BOOM_TIMES = (5, 10, 20), 2      # 爆量：看 5、10、20 根的指數均線和均量；量是前一根的幾倍
+BUY_LENS = (5, 21)                 # 前 4 天燈起買點看這兩組（幾根的最高、最低）
+SUP_LEN, GOD_LEN = 21, 5           # 壓力轉支撐看 21 根那一組、5 財神看 5 根那一組
+VOL_TIMES = (("1", 1), ("15", 1.5), ("2", 2), ("3", 3), ("5", 5))      # 量比（量 ÷ 前 20 根平均，不含這一根）大於幾倍
+DRY_PART = 0.5                     # 量縮：量不到前 20 根平均的一半
 GATE_LENS, GATE_TIMES, GATE_EMA = (50, 120, 240), 1.5, 5      # 大龍門，跟網頁的 KIT_GATE 一樣
 OPEN_TIMES = 3                     # 黃布林、三布林：看 3 倍標準差的上下軌有沒有張開
 CLOUD = (9, 26, 52)                # 一目均衡表：轉換線、樞紐線、第二條雲帶
@@ -356,31 +359,56 @@ class Series:
         before = next((x for x in reversed(cnt[:j + 1]) if x), 0)
         return s * (i - j - (before * s <= 0))
 
+    def sides(self, i: int) -> list[int]:
+        """四樓梯的四組（13／21／34／55）各在哪一邊：最近一次亮的是天燈＝1、地燈＝−1、還沒亮過＝0。"""
+        return self._once(("sides", i), lambda: [self.side_of(w, i) for w in lamp4.WINDOWS])
+
+    def side_of(self, w: int, i: int) -> int:
+        """w 根那一組在哪一邊：最近一次收盤站上前 w 根最高＝1、跌破前 w 根最低＝−1、都還沒有過＝0。"""
+        lengths = self.reach()
+        last = next((x for x in (lengths[j] for j in range(i, -1, -1)) if x >= w or -x >= w), 0)
+        return 1 if last > 0 else -1 if last < 0 else 0
+
+    def buy_point(self, i: int) -> int:
+        """4 天燈還沒來之前的起買點：5 根或 21 根那一組這一根剛由空翻多，而且上一次出現的 4 盞是地燈。起賣點反過來（−1）。"""
+        s = next((b for a, b in ((self.side_of(w, i - 1), self.side_of(w, i)) for w in BUY_LENS) if a == -b and b), 0)
+        cnt = self.lights()
+        return s if s and next((x for x in (cnt[j] for j in range(i, -1, -1)) if abs(x) == FULL), 0) == -s * FULL else 0
+
+    def climbed(self, i: int) -> int:
+        """這一根有幾組剛翻過來（正＝剛上樓梯、負＝剛下樓梯）；同一根不會有上有下。"""
+        return sum(a for a, b in zip(self.sides(i), self.sides(i - 1)) if a != b)
+
+    def mixed(self, i: int) -> int:
+        """多空混合（偏多）＝1：13 那一組在多方，其他至少一組也在多方、至少一組在空方，而且這一根沒有地燈；偏空＝−1。"""
+        sides = self.sides(i)
+        s = sides[0]
+        return s if s and s in sides[1:] and -s in sides and self.lights()[i] * s >= 0 else 0
+
     def stair(self, i: int) -> int:
         """四樓梯：13／21／34／55 四組最近一次亮的都是天燈＝1、都是地燈＝−1、其他＝0。"""
-        def build() -> tuple[int]:
-            lengths, total = self.reach(), 0
-            for w in lamp4.WINDOWS:
-                last = next((x for x in (lengths[j] for j in range(i, -1, -1)) if x >= w or -x >= w), 0)
-                total += 1 if last > 0 else -1 if last < 0 else 0
-            return (total,)
-        total = self._once(("stair", i), build)[0]
+        total = sum(self.sides(i))
         return 1 if total == FULL else -1 if total == -FULL else 0
 
-    def stair_lean(self, i: int) -> int:
-        """四樓梯多空混合，偏多＝1、偏空＝−1：最短那一組（13 根）和另外至少一組偏多、也有偏空的，今天沒有亮地燈，也沒有哪一組今天才翻空（偏空反過來）。跟網頁「4樓梯多空混合（偏多）」同一條。"""
-        def sides(k: int) -> list[int]:
-            lengths = self.reach()
-            last = [next((x for x in (lengths[j] for j in range(k, -1, -1)) if x >= w or -x >= w), 0) for w in lamp4.WINDOWS]
-            return [1 if x > 0 else -1 if x < 0 else 0 for x in last]
+    def leaning(self, i: int) -> int:
+        """四樓梯偏哪一邊：13 那一組在那一邊，其他三組至少也有一組（四組同一邊、混合偏那一邊都算）。"""
+        first, *rest = self.sides(i)
+        return first if first in rest else 0
 
-        def build() -> tuple[int]:
-            now, before, lit = sides(i), sides(i - 1), self.lights()[i]
-            for s in (1, -1):
-                if now[0] == s and s in now[1:] and -s in now and lit * s >= 0 and not any(a == -s and b == s for a, b in zip(now, before)):
-                    return (s,)
-            return (0,)
-        return self._once(("lean", i), build)[0]
+    def dual(self, i: int) -> int:
+        """雙助漲（K 線圖九尾狐副圖最下面的箭頭）：均線雙助漲，而且四樓梯也偏多（四組都多方、或混合偏多）；雙助跌反過來。跟網頁 kitMaRules 的 dual2 同一條。"""
+        s = self.rising(i)
+        return s if s and self.leaning(i) == s else 0
+
+    def dual_far(self, i: int) -> int:
+        """雙助漲，而且月線、季線的「指數均線減簡單均線」都是正的；雙助跌＝都是負的。"""
+        s, gap = self.dual(i), EPS * abs(self.C[i])
+        return s if s and all((self.ema(n)[i] - self.ma(n, i)) * s > gap for n in DUAL_LENS) else 0
+
+    def stepped(self, w: int, i: int) -> int:
+        """w 根那一組剛翻到哪一邊：這一根和前一根不一樣才算（前面都還沒亮過的也算）。"""
+        s = self.side_of(w, i)
+        return s if s and i and self.side_of(w, i - 1) != s else 0
 
     # -------------------------------------------------------------- 平均K線（Heikin-Ashi）
 
@@ -490,18 +518,31 @@ class Series:
         return (total[i + 1] - total[i + 1 - n]) / n
 
     def boom(self, i: int) -> int:
-        """爆量：量 ≥ 前 20 根均量（不含當根）2 倍；收紅又上漲＝1、收黑又下跌＝−1。前面不滿 20 根＝0。"""
-        if i < BOOM_DAYS:
-            return 0
-        key = ("boom", i)
-        hit = self._memo.get(key)
-        if hit is None:
-            avg, o, c, pc = self.vol_avg(BOOM_DAYS, i - 1), self.O[i], self.C[i], self.C[i - 1]
-            hit = 0
-            if avg > 0 and ge(self.V[i], avg * BOOM_TIMES):
-                hit = 1 if gt(c, o) and gt(c, pc) else -1 if gt(o, c) and gt(pc, c) else 0
-            self._memo[key] = hit
-        return hit
+        """爆量：紅K，而且 5 > 10 > 20 根指數均線排好，再加量放大＝1；黑K、5 < 10 < 20＝−1。前面不滿 20 根＝0。
+        量放大（三選一）：是前一根的 2 倍以上；從均量下面（含剛好）穿到上面，5、10、20 根均量任一條都算；同時大於 5、10、20 根均量。均量都含當根。"""
+        def build() -> int:
+            v, before = self.V[i], self.V[i - 1]
+            s = 1 if gt(self.C[i], self.O[i]) else -1 if gt(self.O[i], self.C[i]) else 0
+            if not s or not v:
+                return 0
+            a, b, c = (self.ema(n)[i] for n in BOOM_LENS)
+            if not (gt(a, b) and gt(b, c) if s > 0 else gt(b, a) and gt(c, b)):
+                return 0
+            over = [gt(v, self.vol_avg(n, i)) for n in BOOM_LENS]
+            crossed = any(up and ge(self.vol_avg(n, i - 1), before) for up, n in zip(over, BOOM_LENS))
+            return s if all(over) or crossed or ge(v, before * BOOM_TIMES) else 0
+        return self._mark("boom", i, build) if i >= BOOM_LENS[-1] else 0
+
+    def boom_turn(self, i: int) -> int:
+        """空轉多爆量＝1：這一根多方爆量，往前找到的上一次爆量（不限隔幾根）是空方的；多轉空＝−1。"""
+        s = self.boom(i)
+        before = next((b for b in (self.boom(j) for j in range(i - 1, -1, -1)) if b), 0) if s else 0
+        return s if before == -s else 0
+
+    def vol_ratio(self, i: int) -> float:
+        """量比：這一根的量 ÷ 前 20 根的平均（不含這一根），四捨五入到小數兩位：跟名單上「均量比」那一欄（band_board.py）同一個數字。前 20 根都沒有量＝0。"""
+        avg = self.vol_avg(20, i - 1)
+        return round(self.V[i] / avg, 2) if avg > 0 else 0.0
 
 
 # ------------------------------------------------------------------ 規則表
@@ -509,7 +550,8 @@ class Series:
 Rule = Callable[[Series, int], int]
 RULES: list[tuple[str, int, Rule]] = []        # (名字, 至少要幾根, 怎麼算)
 TECH_PREFIXES = ("ma_", "bias", "k_", "k3_", "tw_", "hi", "near240", "up3", "up5", "limit", "kd_", "rsi_", "macd_", "dmi_", "bb_", "bl", "yb_", "yy_", "fish_", "gate_", "fox",
-                 "cloud2_", "conv_", "lamp", "purple", "stair4_", "quad", "pw_")
+                 "cloud2_", "conv_", "lamp", "purple", "stair4_", "quad", "pw_",
+                 "v_", "near20_", "near_top", "up2", "up4", "dual_", "god5_")
 
 
 def rule(key: str, need: int) -> Callable[[Rule], Rule]:
@@ -577,11 +619,16 @@ def _families() -> None:
         rule(f"ma_x{a}_{b}", b + 1)(lambda t, i, a=a, b=b: _cross(t.ma(a, i - 1), t.ma(b, i - 1), t.ma(a, i), t.ma(b, i)))
     for n in (20, 60, 120, 240):        # 收盤比前面 n−1 根的收盤都高（含今天一共 n 根）
         rule(f"hi{n}", n)(lambda t, i, n=n: pair(gt(t.C[i], max(t.C[i - n + 1:i])), gt(min(t.C[i - n + 1:i]), t.C[i])))
-    for n in (3, 5):
+    for n in (2, 3, 4, 5):
         rule(f"up{n}", n + 1)(lambda t, i, n=n: pair(all(gt(t.C[j], t.C[j - 1]) for j in range(i - n + 1, i + 1)),
                                                       all(gt(t.C[j - 1], t.C[j]) for j in range(i - n + 1, i + 1))))
     for n in (5, 10, 20, 60):           # 均量含今天
         rule(f"v_ma{n}", n)(lambda t, i, n=n: both(gt(t.V[i], t.vol_avg(n, i))))
+    for name, times in VOL_TIMES:
+        rule(f"v_x{name}", 21)(lambda t, i, times=times: both(gt(t.vol_ratio(i), times)))
+    for n in (1, 3, 5):                 # 離月線 n% 內：多方在月線上面、空方在下面（剛好在月線上＝兩邊都算）
+        rule(f"near20_{n}", 20)(lambda t, i, n=n: pair(ge(t.C[i], t.ma(20, i)) and ge(t.ma(20, i) * (1 + n / 100), t.C[i]),
+                                                       ge(t.ma(20, i), t.C[i]) and ge(t.C[i], t.ma(20, i) * (1 - n / 100))))
 
 
 _families()
@@ -846,8 +893,8 @@ rule("tw_top", 23)(lambda t, i: _tower_flat(t, i, max, min))              # 紅�
 
 rule("k3_on", 22)(lambda t, i: side(t.three_kinds(i)))
 rule("k3_run", 23)(lambda t, i: side(t.three_kinds(i)) if t.three_kinds(i) == t.three_kinds(i - 1) else 0)
-rule("k3_lean", 57)(lambda t, i: side(t.three_kinds(i)) & side(t.stair_lean(i)))
-rule("k3_against", 57)(lambda t, i: side(t.stair_lean(i)) & side(-t.three_kinds(i)))      # 混合偏多可是三種都是綠的；空方反過來
+rule("k3_lean", 57)(lambda t, i: side(t.three_kinds(i)) & side(t.mixed(i)))
+rule("k3_against", 57)(lambda t, i: side(t.mixed(i)) & side(-t.three_kinds(i)))      # 混合偏多可是三種都是綠的；空方反過來
 
 
 # K線分頁「我們加的」那一排
@@ -1102,8 +1149,27 @@ def _lamp_first(t: Series, i: int) -> int:
 
 
 rule("lamp4", 56)(lambda t, i: side(t.lamp(i)["n"]) if abs(t.lamp(i)["n"]) == FULL else 0)
-rule("lamp4_run", 59)(lambda t, i: side(t.lamp(i)["n"]) if t.lamp(i)["run"] >= 4 else 0)
-rule("lamp4_dense", 58)(lambda t, i: pair(t.lamp(i)["c5"].count(FULL) >= 3, t.lamp(i)["c5"].count(-FULL) >= 3))
+for _n in (2, 3, 4, 5):                                                # 連續幾根都是 4 盞；4 根那一條最早就有，名字沒有數字
+    rule("lamp4_run" + ("" if _n == 4 else str(_n)), 55 + _n)(lambda t, i, n=_n: side(t.lamp(i)["n"]) if t.lamp(i)["run"] >= n else 0)
+for _n in (1, 2, 3, 4):                                                # 剛剛上樓梯：這一根有 n 組以上剛翻過來
+    rule(f"lamp_up{_n}", 56)(lambda t, i, n=_n: side(t.climbed(i)) if abs(t.climbed(i)) >= n else 0)
+for _n in (1, 2, 3):
+    rule(f"lamp_{_n}", 56)(lambda t, i, n=_n: side(t.lights()[i]) if abs(t.lights()[i]) == n else 0)
+rule("lamp_13", 56)(lambda t, i: side(t.lights()[i]) if 1 <= abs(t.lights()[i]) <= 3 else 0)
+rule("lamp_flat", 56)(lambda t, i: 0 if t.lights()[i] else side(t.stair(i)))      # 四組同一邊，但這一根沒有亮
+rule("lamp_mix", 56)(lambda t, i: side(t.mixed(i)))
+rule("lamp_rise", 56)(lambda t, i: side(t.stair(i)) & side(t.rising(i)))      # 四組同一邊，而且也是雙助漲（樓梯已經同一邊，所以只要再看均線）
+rule("lamp_lean", 56)(lambda t, i: side(t.leaning(i)))     # 四組同一邊、或混合偏這一邊
+
+
+@rule("lamp4_dense", 58)
+def _lamp4_dense(t: Series, i: int) -> int:
+    """密集：這一根是 4 盞，而且最近 5 根裡（含這一根）有 3 根以上是同一邊的 4 盞。"""
+    s = t.lamp(i)
+    return side(s["n"]) if abs(s["n"]) == FULL and s["c5"].count(s["n"]) >= 3 else 0
+
+
+rule("lamp4_buy", 57)(lambda t, i: side(t.buy_point(i)))              # 前 4 天燈起買點
 rule("lamp_stair", 56)(lambda t, i: side(t.stair(i)))                   # 4 樓梯呈多：四組方向一致
 rule("stair4_new", 57)(lambda t, i: _new(t.stair, i))
 rule("purple", 18)(lambda t, i: side(t.lit_run(i)) if abs(t.lit_run(i)) >= 4 else 0)      # 連續 4 根以上都亮燈（幾盞都算、翻過來的那一根不算）
@@ -1145,36 +1211,37 @@ rule("v_boom", 21)(lambda t, i: side(t.boom(i)))
 rule("v_boom2", 22)(lambda t, i: side(t.boom(i)) & side(t.boom(i - 1)))
 
 
-@rule("v_flip", 22)
-def _v_flip(t: Series, i: int) -> int:
-    s = t.boom(i)
-    if not s:
-        return 0
-    before = next((b for b in (t.boom(j) for j in range(i - 1, max(i - FLIP_LOOKBACK, 0) - 1, -1)) if b), 0)
-    return side(s) if before == -s else 0
+rule("v_flip", 22)(lambda t, i: side(t.boom_turn(i)))
+rule("v_flip2", 23)(lambda t, i: side(t.boom(i)) & side(t.boom_turn(i - 1)))      # 昨天翻過來、今天又一次
+rule("v_dry", 21)(lambda t, i: both(t.vol_avg(20, i - 1) > 0 and gt(DRY_PART, t.vol_ratio(i))))
 
 
-@rule("v_flip2", 23)
-def _v_flip2(t: Series, i: int) -> int:
-    """從今天往回找：一連串同一邊的爆量（2 次以上、最早那次在最近 10 根裡），再往前 60 根內緊接著是另一邊的爆量。"""
-    s, count, first = 0, 0, i
-    for j in range(i, -1, -1):
-        b = t.boom(j)
-        if b and b == -s:
-            return side(s) if count >= 2 and first - j <= FLIP_LOOKBACK else 0
-        if b:
-            s, count, first = b, count + 1, j
-        if (s and first <= i - FLIP_RECENT) or (not s and j <= i - FLIP_RECENT) or first - j > FLIP_LOOKBACK:
-            return 0
-    return 0
+def _move(t: Series, i: int) -> int:
+    """比前一根漲＝多方、跌＝空方。"""
+    return pair(gt(t.C[i], t.C[i - 1]), gt(t.C[i - 1], t.C[i]))
 
 
-@rule("sup_turn", 57)
-def _sup_turn(t: Series, i: int) -> int:
-    s = t.stair(i)
-    if not s or t.stair(i - 1) == s:
-        return 0
-    return side(s) if (gt(t.C[i], t.ma(20, i)) if s > 0 else gt(t.ma(20, i), t.C[i])) else 0
+rule("v_rise", 2)(lambda t, i: _move(t, i) if gt(t.V[i], t.V[i - 1]) else 0)      # 量增價漲／量增價跌
+
+
+@rule("near_top", 2)
+def _near_top(t: Series, i: int) -> int:
+    """收在這一根的最高附近：收紅、上漲，收盤離最高不超過整根的一成；空方收在最低附近。"""
+    o, c, h, l = t.O[i], t.C[i], t.H[i], t.L[i]  # noqa: E741
+    reach, m = (h - l) * 0.1, _move(t, i)
+    return pair(m == 1 and gt(c, o) and ge(reach, h - c), m == 2 and gt(o, c) and ge(reach, c - l))
+
+
+rule("sup_turn", 57)(lambda t, i: side(t.stepped(SUP_LEN, i)))      # 壓力轉支撐：21 根那一組今天剛翻到多方
+for _n in (1, 2, 3, 5):                                               # 5 財神：5 根那一組最近 n 根內剛翻過來，現在還在那一邊
+    rule(f"god5_{_n}", 6 + _n)(lambda t, i, n=_n: side(t.side_of(GOD_LEN, i)) if any(t.stepped(GOD_LEN, j) for j in range(i - n + 1, i + 1)) else 0)
+rule("dual_on", 56)(lambda t, i: side(t.dual(i)))
+rule("dual_new", 57)(lambda t, i: _new(t.dual, i))
+rule("dual_pos", 56)(lambda t, i: side(t.dual_far(i)))
+rule("dual_pos_new", 57)(lambda t, i: _new(t.dual_far, i))
+rule("cloud2_dual", 56)(lambda t, i: side(t.touch(i)) & side(t.dual(i)))
+rule("cloud2_or_dual", 56)(lambda t, i: side(t.touch(i)) | side(t.dual(i)))
+rule("k3_flat", 56)(lambda t, i: side(t.three_kinds(i)) & side(t.stair(i)) if not t.lights()[i] else 0)      # 四樓梯同一邊但今天沒亮，三種K線都是那個顏色
 
 
 NEED = {key: need for key, need, _fn in RULES}
