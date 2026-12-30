@@ -75,10 +75,10 @@ def _build(day: str, first: str, start: str) -> list[list[Any]]:
 
 
 def _institutions(connection: Any, day: str) -> dict[str, tuple[int, int, int]]:
-    from chips_daily import _schema
+    from chips_daily import _lots, _schema      # 資料庫存的是股，這裡跟端點一樣回張
 
     _schema(connection)
-    return {str(c): (f, t, d) for c, f, t, d in connection.execute(
+    return {str(c): (_lots(f), _lots(t), _lots(d)) for c, f, t, d in connection.execute(
         "SELECT stock_code, foreign_net, trust_net, dealer_net FROM institutional_daily WHERE trade_date = ? AND stock_code >= '00' AND stock_code < '01'", (day,))}
 
 
