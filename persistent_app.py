@@ -1639,7 +1639,8 @@ def get_turnover_watch(codes: str | None = Query(None, max_length=4000), scope: 
 def get_industry_index(date: str | None = Query(None)) -> dict[str, Any]:
     """細產業指數（2026-12-03 使用者：細產業要有指數點數＋K 線）：每個細產業（ind:／node:／sub: 開頭，跟 tw-groups 細產業面板同一份分類）
     最近兩天的收盤點數與成交值；市值加權、還原價算漲跌、第一次算的那天＝1000 點。官方日K進來後背景重算（約幾秒）。
-    2026-12-27：多 xq:（XQ 細產業指標，等權）、grp:（網站自己的族群）、20 日均成交值；date＝看哪一個交易日，沒有那天回空的。"""
+    2026-12-27：多 xq:（XQ 細產業指標，等權）、grp:（網站自己的族群）、20 日均成交值；date＝看哪一個交易日，沒有那天回空的。
+    2026-12-30：多 cap:（同一批細產業指標的市值加權版，100 點起算，成分股用網站自己整理的名單）。"""
     if date:
         try:
             datetime.strptime(date, "%Y-%m-%d")
@@ -1652,7 +1653,7 @@ def get_industry_index(date: str | None = Query(None)) -> dict[str, Any]:
 
 
 @app.get("/api/hub/industry-index/bars")
-def get_industry_index_bars(key: str = Query(..., pattern="^(ind|node|sub|xq|grp):[0-9A-Z:]{2,30}$"),
+def get_industry_index_bars(key: str = Query(..., pattern="^(ind|node|sub|xq|cap|grp):[0-9A-Z:]{2,30}$"),
                             limit: int = Query(260, ge=1, le=2000)) -> dict[str, Any]:
     """一個族群指數的日K（格式跟個股日K一樣，舊到新）＋成分股股本（張；前端盤中用即時報價接今天那根；xq: 是等權，每檔都給 1）。"""
     from industry_index import bars_payload

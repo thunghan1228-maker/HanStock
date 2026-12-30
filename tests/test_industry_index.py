@@ -43,7 +43,7 @@ class IndustryIndexTests(unittest.TestCase):
         database.initialize_database()
         ii.ensure_schema()
         ii._state.update({"chain": None, "chainAt": 0.0, "sig": None, "sigAt": 0.0, "built": None, "building": False, "builtAt": None, "error": None, "summary": None,
-                          "info": None, "xq": None, "xqAt": 0.0})
+                          "info": None, "xq": None, "xqAt": 0.0, "listSig": None})
         self.net_patch = patch.object(ii, "_fetch_xq_body", return_value=json.dumps(XQ))      # 測試不上網
         self.net_patch.start()
         self.site_patch = patch.dict(stock_groups.STOCK_GROUPS, SITE, clear=True)
@@ -147,10 +147,13 @@ class IndustryIndexTests(unittest.TestCase):
             day = client.get(f"/api/hub/industry-index?date={DAYS[2]}").json()
             xq = client.get("/api/hub/industry-index/bars?key=xq:I099010&limit=800")
             grp = client.get(f"/api/hub/industry-index/bars?key={SITE_KEY}&limit=800")
+            cap = client.get("/api/hub/industry-index/bars?key=cap:I099010&limit=800")
         self.assertEqual(body["bar_count"], 3)
         self.assertIn("node:A100", summary["levels"])
         self.assertEqual((day["date"], day["levels"]["node:A100"][0]), (DAYS[2], DAYS[2]))
         self.assertEqual((xq.status_code, grp.status_code, grp.json()["bar_count"]), (200, 200, 3))
+        self.assertEqual((cap.status_code, cap.json()["bar_count"], cap.json()["name"]), (200, 3, "測試指標"))
+        self.assertIn("cap:I099010", summary["levels"])
         self.assertEqual(client.get("/api/hub/industry-index?date=2026-13-40").status_code, 422)
         for bad in ("../x", "abc:A100", "xq:", "xq:a100", "grp:" + "A" * 31):
             self.assertEqual(client.get("/api/hub/industry-index/bars", params={"key": bad}).status_code, 422, bad)
@@ -164,7 +167,8 @@ class IndustryIndexTests(unittest.TestCase):
         self.assertEqual(ii.xq_id({"name": "測試指標", "code": "I099010"}), "I099010")
         self.assertEqual(list(ii.site_groups()), [SITE_KEY])
         self.assertEqual(list(ii.parse_xq(XQ)), ["xq:I099010", "xq:ND8A980EF", "xq:I099030"])
-        for key in [*ii.parse_xq(XQ), *ii.site_groups(), *ii.parse_groups(CHAIN)]:
+        self.assertEqual(list(ii.parse_cap(XQ)), ["cap:I099010", "cap:ND8A980EF", "cap:I099030"])
+        for key in [*ii.parse_xq(XQ), *ii.parse_cap(XQ), *ii.site_groups(), *ii.parse_groups(CHAIN)]:
             self.assertRegex(key, ii.KEY_PATTERN)
 
     def test_real_site_groups_have_unique_ids(self) -> None:
@@ -222,6 +226,49 @@ class IndustryIndexTests(unittest.TestCase):
         out = ii.bars_payload("xq:I099010", start=False)
         self.assertEqual((out["status"], out["name"], out["equal"]), ("ok", "測試指標", True))
         self.assertEqual(out["members"], [["1111", 1], ["2222", 1], ["3333", 1]])
+
+    def test_cap_weighted_xq_list_with_own_members(self) -> None:
+        """cap:：同一份名單的市值加權版，100 點起算；有 own 用 own，只有 own 的項目 XQ 那邊沒有。"""
+        own = json.loads(json.dumps(XQ))
+        own["indices"][0]["own"] = [{"code": "1111", "name": "甲"}, {"code": "2222", "name": "乙"}]
+        own["indices"].append({"name": "只有自己的", "code": "I099040", "own": [{"code": "3333", "name": "丙"}]})
+        ii.compute(CHAIN, own, today=TODAY)
+        self.assertEqual({d: round(v / 10, 3) for d, v in self.closes("node:A100").items()},       # 成分股一樣：漲跌跟市值加權的那一組一樣，只差從 100 點起算
+                         {d: round(v, 3) for d, v in self.closes("cap:I099010").items()})
+        self.assertEqual(self.closes("cap:I099010")[DAYS[1]], 105.0)
+        self.assertEqual(self.closes("xq:I099010")[DAYS[2]], 2000.0)                                 # 等權那一組照舊用 XQ 的三檔、照舊對點
+        self.assertEqual(self.closes("cap:I099040"), {DAYS[1]: 100.0, DAYS[2]: 100.0, DAYS[3]: 100.0})   # 除息那天不會掉
+        self.assertNotIn("xq:I099040", ii.parse_xq(own))
+        with patch.object(ii, "_fetch_xq_body", return_value=json.dumps(own)):
+            out = ii.bars_payload("cap:I099010", start=False)
+            self.assertEqual((out["name"], out["members"], out["bars"][-1]["volume"]), ("測試指標", [["1111", 1000], ["2222", 1000]], 3600))
+            self.assertNotIn("equal", out)
+            self.assertEqual(ii.bars_payload("xq:I099040", start=False)["members"], [])
+
+    def test_list_change_rebuilds_without_new_bars(self) -> None:
+        """名單改了：每小時看一次，內容不一樣才重算，不必等隔天的日K。"""
+        with patch.object(ii, "_fetch_chain_body", return_value=json.dumps(CHAIN)), patch.object(ii, "compute", wraps=ii.compute) as spy:
+            ii.ensure_fresh(background=False)
+            def later():
+                ii._state.update({"sigAt": 0.0, "xqAt": ii._state["xqAt"] - ii.XQ_CHECK_SECONDS})
+                ii.ensure_fresh(background=False)
+            later()
+            self.assertEqual((spy.call_count, ii._state["building"]), (1, False))                    # 一樣：不重算
+            new = json.loads(json.dumps(XQ))
+            new["indices"][0]["own"] = [{"code": "2222", "name": "乙"}]
+            with patch.object(ii, "_fetch_xq_body", return_value=json.dumps(new)):
+                ii._state["sigAt"] = 0.0
+                ii.ensure_fresh(background=False)
+                self.assertEqual(spy.call_count, 1)                                                  # 還沒到一小時
+                ii.load_xq(force=True)                                                               # 別的地方先抓到新的也一樣要重算
+                later()
+                self.assertEqual(spy.call_count, 2)
+                self.assertEqual(ii.summary_payload(start=False)["levels"]["cap:I099010"][3], round(90 * 600 / 1e5, 2))
+                later()
+                self.assertEqual(spy.call_count, 2)
+            with patch.object(ii, "_fetch_xq_body", side_effect=OSError("down")):
+                later()
+            self.assertEqual((spy.call_count, ii._state["building"]), (2, False))                    # 抓不到用存著的，也不重算
 
     def test_missing_xq_file(self) -> None:
         chain = patch.object(ii, "_fetch_chain_body", return_value=json.dumps(CHAIN))
