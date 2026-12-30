@@ -45,9 +45,7 @@ class ListTests(DbCase):
         out, rows = self._rows()
         self.assertEqual((out["status"], out["date"], out["instDate"], [r[0] for r in out["rows"]]), ("ok", DAY, DAY, ["00911", "00912B", "0091", "00913L"]))      # 成交值大到小；太久沒成交的、一般股票不列
         self.assertEqual(rows["0091"], {"code": "0091", "name": "測試S&P", "mkt": "市", "kind": "股票型", "close": 102.0, "chg": 2.0, "pct": 2.0, "vol": 5000, "v20": 9750, "vr": 0.5,
-                                        "value": 5.1, "foreign": rows["0091"]["foreign"], "trust": rows["0091"]["trust"], "dealer": rows["0091"]["dealer"]})
-        self.assertGreater(rows["0091"]["foreign"], 0)
-        self.assertLess(rows["0091"]["trust"], 0)
+                                        "value": 5.1, "foreign": 3, "trust": -2, "dealer": 5})      # 三大法人：存的是股，回的是張
         self.assertEqual((rows["00911"]["chg"], rows["00911"]["pct"], rows["00911"]["foreign"]), (-1.0, -2.0, None))      # 那天換算過：參考價 50
         self.assertEqual((rows["00912B"]["name"], rows["00912B"]["mkt"], rows["00912B"]["kind"], rows["00912B"]["v20"]), ("", "櫃", "債券", None))
         self.assertEqual((rows["00913L"]["vol"], rows["00913L"]["value"], rows["00913L"]["pct"], rows["00913L"]["close"], rows["00913L"]["vr"]), (0, 0.0, None, 100.0, None))      # 那天沒成交：照列
