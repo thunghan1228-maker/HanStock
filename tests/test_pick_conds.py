@@ -63,6 +63,99 @@ class DbCase(unittest.TestCase):
         return [out["codes"][i] for i in out["conds"][key]]
 
 
+# ------------------------------------------------------------------ ETF 專區
+
+class EtfTests(DbCase):
+    def _market(self):
+        rows = [r for k in range(6) for r in _bars(f"{9101 + k}", noise(k, 130), end=DAY)]
+        for k, code in enumerate(("0091", "00911", "009111", "00912B", "00913L")):
+            rows += _bars(code, noise(k + 1, 400 if k == 1 else 130), end=DAY)
+        rows += _bars("00914", noise(8, 90), end=WEEKDAYS[1]) + _bars("020111", noise(9, 90), end=DAY)      # 最新那天沒成交的 ETF、ETN
+        _insert(rows)
+        _dividend("00911", WEEKDAYS[0], 0.97)
+
+    def test_same_rules_other_list(self):
+        """ETF 那幾份：名單只有 ETF、每一條的結果＝把同樣的 K 棒當成一般股票算；股票那幾份跟沒有 ETF 的時候一模一樣。"""
+        self._market()
+        self._run()
+        with get_connection() as connection:
+            connection.execute("CREATE TABLE keep AS SELECT * FROM bars_1d")
+        stocks = {(d, f): pc.body(d, f) for d in WEEKDAYS[:3] for f in pc.FRAMES}
+        etfs = {(d, f): pc.payload(d, f, True) for d in WEEKDAYS[:3] for f in pc.FRAMES}
+        self.assertEqual(etfs[DAY, "d"]["codes"], ["0091", "00911", "009111", "00912B", "00913L"])
+        self.assertIn("00914", etfs[WEEKDAYS[1], "d"]["codes"])
+        self.assertEqual(json.loads(stocks[DAY, "d"])["codes"], [f"{9101 + k}" for k in range(6)])
+        self.assertEqual(json.loads(gzip.decompress(pc.ma_blob(DAY, "d", True)))["codes"], etfs[DAY, "d"]["codes"])
+        self.assertEqual(json.loads(gzip.decompress(pc.ma_blob(DAY, "d", True)))["sig"], etfs[DAY, "d"]["sig"])
+        # 同樣的 K 棒換成股票代號
+        swap = {"0091": "9201", "00911": "9202", "009111": "9203", "00912B": "9204", "00913L": "9205", "00914": "9206"}
+        with get_connection() as connection:
+            connection.execute("DELETE FROM bars_1d")
+            for a, b in swap.items():
+                connection.execute("INSERT INTO bars_1d (stock_code, bar_time, open, high, low, close, volume) SELECT ?, bar_time, open, high, low, close, volume FROM keep WHERE stock_code = ?", (b, a))
+        _dividend("9202", WEEKDAYS[0], 0.97)
+        same = pc.build_day(WEEKDAYS[:3], pause=0)
+        hits = 0
+        for (day, frame), got in etfs.items():
+            want = same[day][frame]
+            self.assertEqual([swap[c] for c in got["codes"]], want["codes"])
+            for name, at in want["conds"].items():
+                if not name.startswith("limit"):
+                    self.assertEqual(got["conds"].get(name), at, (day, frame, name))
+                    hits += len(at)
+            self.assertEqual((got["quad"], got["runs"]), (want["quad"], want["runs"]))
+        self.assertGreater(hits, 100)
+        with get_connection() as connection:                                      # 沒有 ETF 的資料庫：股票那幾份一個位元組都不變
+            connection.execute("DELETE FROM bars_1d")
+            connection.execute("INSERT INTO bars_1d (stock_code, bar_time, open, high, low, close, volume) SELECT stock_code, bar_time, open, high, low, close, volume FROM keep WHERE stock_code >= '9'")
+            connection.execute("DELETE FROM pick_conds_daily")
+        pc._bodies.clear()
+        self._run()
+        for (day, frame), body in stocks.items():
+            now, was = json.loads(pc.body(day, frame)), json.loads(body)
+            self.assertEqual({k: v for k, v in now.items() if k != "sig"}, {k: v for k, v in was.items() if k != "sig"}, (day, frame))
+
+    def test_what_etfs_do_not_have_says_so(self):
+        self._market()
+        self._run()
+        out = pc.payload(None, "d", True)
+        self.assertEqual({out["none"][f"{k}_{s}"] for k in chips.KEYS for s in "ud"}, {"ETF 專區沒有籌碼這幾條"})
+        self.assertIn("ETF 沒有這一條", out["none"]["limit_u"])
+        self.assertFalse(set(out["none"]) & set(out["conds"]))
+        self.assertEqual({k.rsplit("_", 1)[0] for k in (*out["conds"], *out["none"])}, {*pc.KEYS, *chips.KEYS})
+
+    def test_one_side_breaking_leaves_the_other(self):
+        self._market()
+        real = pc.build_day
+        with patch.object(pc, "build_day", side_effect=lambda *a, **k: 1 / 0 if k["etf"] else real(*a, **k)):
+            self._run()
+        self.assertEqual((pc.payload()["status"], pc.payload(None, "d", True)["status"]), ("ok", "warming"))
+        self.assertTrue(pc._state["lastError"].startswith("ETF：ZeroDivisionError"))
+        self._run()                                                                # 重新啟動：補上 ETF，股票不重算
+        self.assertEqual((pc.payload(None, "d", True)["status"], pc._state["lastError"]), ("ok", None))
+
+    def test_only_the_etf_part_is_rebuilt_when_its_version_changes(self):
+        self._market()
+        self._run()
+        with patch.object(pc, "ETF_VERSION", 99), patch.object(pc, "build_day", wraps=pc.build_day) as build:
+            self._run()
+        self.assertEqual([c.kwargs["etf"] for c in build.call_args_list], [True])
+
+    def test_endpoints(self):
+        import etf_list
+
+        client = TestClient(persistent_app.app)
+        self.assertEqual((client.get("/api/hub/pick-conds?u=etf").json()["status"], client.get("/api/hub/etf-list").json()["status"]), ("warming", "none"))
+        self._market()
+        self._run()
+        a, b, c = (client.get(f"/api/hub/{p}").json() for p in ("pick-conds?u=etf&tf=w", "pick-ma?u=etf&tf=w", "etf-list"))
+        self.assertEqual((a["codes"], a["sig"], a["tf"]), (b["codes"], b["sig"], b["tf"]))
+        self.assertEqual((c["status"], c["date"], {r[0] for r in c["rows"]}), ("ok", DAY, {*a["codes"], "00914"}))
+        self.assertEqual(client.get("/api/hub/pick-conds?u=abc").status_code, 422)
+        self.assertEqual(client.get(f"/api/hub/etf-list?date={WEEKDAYS[12]}").json()["status"], "none")
+        etf_list._kept.clear()
+
+
 # ------------------------------------------------------------------ 全市場跑一遍
 
 class MarketTests(DbCase):
@@ -550,7 +643,7 @@ class ServiceTests(DbCase):
         _insert(_bars("9101", _flat(1), end=DAY) + [r for k in range(1, 10) for r in _bars(f"{9101 + k}", _flat(1), end=DAY)])
         with patch.object(pc, "build_day", wraps=pc.build_day) as build:
             self._run()
-        self.assertEqual([list(c.args[0]) for c in build.call_args_list], [[DAY]])
+        self.assertEqual([(list(c.args[0]), c.kwargs["etf"]) for c in build.call_args_list], [([DAY], False), ([DAY], True)])
         self.assertEqual(pc.payload()["date"], DAY)
 
     def test_quiet_during_the_session(self):
@@ -613,7 +706,7 @@ class ServiceTests(DbCase):
         with patch.object(pc, "build_day", side_effect=ValueError("壞了")) as build:
             for _ in range(5):
                 w.look(EVENING, pause=0)
-        self.assertEqual((build.call_count, pc._state["lastError"]), (1, "ValueError: 壞了"))
+        self.assertEqual((build.call_count, pc._state["lastError"]), (2, "ValueError: 壞了"))      # 股票、ETF 各一次
         self.assertEqual(pc.payload()["status"], "warming")
 
     def test_one_broken_stock_does_not_drop_the_rest(self):
@@ -660,7 +753,7 @@ class ServiceTests(DbCase):
             self.assertEqual(client.get("/api/hub/pick-conds").json()["status"], "off")
         status = client.get("/api/hub/pick-conds/status").json()
         self.assertEqual((status["status"], status["latest"]["codes"], sorted(status["days"][DAY])),
-                         ("ok", 10, ["c", "d", "m", "ma_d", "ma_m", "ma_w", "w"]))
+                         ("ok", 10, ["c", "d", "etf_d", "etf_m", "etf_ma_d", "etf_ma_m", "etf_ma_w", "etf_w", "m", "ma_d", "ma_m", "ma_w", "w"]))
         self.assertIn("fi_3_u", status["latest"]["none"])
 
     def test_raw_endpoint(self):
@@ -730,7 +823,7 @@ class ServiceTests(DbCase):
             for day in WEEKDAYS[:3]:
                 for frame in pc.FRAMES:
                     pc.body(day, frame)
-        self.assertEqual(len(pc._bodies), pc.MAX_BODIES)
+        self.assertEqual((len(pc._bodies), pc.MAX_BODIES), (9, 18))                       # 另外一半留給 ETF
         with patch.object(pc, "_merge", side_effect=AssertionError("記著的直接回")):
             pc.body(DAY, "d")
 
