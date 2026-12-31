@@ -73,6 +73,8 @@ def _schema(connection) -> None:
             PRIMARY KEY (trade_date, stock_code)
         )"""
     )
+    # 開 K 線圖按代號查（balances_of）：主鍵以日期開頭用不上，沒有這個會整張掃
+    connection.execute("CREATE INDEX IF NOT EXISTS idx_sbl_daily_code ON sbl_daily (stock_code, trade_date)")
 
 
 def save(trade_date: str, market: str, rows: list[dict[str, Any]], source: str) -> int:
@@ -89,6 +91,15 @@ def save(trade_date: str, market: str, rows: list[dict[str, Any]], source: str) 
             [(trade_date, r["code"], market, r["prev"], r["balance"], source, now.isoformat(timespec="seconds")) for r in rows])
         connection.execute("DELETE FROM sbl_daily WHERE trade_date < ?", (min(oldest, trade_date),))
     return len(rows)
+
+
+def balances_of(code: str) -> dict[str, int]:
+    """這一檔每天的借券賣出餘額（張）：{日期: 張}。只讀資料庫；表裡存的是股，四捨五入成張。"""
+    initialize_database()
+    with get_connection() as connection:
+        _schema(connection)
+        rows = connection.execute("SELECT trade_date, balance FROM sbl_daily WHERE stock_code = ?", (str(code).strip().upper(),)).fetchall()
+    return {str(r[0]): (int(r[1]) + 500) // 1000 for r in rows}
 
 
 def stored(limit: int = 12) -> dict[str, dict[str, int]]:
