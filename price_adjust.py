@@ -104,8 +104,8 @@ def save_events(events: Iterable[dict[str, Any]]) -> int:
     return written
 
 
-def load_events(codes: Iterable[str] | None = None) -> dict[str, list[tuple[str, float]]]:
-    """{代號: [(事件日, 因子), ...舊到新]}。"""
+def load_events(codes: Iterable[str] | None = None, *, extra: Iterable[tuple[str, str, float, str]] = ()) -> dict[str, list[tuple[str, float]]]:
+    """{代號: [(事件日, 因子), ...舊到新]}。extra＝另外要一起算的 (代號, 事件日, 因子, 來源)（older_bars 存的更早的事件）；同一檔同一天以表裡的為準。"""
     initialize_database()
     wanted = {str(c).strip().upper() for c in codes} if codes is not None else None
     few = sorted(wanted) if wanted is not None and len(wanted) <= CODES_IN_QUERY else None
@@ -114,6 +114,9 @@ def load_events(codes: Iterable[str] | None = None) -> dict[str, list[tuple[str,
         _schema(connection)
         rows = connection.execute(f"SELECT stock_code, ex_date, factor, source FROM price_adjust_events{where} ORDER BY ex_date", few or ()).fetchall()
     per_code: dict[str, list[tuple[str, float, int]]] = {}
+    if extra:
+        kept = {(str(r["stock_code"]), str(r["ex_date"])) for r in rows}
+        rows = sorted([*rows, *({"stock_code": c, "ex_date": d, "factor": f, "source": s} for c, d, f, s in extra if (c, d) not in kept)], key=lambda r: r["ex_date"])
     for r in rows:
         code = str(r["stock_code"])
         if wanted is not None and code not in wanted:

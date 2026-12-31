@@ -4,7 +4,8 @@
   - 規則：技術類在 pick_cond_rules.py，籌碼類在 pick_cond_chips.py；這裡管「全市場跑一遍、存起來、回給網頁」。
   - 名單範圍跟四組天燈（lamp4.py）一樣：最近 10 個交易日有日K的一般股票裡，那天有成交的；除權息事件還沒補進來、還原價不對的幾檔不列。
   - 日線用最近 365 根還原日K（跟天燈、K 線圖同一份；只有九尾狐和換參數的原料用 780 根，越長越準）；
-    週線、月線用最近 780 根還原日K 合成（跟 K 線圖的週線、月線一樣），還沒走完的這週、這個月也算一根。
+    週線、月線用還原日K 合成，還沒走完的這週、這個月也算一根：2021 年起的日K 收齊以後（older_bars.py）從那裡接到最新，月線 72 根起；
+    還沒收齊就跟 K 線圖的週線、月線一樣，只用最近 780 根日K。日線那一份不受影響。
   - 最新一天和前兩個交易日各一份，日線、週線、月線三種，存在資料庫 pick_conds_daily（壓縮的 JSON）：重新啟動直接讀，不用重算。
     同一天的條件和原料、日週月都是同一次算好、一次存進去：codes 一樣、sig 一樣；網頁分開抓的幾份 sig 相同才可以拿索引互相對。
   - 什麼時候算：背景每分鐘看一次日K有沒有新的（flip_live.book_key），連續兩次看到一樣的（資料停下來了）才算；盤中（交易日 08:25～13:35）不算。
@@ -31,6 +32,7 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 import pick_cond_chips as chips
 import pick_cond_rules as rules
 import etf_list
+import older_bars
 from database import get_connection, initialize_database
 from packed_rows import fetch_rows
 from pick_cond_rules import Series
@@ -49,7 +51,8 @@ FRAME_LABEL = {"d": "日", "w": "週", "m": "月"}
 NO_DR = ("k_", "k3_", "tw_", "god5_", "hi", "near240", "up2", "up3", "up4", "up5", "limit", "v_", "lamp", "sup_turn", "near20_", "near_top")      # 這幾條（網頁「K線」「量價」那兩頁）不列存託憑證（名稱最後是 -DR）：跟著國外的股票跑，跟台股的比沒有意義
 SHOW_DAYS = 3                      # 最新一天＋前兩個交易日
 KEEP_DAYS = 6                      # 資料庫留幾個交易日
-LONG_WINDOW = 780                  # 週線、月線：跟 K 線圖（long=1）一樣讀 780 根日K
+LONG_WINDOW = 780                  # 日線最多讀 780 根（九尾狐、換參數的原料）；更早的日K 還沒收齊時，週線、月線也用這 780 根，跟 K 線圖（long=1）一樣
+ALL_WINDOW = 2000                  # 更早的日K 收齊以後，週線、月線要把 bars_1d 裡有的全部接上（那張表最多留八百多天）
 START_DELAY_SECONDS = 10 * 60      # 剛開機先讓建狀態、日K回補那些重的做完
 LOOP_SECONDS = 60
 PARTIAL_WAIT_SECONDS = 20 * 60     # 日K沒到齊最多等這麼久
@@ -235,6 +238,24 @@ def _period_keys(days: Iterable[str]) -> dict[str, tuple[str, str]]:
     return out
 
 
+class _Older:
+    """更早的日K（older_bars.py）：一檔的整段還原日K＝更早的＋bars_1d 的，用同一份事件從頭乘一次，接縫的價格才會連著。"""
+
+    def __init__(self, codes: Sequence[str]) -> None:
+        self.events = older_bars.load_events(codes)
+
+    def joined(self, connection: Any, code: str, bars: Sequence[dict[str, Any]]) -> tuple[Series, list[str]]:
+        """bars＝這一檔在 bars_1d 的全部日K（舊到新）。回 (整段, 每一根的日期)。同一天兩邊都有＝用 bars_1d 的。"""
+        from price_adjust import adjust_bars
+
+        recent = [(str(b["ts"])[:10], b["open"], b["high"], b["low"], b["close"], b["volume"]) for b in bars]
+        have = {r[0] for r in recent}
+        rows = [r for r in older_bars.rows_of(connection, code, recent[-1][0]) if r[0] not in have]
+        rows = sorted([*rows, *recent]) if rows else recent
+        days, *columns = zip(*adjust_bars(rows, self.events.get(code)))
+        return Series(*columns), list(days)
+
+
 class _Long:
     """一檔的日K 合成週線、月線。last＝看到第幾根日K為止（那一週、那個月還沒走完的也算一根）。"""
 
@@ -291,6 +312,7 @@ def build_day(days: Sequence[str], *, codes: Sequence[str] | None = None, pause:
                 "SELECT DISTINCT stock_code FROM bars_1d WHERE bar_time >= ? AND bar_time < ?", (recent[-1], until))]
     codes = sorted({c for c in codes if (etf_list.is_etf if etf else lamp4._is_stock)(c)})
     events = flip_live._load_events(codes)
+    older = _Older(codes) if older_bars.ready() else None
     bases = day_base.load(recent[-1], recent[0])
     names = flip_live._names()
     dr = {c for c in codes if c.startswith("91") and str(names(c) or "").strip().endswith("-DR")}
@@ -305,9 +327,10 @@ def build_day(days: Sequence[str], *, codes: Sequence[str] | None = None, pause:
                 if not keep_going():
                     return {}
             rows = fetch_rows(connection, "SELECT bar_time, open, high, low, close, volume FROM bars_1d WHERE stock_code = ? AND bar_time < ? "
-                                          "ORDER BY bar_time DESC LIMIT ?", (code, until, LONG_WINDOW))
+                                          "ORDER BY bar_time DESC LIMIT ?", (code, until, ALL_WINDOW if older else LONG_WINDOW))
             try:
-                raw = flip_live._rows_to_bars(rows)
+                stored = flip_live._rows_to_bars(rows)
+                raw = stored[-LONG_WINDOW:]
                 if not raw:
                     continue
                 total += 1
@@ -318,10 +341,12 @@ def build_day(days: Sequence[str], *, codes: Sequence[str] | None = None, pause:
                 full = Series.of(adjust_daily_bar_dicts(code, raw, events=events.get(code, []))[0])
                 daily = full.tail(flip_live.WINDOW)
                 cut = full.n - daily.n
-                fresh = [d for d in stamps if d not in marks]
+                whole, dates = older.joined(connection, code, stored) if older else (full, stamps)
+                before = whole.n - full.n                                                # 週線、月線那一段比日線多幾根
+                fresh = [d for d in dates if d not in marks]
                 if fresh:
                     marks.update(_period_keys(fresh))
-                longer = {f: _Long(full, [marks[d][k] for d in stamps]) for k, f in enumerate(("w", "m"))}
+                longer = {f: _Long(whole, [marks[d][k] for d in dates]) for k, f in enumerate(("w", "m"))}
                 done: list[tuple[_Sheet, tuple]] = []                                    # 整檔都算好才一起放進去：算到一半壞掉的，每一份都不列
                 for d, i in at.items():
                     limit = None if etf else _limit_mark(raw, i, bases.get(code, ()), events.get(code, ()), len(raw) < LONG_WINDOW)
@@ -329,7 +354,7 @@ def build_day(days: Sequence[str], *, codes: Sequence[str] | None = None, pause:
                     volume = (traded[-1], sum(traded) / 20 if len(traded) == 20 else None)
                     done.append((sheets[d]["d"], ([*rules.evaluate(daily, i - cut), limit], i - cut + 1, rules.quad(daily, i - cut), [*rules.ma_row(full, i), *volume], rules.runs(daily, i - cut))))
                     for f, long in longer.items():
-                        t = long.upto(i)
+                        t = long.upto(before + i)
                         done.append((sheets[d][f], ([*rules.evaluate(t, t.n - 1), None], t.n, rules.quad(t, t.n - 1), [*rules.ma_row(t, t.n - 1), *volume], rules.runs(t, t.n - 1))))
                 for sheet, row in done:
                     sheet.add(code, *row)
@@ -362,7 +387,8 @@ def quiet_time(now: datetime) -> bool:
 def _tech_version(day: str, etf: bool = False) -> str:
     import flip_live
 
-    return f"{RULES_VERSION}|{flip_live.book_key(day)}" + (f"|etf{ETF_VERSION}" if etf else "")
+    older = older_bars.version()         # 更早的日K 收齊了：週線、月線整份重算（跟平常一樣，盤中不算）
+    return f"{RULES_VERSION}|{flip_live.book_key(day)}" + (f"|old{older}" if older else "") + (f"|etf{ETF_VERSION}" if etf else "")
 
 
 def _bars_ready(day: str, before: str | None) -> bool:
@@ -574,7 +600,7 @@ def status() -> dict[str, Any]:
     for day, part, built_at, size in rows:
         days.setdefault(str(day), {})[str(part)] = {"builtAt": built_at, "kb": round(size / 1024, 1)}
     latest = payload() if enabled() else _empty("off", None, "d")
-    return {"enabled": enabled(), "running": _started, "rulesVersion": RULES_VERSION, "days": days,
+    return {"enabled": enabled(), "running": _started, "rulesVersion": RULES_VERSION, "older": older_bars.ready(), "days": days,
             "latest": {k: latest[k] for k in ("status", "date", "complete", "sig", "asOf")} | {
                 "codes": len(latest["codes"]), "conds": len(latest["conds"]), "none": latest["none"]},
             **_state, "hedge": chips_daily.collector_status()["hedge"], "sbl": sbl_balance.collector_status()}
