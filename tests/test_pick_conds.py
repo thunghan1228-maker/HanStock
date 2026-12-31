@@ -535,15 +535,15 @@ class ChipTests(DbCase):
 
     def test_locked_long_and_short(self):
         a, b, c, d, e = self.CODES[:5]
-        shorts = {a: (420, 400, 380), b: (420, 400, 380), c: (319, 300, 280), d: (1040, 1000, 900), e: (1050, 1000, 900)}      # 今天、昨天、前天的融券餘額
+        shorts = {a: (420, 400, 380), b: (420, 400, 380), c: (301, 300, 280), d: (1000, 1000, 900), e: (1001, 1000, 1000)}      # 今天、昨天、前天的融券餘額
         for k, day in enumerate(WEEKDAYS[:3]):
             self._margin(day, {code: (100, 101 if (code, k) != (b, 0) else 100, 1000, s[k]) for code, s in shorts.items()})
         out = self._build()
-        # a 融券 ＋20＝剛好 20 張、剛好 5%；b 融資沒有增加；c 只有 19 張（6%）；d ＋40＝4%；e ＋50＝剛好 5%
-        self.assertEqual(self._pair(out, "ml_lock1"), ([a, e], [a, e]))
-        self.assertEqual(self._pair(out, "ml_lock2"), ([a, e], [a, e]))
-        self._margin(WEEKDAYS[1], {a: (100, 100, 1000, 400), e: (100, 101, 1000, 1000)})      # 昨天 a 的融資沒增加
-        self.assertEqual(self._pair(self._build(), "ml_lock2"), ([e], [e]))
+        # 融資、融券同一天都增加就算，只多 1 張也算（2026-12-31：原本要多 5% 而且 20 張）。b 融資沒有增加；d 融券沒有增加；e 昨天融券沒有增加
+        self.assertEqual(self._pair(out, "ml_lock1"), ([a, c, e], [a, c, e]))
+        self.assertEqual(self._pair(out, "ml_lock2"), ([a, c], [a, c]))
+        self._margin(WEEKDAYS[1], {a: (100, 100, 1000, 400), c: (100, 101, 1000, 300)})      # 昨天 a 的融資沒增加
+        self.assertEqual(self._pair(self._build(), "ml_lock2"), ([c], [c]))
 
     def _lend(self, day, values):
         for market, rows in self._split({**{"9191": (1, 1), "9192": (1, 1)}, **values}):
@@ -567,11 +567,11 @@ class ChipTests(DbCase):
 
     def test_big_holders(self):
         a, b, c, d = self.CODES[:4]
-        self._holders("2026-12-24", {a: 30.3, b: 29.7, c: 30.29, d: 31})
+        self._holders("2026-12-24", {a: 30.01, b: 29.99, c: 30, d: 31})
         self._holders("2026-12-18", {a: 30, b: 30, c: 30})                             # d 上週沒有資料
-        self._holders("2026-12-11", {a: 29.9, b: 30.1, c: 30.5})
+        self._holders("2026-12-11", {a: 29.9, b: 30.1, c: 30})
         out = self._build()
-        self.assertEqual(self._pair(out, "bh_w1"), ([a], [b]))                         # 剛好 0.3 個百分點算，0.29 不算
+        self.assertEqual(self._pair(out, "bh_w1"), ([a], [b]))                         # 比上週多就算（2026-12-31：原本要多 0.3 個百分點），一樣的不算
         self.assertEqual(self._pair(out, "bh_w2"), ([a], [b]))
         self.assertEqual((out["asOf"]["holder"], self._build(WEEKDAYS[1])["asOf"]["holder"]), ("2026-12-24", "2026-12-18"))      # 看前一天的：那時候還沒有這週的
         with get_connection() as connection:

@@ -332,12 +332,15 @@ class CandleTabTests(Base):
                 before = next(k for k in range(1, 300) if tone[i - 1 - k] != tone[i - 1]) if turned else 0
                 name = {1: 1, -1: 2}[tone[i]]
                 body = [abs(c - o) for o, _h, _l, c in hand[i - 4:i + 1]]
-                pivot = body[-1] <= sum(body) / 5 * 0.7 and body[-1] <= (hand[i][1] - hand[i][2]) * 0.75
+                waves = [max(rows[j][1], rows[j - 1][3]) - min(rows[j][2], rows[j - 1][3]) for j in range(i - 19, i + 1)]
+                pivot = body[-1] * 7.5 <= sum(body) or (hand[i][1] - hand[i][2]) * 20 <= sum(waves) * 0.55      # 實體 ≤ 平均的 2/3，或整根 ≤ 近 20 根平均波動的 0.55 倍
+                (o1, _h1, _l1, c1, _v1), (o, _h0, _l0, c, _v0) = rows[i - 1:i + 1]
+                wrap = tone[i] == sign(c - o) == sign(c1 - o1) and (o - o1) * tone[i] <= 0 <= (c - c1) * tone[i]
                 three = run >= 3 and sign(hand[i][3] - hand[i - 1][3]) == tone[i]
                 month = sum(r[3] for r in rows[i - 19:i + 1]) / 20
                 want = {"k_ha_on": name, "k_ha_turn": name * turned, "k_ha_run3": name * three, "k_ha_pivot": name * pivot,
                         "k_ha_ma20": name * (turned and sign(rows[i][3] - month) == tone[i]), "k_ha_stair": name * turned & rules.side(t.stair(i)),
-                        "k_ha_eat2": name * (run == 2) & got["k_eat2"]}
+                        "k_ha_eat2": name * (turned and wrap)}
                 self.assertEqual({k: got[k] for k in want}, want, (seed, i))
                 for k in want:
                     SEEN.setdefault(k, set()).add(got[k])
@@ -452,7 +455,8 @@ class CandleTabTests(Base):
                 d, touch = name[dual(i)], got["cloud2_touch"]
                 lit = any(C[i] > max(r[1] for r in rows[i - w:i]) or C[i] < min(r[2] for r in rows[i - w:i]) for w in lens)
                 turned = [five[k] != five[k - 1] for k in range(i, i - 5, -1)]
-                want = {"dual_on": d, "dual_new": d * (dual(i) != dual(i - 1)), "dual_pos": name[far(i)], "dual_pos_new": name[far(i)] * (far(i) != far(i - 1)),
+                short = next((s for s in (1, -1) if (gaps[0][i] - gaps[0][i - 1]) * s > 0 and st[i][0] == s and s in st[i][1:]), 0)      # 只看 20 根那一條
+                want = {"dual20": name[short], "dual_on": d, "dual_new": d * (dual(i) != dual(i - 1)), "dual_pos": name[far(i)], "dual_pos_new": name[far(i)] * (far(i) != far(i - 1)),
                         "sup_turn": name[st[i][1]] * (st[i][1] != st[i - 1][1]), "cloud2_dual": touch & d, "cloud2_or_dual": touch | d,
                         "k3_flat": got["k3_on"] & got["lamp_stair"] if not lit else 0}
                 want.update({f"god5_{n}": name[five[i]] * any(turned[:n]) for n in (1, 2, 3, 5)})
@@ -462,10 +466,20 @@ class CandleTabTests(Base):
 
     def test_average_bars_first_two_reds(self):
         self.no("k_ha_on", flat(5))                                                       # 開收一樣：不紅不綠
-        rows = path([110, 108, 106, 104, 102, 100]) + [(100, 110, 99.5, 109.5, 1), (109.5, 115, 109, 114, 1)]
-        self.up("k_ha_eat2", rows)
-        self.no("k_ha_eat2", rows[:-1])
-        self.no("k_ha_eat2", rows + [(114, 119, 113, 118, 1)])
+        down = path([110, 108, 106, 104, 102, 100])
+        self.up("k_ha_eat2", down + [(100, 101, 99.5, 100.5, 1), (100, 110, 99.5, 109.5, 1)])        # 昨天小紅K（平均K 還是綠的），今天一根大紅K 整個包住、平均K 翻紅；開盤剛好一樣也算包住
+        self.no("k_ha_eat2", down + [(100, 101, 99.5, 100.5, 1), (100.1, 110, 99.5, 109.5, 1)])      # 開盤比昨天高：沒有包住
+        self.no("k_ha_eat2", down + [(101, 101.5, 99.5, 100.5, 1), (100, 110, 99.5, 109.5, 1)])      # 昨天是黑K：那是紅吃黑，不是紅吃紅
+        self.no("k_ha_eat2", down + [(100, 101, 99.5, 100.5, 1), (100, 110, 99.5, 109.5, 1), (109, 116, 108, 115, 1)])      # 翻紅的下一天就不算了
+
+    def test_pivot_needs_a_small_bar(self):
+        """變盤：實體縮到近 5 根平均的三分之二以下，或整根波動很小；一直同樣大小的不算。"""
+        up = path([100 + 2 * i for i in range(30)])
+        self.no("k_ha_pivot", up)
+        wide = [(100, 106, 94, 100.2, 1)] * 25                                            # 每天上下 12 塊、平均K 的實體幾乎是 0
+        self.up("k_ha_pivot", wide + [(100.5, 101.5, 100.1, 101.3, 1)])                   # 實體比前幾天大，但整根只有平常的一成多
+        self.no("k_ha_pivot", wide + [(100.5, 108, 100.1, 101.3, 1)])                     # 一樣的實體，整根有平常的六成多
+        self.up("k_ha_pivot", up + [(158, 163, 150, 153, 1)])                             # 整根很長，但是平均K 的實體縮得很小
 
 
 class IndicatorTests(Base):
