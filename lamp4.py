@@ -6,6 +6,7 @@
   - 那一根幾盞＝四組裡成立幾組（這裡用正數記天燈、負數記地燈，−4～+4）。
   - 首次 4 天燈＝今天 4 盞天燈，而且「上一次有亮燈的那一根」不是 4 盞天燈（中間隔幾根沒亮的不算斷）。地燈一樣反過來。
   - 四組各自在哪一邊：那一組最後一次亮的是天燈＝多方、地燈＝空方；翻過去第幾根（當根＝1）。四組都在多方＝網頁的「四樓梯多方」（2026-12-25）。
+另外順手算 10 日均線在 60 日均線上面還是下面（2026-12-31：老師連三買「主力＋投信」那一類看的是這個，不看四樓梯），跟四樓梯一起放在最近幾天的 hist 裡。
 
 全市場名單直接用翻轉直線那份 book（flip_live：每檔最近 365 根還原日K，收盤後官方日K進來重建、開盤前再建一次、盤中停在前一個交易日），
 建 book 的時候順手算好放在每檔的 Entry.lamp —— 不另外讀日K、不寫資料庫、不問永豐。給網頁：/api/hub/lamp4（persistent_app.py）。
@@ -29,8 +30,9 @@ logger = logging.getLogger(__name__)
 WINDOWS = (13, 21, 34, 55)
 MAX_WINDOW = WINDOWS[-1]
 BACK_DAYS = 2                      # 往回留幾個交易日的（收盤後天燈先到今天、法人籌碼還是昨天的，那時候網頁的「前一天」是兩個交易日前）
-HIST_DAYS = 12                     # 四樓梯每一天在哪一邊往回留幾根（上榜次數排行 stair_streak.py 用：這週＋上週最多 10 天、再前一天的收盤當底、再多一根給核對參考價用）
+HIST_DAYS = 12                     # 四樓梯、兩條均線每一天在哪一邊往回留幾根（上榜次數排行 stair_streak.py 用：這週＋上週最多 10 天、再前一天的收盤當底、再多一根給核對參考價用）
 HIST_MIN_VOL = 500                 # 量不到這麼多張的那天不會上榜（跟網頁的 SPK_VOL1 同一個數）：最近幾天都不可能上榜的股票不留，省記憶體
+MA_SHORT, MA_LONG = 10, 60         # 老師連三買「主力＋投信」那一類看的兩條均線（還原收盤的簡單平均，含當天）：10 日在 60 日上面＝多方、下面＝空方
 EPS = 1e-9                         # 還原價是乘出來的小數：差不到十億分之一當成一樣（不算突破）
 FIELDS = ["code", "name", "close", "chg", "v20", "n", "prev", "run", "c5", "st", "vol"]
 NOTE = ("天燈＝收盤站上前 13／21／34／55 根的最高價（各一盞），地燈＝收盤跌破前 13／21／34／55 根的最低價；n＝今天幾盞（正＝天燈、負＝地燈）、"
@@ -113,8 +115,9 @@ def _past_day(cnt: Sequence[int], raw: Sequence[dict[str, Any]], back: int, st: 
 def summarize(bars: Sequence[dict[str, Any]], raw: Sequence[dict[str, Any]] | None = None) -> dict[str, Any] | None:
     """bars＝一檔的還原日K（舊到新）。回最後一根的 {n, prev, run, c5, st, vol}；沒有K棒回 None。
     另外給 raw（沒還原的，跟 bars 一根對一根）時多兩個：back＝倒數第二、第三根各自當成最後一根的整理（_past_day）；
-    hist＝最近 HIST_DAYS 根（舊到新）每根的 (日期, 四樓梯：多方 1／空方 −1／都不是 0, 量, 沒還原的收盤, 還原收盤)，那幾天都不可能上榜的是空的。
-    lv、end＝下一根要比的四組高低價、最後一根的還原收盤（next_sides、盤中預估用）。"""
+    hist＝最近 HIST_DAYS 根（舊到新）每根的 (日期, 四樓梯：多方 1／空方 −1／都不是 0, 量, 沒還原的收盤, 還原收盤, 10 日均線在 60 日均線上面 1／下面 −1／一樣或不滿 60 根 0)，那幾天都不可能上榜的是空的。
+    lv、end＝下一根要比的四組高低價、最後一根的還原收盤（next_sides、盤中預估用）。
+    ma＝最後一根的 10 日均線在 60 日均線哪一邊；ma_sums＝最近 9 根、59 根還原收盤的合計，加上下一根的價格就是新的 10 日、60 日（next_ma、盤中預估用），不滿 59 根＝None。"""
     if not bars:
         return None
     lengths = reach(bars)
@@ -136,8 +139,36 @@ def summarize(bars: Sequence[dict[str, Any]], raw: Sequence[dict[str, Any]] | No
                 sums[i - first] += side
     paired = raw is not None and len(raw) == size
     back = [_past_day(cnt, raw, k, sts[k]) for k in past] if paired else []
-    hist = _hist(bars, raw, first, sums) if paired else ()
-    return {**_tail(cnt), "st": sts[0], "vol": (raw or bars)[-1].get("volume"), "back": back, "hist": hist, "lv": _levels(bars), "end": float(bars[-1]["close"])}
+    closes = [float(b["close"]) for b in bars[-(HIST_DAYS + MA_LONG - 1):]]
+    mas = _ma_sides(closes, size - first)
+    hist = _hist(bars, raw, first, sums, mas) if paired else ()
+    return {**_tail(cnt), "st": sts[0], "vol": (raw or bars)[-1].get("volume"), "back": back, "hist": hist, "lv": _levels(bars), "end": float(bars[-1]["close"]),
+            "ma": mas[-1], "ma_sums": (sum(closes[-(MA_SHORT - 1):]), sum(closes[-(MA_LONG - 1):])) if size >= MA_LONG - 1 else None}
+
+
+def ma_side(short: float, long: float) -> int:
+    """最近 10 根收盤的合計、最近 60 根的合計 → 10 日均線在 60 日均線上面＝1、下面＝−1、一樣＝0（兩邊都不算）。"""
+    gap = short * MA_LONG / MA_SHORT - long
+    return 0 if abs(gap) <= EPS * long else 1 if gap > 0 else -1
+
+
+def _ma_sides(closes: Sequence[float], count: int) -> list[int]:
+    """最後 count 根各自的 10 日均線在 60 日均線哪一邊（舊到新）；到那一根還不滿 60 根＝0。"""
+    return [ma_side(sum(closes[end - MA_SHORT:end]), sum(closes[end - MA_LONG:end])) if end >= MA_LONG else 0
+            for end in range(len(closes) - count + 1, len(closes) + 1)]
+
+
+def next_ma(lamp: dict[str, Any], close: float) -> int:
+    """下一根收在 close（還原價）時，10 日均線在 60 日均線哪一邊；連下一根也不滿 60 根＝0。"""
+    sums = lamp["ma_sums"]
+    return ma_side(sums[0] + close, sums[1] + close) if sums else 0
+
+
+def ma_level(lamp: dict[str, Any]) -> float | None:
+    """下一根收在哪個價（還原價）兩條均線剛好一樣：高過它＝10 日在上面、低於它＝在下面。
+    (近 9 根合計＋p)／10＝(近 59 根合計＋p)／60 → p＝(近 59 根合計 − 6×近 9 根合計)／5。可能是負的（怎麼跌都還在上面）；不滿 60 根＝None。"""
+    sums, times = lamp["ma_sums"], MA_LONG / MA_SHORT
+    return (sums[1] - times * sums[0]) / (times - 1) if sums else None
 
 
 def _levels(bars: Sequence[dict[str, Any]]) -> tuple[tuple[float, float] | None, ...]:
@@ -155,12 +186,13 @@ def next_sides(lamp: dict[str, Any], close: float) -> list[int]:
     return out
 
 
-def _hist(bars: Sequence[dict[str, Any]], raw: Sequence[dict[str, Any]], first: int, sums: Sequence[int]) -> tuple[tuple[str, int, Any, float, float], ...]:
-    """最近幾根各自的 (日期, 四樓梯在哪一邊, 量, 收盤, 還原收盤)；沒有一根是「四組同一邊而且量夠」＝空的（這檔那幾天不會上榜）。"""
+def _hist(bars: Sequence[dict[str, Any]], raw: Sequence[dict[str, Any]], first: int, sums: Sequence[int], mas: Sequence[int]) -> tuple[tuple[str, int, Any, float, float, int], ...]:
+    """最近幾根各自的 (日期, 四樓梯在哪一邊, 量, 收盤, 還原收盤, 10 日均線在 60 日均線哪一邊)；
+    沒有一根是「量夠，而且四組同一邊、或兩條均線分得出上下」＝空的（這檔那幾天不會上榜：主力＋投信那一類不看四樓梯，只看均線）。"""
     full = len(WINDOWS)
     rows = tuple((sys.intern(str(raw[first + k]["ts"])[:10]), 1 if n == full else -1 if n == -full else 0, raw[first + k]["volume"],
-                  float(raw[first + k]["close"]), float(bars[first + k]["close"])) for k, n in enumerate(sums))
-    return rows if any(r[1] and r[2] >= HIST_MIN_VOL for r in rows) else ()
+                  float(raw[first + k]["close"]), float(bars[first + k]["close"]), mas[k]) for k, n in enumerate(sums))
+    return rows if any((r[1] or r[5]) and r[2] >= HIST_MIN_VOL for r in rows) else ()
 
 
 def is_first(s: dict[str, Any] | None) -> bool:

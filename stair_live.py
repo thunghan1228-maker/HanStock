@@ -2,9 +2,11 @@
 
 正式名單（stair_streak.py、網頁「老師連三買」）要等收盤的日K才算；這裡同一個規則，只把「收盤」換成現在的價格：
   - 四樓梯：13／21／34／55 四組，現價站上前 N 根最高價＝翻多、跌破最低價＝翻空、都沒有＝維持昨天那一邊；四組同一邊才算（lamp4.next_sides）；
+  - 均線（2026-12-31 起，只有「主力＋投信」那一腳看，它不看四樓梯）：把現價當成今天的收盤，10 日均線在 60 日均線上面（空方：下面）才算（lamp4.next_ma）；
   - 量：今天到現在的成交量 500 張以上（不到的照列，網頁另外放一塊）；
-  - 籌碼：外資、主力（分點）、主力＋投信 到「前一個交易日」連買（連賣）3 天以上——這一段開盤前就已經定了，盤中不會變。
-多列一種：籌碼夠了、四樓梯還沒全到，但再漲（跌）NEAR_PCT % 以內就會到的（need＝收盤要過的價位）。
+  - 籌碼：外資、主力（分點）、投信到「前一個交易日」連買（連賣）3 天以上——這一段開盤前就已經定了，盤中不會變。
+    老師還要「今天也還在買」，那個晚上才公布，預估名單看不到（欄位 x 只看到前一個交易日）。
+多列一種：籌碼夠了、價格還差一點，但再漲（跌）NEAR_PCT % 以內就會到的。兩腳各自一組關鍵價：四樓梯那一腳 need／keep、投信那一腳 needT／keepT。
 
 是哪一天的預估（date）：
   - 交易日、正式名單還沒到齊：今天。phase pre＝還沒開盤（先用昨天收盤）／live＝盤中／after＝收盤了、官方日K還沒到齊（先到的用官方的，其他用報價）；
@@ -35,9 +37,12 @@ CLOSE = dt_time(13, 30)
 LIVE_SECONDS = 8                   # 盤中的回應快取幾秒
 IDLE_SECONDS = 60                  # 其他時候
 CHIP_SECONDS = 5 * 60              # 籌碼那一段（要讀資料庫）幾秒重算一次
-FIELDS = ["code", "name", "price", "chg", "vol", "v20", "m", "t", "k", "was", "need", "keep", "src"]
+FIELDS = ["code", "name", "price", "chg", "vol", "v20", "m", "t", "k", "was", "need", "keep", "src", "x", "needT", "keepT", "wasX"]
+FAR = -1                           # need、needT：那一腳今天到不了、差太多，或沒有那一腳
 NOTE = ("m／t／k＝外資、主力＋投信、主力到前一個交易日連買（1）或連賣（−1）3 天以上，0＝沒有；price＝現價（還沒開盤、下一個交易日的＝最近收盤）、vol＝今天到現在的量（張，還沒開始＝null）、v20＝20 日均量；"
-        "was＝1：前一個交易日就在榜上；need＝四樓梯還差一點，收盤要高過（空方：低於）這個價才會上榜，已經到了＝null；keep＝已經到了的，收盤低於（空方：高過）這個價就會掉出去；"
+        "was＝1：前一個交易日就在榜上；need＝四樓梯還差一點，收盤要高過（空方：低於）這個價才會上榜，已經到了＝null，到不了或差太多＝−1（只看投信那一腳才列的，m、t、k 都是 0）；keep＝已經到了的，收盤低於（空方：高過）這個價就會掉出去；"
+        "x＝老師現在用的條件、只看到前一個交易日的籌碼（價格另外看 need、needT）：1 主力＋外資、2 主力＋投信、3 三方都有，空方是負的，0＝沒有；"
+        "needT／keepT＝投信那一腳的關鍵價（10 日均線要在 60 日均線上面，空方：下面），寫法跟 need／keep 一樣，沒有投信那一腳＝−1；wasX＝1：前一個交易日照 x 的條件在榜上；"
         "src＝k 官方日K／t 逐筆／m 證交所報價／c 最近收盤。只是預估，不是買賣訊號。")
 
 _lock = threading.Lock()
@@ -75,18 +80,41 @@ def _hits(streak: dict[str, Any], code: str) -> tuple[int, int, int]:
     return tuple(streak[k].get(code, 0) for k in ("sign", "both", "held"))      # type: ignore[return-value]
 
 
-def _was(e: Any, day: str, streak: dict[str, Any], side: int) -> int:
-    """前一個交易日（day）的正式名單有沒有它。"""
+def _was(e: Any, day: str, streak: dict[str, Any], side: int) -> tuple[int, int]:
+    """前一個交易日（day）的正式名單有沒有它：(m、t、k 那三類, 老師現在用的條件 x)。"""
     h = next((r for r in e.lamp.get("hist") or () if r[0] == day), None)
-    return int(h is not None and h[1] == side and h[2] >= lamp4.HIST_MIN_VOL and side in _hits(streak, e.code))
+    if h is None or h[2] < lamp4.HIST_MIN_VOL:
+        return 0, 0
+    return int(h[1] == side and side in _hits(streak, e.code)), int(stair_streak.mark_x(streak["kept"].get(e.code, 0), h[1], h[5]) * side > 0)
 
 
-def _gap(lamp: dict[str, Any], sides: list[int], side: int) -> float | None:
-    """四樓梯還沒全到 side 那一邊：收盤要過的價位（還原價）；有一組不滿 N 根、還不知道在哪一邊＝None（價格再怎麼走都不算）。"""
-    levels = [lv for lv, s in zip(lamp["lv"], sides) if s != side]
-    if not levels or any(lv is None for lv in levels):
+def _stair_level(lamp: dict[str, Any], side: int) -> float | None:
+    """四組要都在 side 那一邊，下一根收盤要過的價位（還原價）：昨天就在這一邊的那一組，不跌破前 N 根最低就好（空方：不站上最高）；昨天不在的，要站上最高（空方：跌破最低）。
+    四組取最難的那一個。現價過了它＝已經到了、它就是掉出去的價；還沒過＝還差到它。有一組不滿 N 根＝None（價格再怎麼走都不算）。"""
+    if any(lv is None for lv in lamp["lv"]):
         return None
-    return max(lv[0] for lv in levels) if side > 0 else min(lv[1] for lv in levels)      # type: ignore[index]
+    levels = [lv[(side > 0) == (st * side > 0)] for lv, st in zip(lamp["lv"], lamp["st"])]      # lv＝(最高, 最低)
+    return max(levels) if side > 0 else min(levels)
+
+
+def _near(level: float, lamp: dict[str, Any], side: int, price: float, ref: float | None, start: float) -> float:
+    """還沒到的那一腳：關鍵價（還原價）換成現在的價位；離現在 NEAR_PCT % 以上、比漲（跌）停還遠＝FAR。"""
+    need = level * start / lamp["end"]
+    if side * (need / price - 1) * 100 > NEAR_PCT or (ref and round(side * (need / ref - 1) * 100, 6) >= LIMIT_PCT):
+        return FAR
+    return need
+
+
+def _trust_leg(lamp: dict[str, Any], side: int, price: float, ref: float | None, start: float | None) -> tuple[float | None, float | None]:
+    """投信那一腳的 (needT, keepT)：現價當收盤，10 日均線在 60 日均線的 side 那一邊＝到了。start＝None：官方日K已經到了，就看它的、沒有關鍵價。"""
+    if start is None:
+        return (None if lamp["ma"] == side else FAR), None
+    level = lamp4.ma_level(lamp)
+    if level is None:                                          # 不滿 60 根：價格再怎麼走都不算
+        return FAR, None
+    if lamp4.next_ma(lamp, price * lamp["end"] / start) != side:
+        return _near(level, lamp, side, price, ref, start), None
+    return None, level * start / lamp["end"] if level > 0 else None      # 負的＝怎麼跌都還在上面，沒有掉出去的價位
 
 
 def rows_of(book: dict[str, Any], day: str, base_day: str, quotes: dict[str, dict[str, Any]], streaks: dict[str, dict[str, Any]], idle: bool) -> tuple[list[list[Any]], int]:
@@ -134,18 +162,21 @@ def rows_of(book: dict[str, Any], day: str, base_day: str, quotes: dict[str, dic
             if not any(hit):
                 continue
             need = keep = None
+            level = None if start is None else _stair_level(lamp, side)      # 官方日K已經到了：收盤定了，沒有關鍵價
             if all(s == side for s in sides):
-                if start is not None:
-                    lows = [lv[1 if side > 0 else 0] for lv in lamp["lv"] if lv is not None]
-                    keep = (max(lows) if side > 0 else min(lows)) * start / lamp["end"] if lows else None      # 13 根那一組最先翻
-            elif start is None or (level := _gap(lamp, sides, side)) is None:
-                continue
+                keep = None if level is None else level * start / lamp["end"]
             else:
-                need = level * start / lamp["end"]
-                if side * (need / price - 1) * 100 > NEAR_PCT or (ref and side * (need / ref - 1) * 100 >= LIMIT_PCT):
+                need = FAR if level is None else _near(level, lamp, side, price, ref, start)      # type: ignore[arg-type]
+            legs = chips["legs"].get(code, 0)
+            x = legs if legs * side > 0 else 0
+            need_t, keep_t = _trust_leg(lamp, side, price, ref, start) if abs(x) & stair_streak.TRUST else (FAR, None)
+            if need == FAR:
+                if need_t == FAR:
                     continue
+                hit = [0, 0, 0]                                # 四樓梯到不了，只有投信那一腳（不看四樓梯）：m、t、k 都要四樓梯，一律 0
+            was, was_x = _was(e, base_day, streaks[base_day], side)
             rows.append([code, e.name or "", round(price, 2), round((price / ref - 1) * 100, 2) if ref and not idle else None, None if vol is None else int(round(vol)), int(round(v20)),
-                         *hit, _was(e, base_day, streaks[base_day], side), *(None if x is None else round(x, 2) for x in (need, keep)), src])
+                         *hit, was, *(None if v is None else round(v, 2) for v in (need, keep)), src, x, *(None if v is None else round(v, 2) for v in (need_t, keep_t)), was_x])
     return rows, behind
 
 

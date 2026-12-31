@@ -112,6 +112,40 @@ class LampSummaryTests(unittest.TestCase):
         self.assertEqual(s["st"], [-1, 21, 21, 21])
         self.assertEqual(lamp4.summarize(_quiet(80))["st"], [0, 0, 0, 0])   # 從來沒突破、跌破過
 
+    def test_ten_day_average_against_sixty_day_average_for_the_last_bars(self):
+        """老師連三買「主力＋投信」那一類：每一根的 10 日均線在 60 日均線上面 1／下面 −1／一樣 0／不滿 60 根 0；下一根收在哪裡會變邊也對得起來。"""
+        import random
+
+        rng = random.Random(4)
+        for size in (1, 11, 58, 59, 60, 61, 71, 72, 130):
+            for _ in range(8):
+                close, bars = 50.0, []
+                for k in range(size + 1):
+                    close = round(max(1.0, close * (1 + rng.uniform(-0.04, 0.04))), 2)
+                    bars.append({**_b(close + 0.5, close - 0.5, close), "ts": f"d{k:03}", "volume": 1000})
+                closes = [b["close"] for b in bars]
+
+                def side(end):
+                    if end < 60:
+                        return 0
+                    gap = round(6 * sum(closes[end - 10:end]) - sum(closes[end - 60:end]), 6)
+                    return (gap > 0) - (gap < 0)
+
+                before, after = lamp4.summarize(bars[:-1], bars[:-1]), lamp4.summarize(bars, bars)
+                self.assertEqual(after["ma"], side(size + 1))
+                self.assertEqual([r[5] for r in after["hist"]], [side(end) for end in range(max(size + 1 - lamp4.HIST_DAYS, 0) + 1, size + 2)] if after["hist"] else [])
+                self.assertEqual(bool(after["hist"]), any(side(end) for end in range(max(size + 1 - lamp4.HIST_DAYS, 0) + 1, size + 2)) or any(r[1] for r in after["hist"]))
+                self.assertEqual(lamp4.next_ma(before, closes[-1]), after["ma"])       # 昨天的合計＋今天的價格＝今天收盤後算的
+                level = lamp4.ma_level(before)
+                self.assertEqual(level is None, size < 59)
+                if level is not None:
+                    self.assertEqual([lamp4.next_ma(before, level + d) for d in (0.01, 0, -0.01)], [1, 0, -1])
+
+    def test_equal_averages_are_on_neither_side(self):
+        s = lamp4.summarize(_quiet(80))
+        self.assertEqual((s["ma"], lamp4.ma_level(s)), (0, s["end"]))
+        self.assertEqual([lamp4.ma_side(1000.0, v) for v in (6000.0, 5999.99, 6000.01)], [0, 1, -1])
+
     def test_short_or_empty_history(self):
         self.assertIsNone(lamp4.summarize([]))
         s = lamp4.summarize(_quiet(3) + [_b(103, 100, 102)])
