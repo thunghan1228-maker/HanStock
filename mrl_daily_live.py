@@ -219,7 +219,7 @@ def _snapshot_quotes(codes: list[str], day: str) -> dict[str, dict[str, Any]]:
         if not isinstance(b, dict) or (b.get("date") and b.get("date") != day) or not b.get("close"):
             continue
         out[code] = {"price": b["close"], "high": b.get("high") or b["close"], "low": b.get("low") or b["close"], "volume": b.get("volume") or 0,
-                     "open": b.get("open") or b["close"], "ref": b.get("prevClose")}
+                     "open": b.get("open") or b["close"], "ref": b.get("prevClose"), **({"mid": b["mid"]} if b.get("mid") else {})}
     return out
 
 
@@ -233,7 +233,7 @@ def live_quotes(codes: list[str], day: str) -> dict[str, dict[str, Any]]:
 
 _model: dict[str, Any] = {"at": 0.0, "mrl": None}
 # 每輪拿到的報價分給別的盤中引擎用（翻轉直線 flip_live.py，2026-12-12）：同一份報價、不多問永豐一次。
-# 收到的是 (交易日, 現在, {代號: {price, high, low, volume(張), open, ref}})，不要改它；出錯不影響最小阻力線這一輪。
+# 收到的是 (交易日, 現在, {代號: {price, high, low, volume(張), open, ref, mid（價格是估的才有：[委買, 委賣]）}})，不要改它；出錯不影響最小阻力線這一輪。
 # listener 是在這裡的執行緒同步叫的：只把報價交出去、叫醒自己的執行緒（翻轉直線就是這樣），不要在這裡算或寫資料庫，免得拖慢這一輪的提醒。
 _quote_listeners: list[Callable[[str, datetime, dict[str, dict[str, Any]]], None]] = []
 

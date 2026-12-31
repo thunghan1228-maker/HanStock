@@ -13,9 +13,9 @@
   - 名單那條（prepare）：08:30 起抓名單，抓不到每 5 分鐘再試到 13:30；抓到就存資料庫，09:30 以前每 30 分鐘再看一次有沒有補；08:45～13:30 請後端訂名單前 60 檔（≥ 10% 的）逐筆。網路慢、訂閱卡住都不影響盤中那條。
   - 盤中那條（tick）：09:00～13:35 每 5 秒比一輪；之後到 17:30 每 5 分鐘用官方日K對一次（只改 on 和最後的值，不新增）。
 報價只用手上有的：band_board.live_quotes（逐筆最後一筆正式成交，沒有逐筆的用證交所那份；兩種都不收試撮）、最小阻力線每 30 秒那份共用報價（add_quote_listener）。
-大單：每分鐘的大單張數，即時的（market_data_hub）蓋過落盤的（main_force_bars，重新啟動以前的）。
+大單：每分鐘的大單張數，即時的（market_data_hub）加上落盤的（main_force_bars，重新啟動以前的），同一分鐘取比較多的。
 **永豐歷史流量**：訂閱逐筆本身不會去抓歷史；但是「今天有逐筆」的股票，四項精選（盤中）、主力翻多空和 88／87 的收盤後重播會照那份名單去抓歷史 K 線。
-只因為這裡才訂的（extra）那幾支程式都跳過，見 without_extra()，所以不會多花。
+只因為這裡才訂的（gap_pop_extra，當天記了就不取消）那幾支程式都跳過，見 without_extra()，所以不會多花。
 
 給網頁：/api/hub/gap-pops（persistent_app.py）。
 """
@@ -86,7 +86,7 @@ def newer(q: dict[str, Any] | None, s: dict[str, Any] | None) -> dict[str, Any] 
     base = q or {"open": None, "ref": None, "volume": 0}
     out = {**base, "open": base.get("open") or opening, "ref": base.get("ref") or s.get("ref")}
     if s["volume"] > base["volume"]:
-        out.update({"price": s["price"], "volume": s["volume"], "mid": None})
+        out.update({"price": s["price"], "volume": s["volume"], "mid": s.get("mid")})      # mid＝那個價是估的（證交所那份委買委賣取中間）
     return out
 
 
@@ -97,8 +97,8 @@ def parse_list(payload: Any, day: str) -> list[dict[str, Any]] | None:
         return None
     out = {}
     for row in gap["rows"]:
-        r = dict(zip(gap["fields"], row))
         try:
+            r = dict(zip(gap["fields"], row))
             code, item = str(r["code"]), {"name": str(r["name"]), "pct": float(r["pct"]), "net": int(r["net"]), "vol0": int(r["vol"]), "lock": int(bool(r["lock"]))}
         except (KeyError, TypeError, ValueError):
             continue
@@ -182,7 +182,8 @@ class GapEngine:
         self._watch: dict[str, dict[str, Any]] = {r["code"]: r for r in watch}
         self._dirty: set[tuple[str, str]] = set()          # 新的、on 變了、還沒存的
         self._judged: dict[tuple[str, str], datetime] = {} # 每一檔每一種上一次比得出來是什麼時候（判斷 late）
-        self._bars: dict[str, dict[int, tuple[int, int, bool]]] = {}   # 代號 → {那一分鐘: (大單賣, 大單買, 是不是即時的)}
+        self._blind: dict[str, tuple[datetime, dict[str, Any]]] = {}   # 還沒有開盤價的：上一次看到的時間和那時的價（開盤價有了再回頭比，判斷 late）
+        self._bars: dict[str, dict[int, tuple[int, int]]] = {}         # 代號 → {那一分鐘: (大單賣, 大單買)}
         self._tail: dict[str, int] = {}
         self._saved_read: datetime | None = None
         self._saved_at: datetime | None = None
@@ -202,17 +203,18 @@ class GapEngine:
 
     # ---------------------------------------------------------------- 名單
 
-    def set_list(self, day: str, source: str, items: list[dict[str, Any]], at: datetime) -> None:
-        """今天要追蹤的（source＝名單是哪一天的）。同一天再給一次＝更新：現在的價、大單留著；已經跳過警示的就算被拿掉也留著。"""
+    def set_list(self, day: str, source: str, items: list[dict[str, Any]], at: datetime, missed: bool = False) -> None:
+        """今天要追蹤的（source＝名單是哪一天的）。同一天再給一次＝更新：現在的價、大單留著；已經跳過警示的就算被拿掉也留著。
+        missed＝這一份有幾檔的分點沒讀到：少掉的可能就是那幾檔，全部留著。"""
         self.load(day)
         listed_at = at.isoformat(timespec="seconds")
         with self._lock:
             old, alerted = dict(self._watch), {code for code, _ in self._rows}
         have = {r["code"] for r in items}
-        items = [*items, *(old[c] for c in sorted(alerted - have) if c in old)]
+        items = [*items, *(old[c] for c in sorted(old.keys() - have) if missed or c in alerted)]
         _save_list(day, source, listed_at, items)
         with self._lock:
-            self._watch = {r["code"]: {**dict.fromkeys(_LIVE_COLS), "live": 0, "extra": 0, **self._watch.get(r["code"], {}), **{k: r[k] for k in ("code", "name", "pct", "net", "vol0", "lock")}}
+            self._watch = {r["code"]: {**dict.fromkeys(_LIVE_COLS), "live": 0, **self._watch.get(r["code"], {}), **{k: r[k] for k in ("code", "name", "pct", "net", "vol0", "lock")}}
                            for r in items}
             self.source, self.listed_at = source, listed_at
 
@@ -221,17 +223,6 @@ class GapEngine:
         with self._lock:
             rows = [r for r in self._watch.values() if r["pct"] >= SUB_PCT] if self.day == day else []
         return [r["code"] for r in sorted(rows, key=lambda r: (-r["pct"], r["code"]))[:SUB_LIMIT]]
-
-    def mark_extra(self, day: str, extra: set[str]) -> None:
-        """訂之前先記下哪幾檔是只因為這裡才訂的（見 without_extra）。"""
-        with self._lock:
-            new = [c for c in extra if self.day == day and c in self._watch and not self._watch[c]["extra"]]
-        if new:
-            _save_extra(day, new)
-            with self._lock:
-                for code in new:
-                    if code in self._watch:
-                        self._watch[code]["extra"] = 1
 
     # ---------------------------------------------------------------- 一輪
 
@@ -263,7 +254,12 @@ class GapEngine:
         return {"rows": len(self._rows), "new": new}
 
     def _force_of_day(self, now: datetime, codes: list[str], active: set[str]) -> dict[str, tuple[int, int]]:
-        """{代號: (大單賣出累計, 買進累計)}，09:00 起；沒有逐筆的不在裡面，訂了、還沒有大單的是 0。同一分鐘以即時的為準；13:30 收盤撮合那根資料庫不存，這裡也不算（重新啟動前後才會一樣）。"""
+        """{代號: (大單賣出累計, 買進累計)}，09:00 起；沒有逐筆的不在裡面，訂了、還沒有大單的是 0。13:30 收盤撮合那根資料庫不存，這裡也不算（重新啟動前後才會一樣）。
+        同一分鐘即時的、落盤的都有就取比較多的：平常即時的比較多；重新啟動那一分鐘即時的只有後半段，落盤的比較多。"""
+        def put(bars: dict[int, tuple[int, int]], ts: int, sell: int, buy: int) -> None:
+            old = bars.get(ts, (0, 0))
+            bars[ts] = (max(old[0], sell), max(old[1], buy))
+
         first = int(datetime.combine(now.date(), OPEN, TW_TZ).timestamp() * 1000)
         last = int(datetime.combine(now.date(), LIST_END, TW_TZ).timestamp() * 1000)
         ask, since = [c for c in codes if c not in self._bars], first
@@ -279,8 +275,8 @@ class GapEngine:
                 for code in ask:
                     self._bars.setdefault(code, {})
                 for code, ts, sell, buy in saved:
-                    if first <= ts < last and not self._bars[code].get(ts, (0, 0, False))[2]:
-                        self._bars[code][ts] = (sell, buy, False)
+                    if first <= ts < last:
+                        put(self._bars[code], ts, sell, buy)
         out = {}
         for code in codes:
             bars = self._bars.get(code)
@@ -288,7 +284,7 @@ class GapEngine:
                 continue
             for b in self._live_force(code, self._tail.get(code)):
                 if first <= b["ts"] < last:                # 還沒有今天第一筆以前，手上可能還是昨天的
-                    bars[b["ts"]] = (b["main_sell_volume"], b["main_buy_volume"], True)
+                    put(bars, b["ts"], b["main_sell_volume"], b["main_buy_volume"])
                     self._tail[code] = b["ts"]
             if bars or code in active:
                 out[code] = (sum(b[0] for b in bars.values()), sum(b[1] for b in bars.values()))
@@ -307,18 +303,32 @@ class GapEngine:
             if q is None or q["volume"] < (w["vol"] or 0):  # 還沒成交；比記下的舊（當天的量不會變少）
                 continue
             w.update({"price": round(float(q["price"]), 2), "vol": int(q["volume"]), "open": q["open"] or w["open"], "ref": q["ref"] or w["ref"]})
-            sure = q["mid"][1] if q.get("mid") else w["price"]             # 價格是委買委賣取中間的：要賣的那一邊也跌過了才算
-            for kind, hit in judge({**w, "price": sure}).items():
+            # 價格是委買委賣取中間的：要賣的那一邊也跌過了才算符合，要買的那一邊也回到線上才算不符合；卡在中間的不動
+            bid, ask = q.get("mid") or (w["price"], w["price"])
+            self._look_back(code, {**w, "price": ask}, now)
+            maybe = judge({**w, "price": bid})
+            for kind, hit in judge({**w, "price": ask}).items():
                 if hit is None:
                     continue
                 key = (code, kind)
                 if key in self._rows:
-                    self._turn(key, hit)
+                    if hit or not maybe[kind]:
+                        self._turn(key, hit)
                 elif hit:
                     self._rows[key] = {"code": code, "kind": kind, "name": w["name"], "time": clock, "late": PopEngine._late(now, self._judged.get(key)), "price": w["price"], "on": 1}
                     self._dirty.add(key)
                 self._judged[key] = now
         return len(self._rows) - before
+
+    def _look_back(self, code: str, seen: dict[str, Any], now: datetime) -> None:
+        """只有共用報價的，現價剛好等於開盤價時分不出開盤價是不是頂替的：先記著，開盤價有了再回頭比那時符不符合——那時還不符合＝後面的時間是真的，不是 late。"""
+        if not seen["open"]:
+            self._blind[code] = (now, seen)
+        elif code in self._blind:
+            at, old = self._blind.pop(code)
+            for kind, hit in judge({**old, "open": seen["open"], "ref": seen["ref"]}).items():
+                if hit is False:
+                    self._judged[(code, kind)] = at
 
     def _turn(self, key: tuple[str, str], hit: bool) -> None:
         if self._rows[key]["on"] != int(hit):
@@ -379,11 +389,12 @@ def _schema() -> None:
             """CREATE TABLE IF NOT EXISTS gap_pop_watch (
                 trade_date TEXT NOT NULL, code TEXT NOT NULL,
                 name TEXT, pct REAL NOT NULL, net INTEGER NOT NULL, vol0 INTEGER NOT NULL, is_lock INTEGER NOT NULL,
-                price REAL, ref REAL, open REAL, vol INTEGER, sold INTEGER, bought INTEGER, live INTEGER NOT NULL DEFAULT 0, extra INTEGER NOT NULL DEFAULT 0,
+                price REAL, ref REAL, open REAL, vol INTEGER, sold INTEGER, bought INTEGER, live INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (trade_date, code)
             ) WITHOUT ROWID"""
         )
         connection.execute("CREATE TABLE IF NOT EXISTS gap_pop_days (trade_date TEXT PRIMARY KEY, from_date TEXT NOT NULL, listed_at TEXT NOT NULL, since TEXT, as_of TEXT)")
+        connection.execute("CREATE TABLE IF NOT EXISTS gap_pop_extra (trade_date TEXT NOT NULL, code TEXT NOT NULL, PRIMARY KEY (trade_date, code)) WITHOUT ROWID")
     _ready_path = path
 
 
@@ -392,7 +403,7 @@ def _load(day: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[st
     with get_connection() as connection:
         rows = [dict(r) for r in connection.execute("SELECT code, kind, name, time, late, price, is_on AS 'on' FROM gap_pops WHERE trade_date = ?", (day,))]
         watch = [dict(r) for r in connection.execute(
-            f"SELECT code, name, pct, net, vol0, is_lock AS lock, {', '.join(_LIVE_COLS)}, extra FROM gap_pop_watch WHERE trade_date = ?", (day,))]
+            f"SELECT code, name, pct, net, vol0, is_lock AS lock, {', '.join(_LIVE_COLS)} FROM gap_pop_watch WHERE trade_date = ?", (day,))]
         info = connection.execute("SELECT from_date, listed_at, since, as_of FROM gap_pop_days WHERE trade_date = ?", (day,)).fetchone()
     return rows, watch, dict(info) if info else {}
 
@@ -410,10 +421,11 @@ def _save_list(day: str, source: str, listed_at: str, items: list[dict[str, Any]
                                [(day, r["code"], r["name"], r["pct"], r["net"], r["vol0"], r["lock"]) for r in items])
 
 
-def _save_extra(day: str, codes: list[str]) -> None:
+def mark_extra(day: str, codes: Iterable[str]) -> None:
+    """記下哪幾檔是只因為這裡才訂的（見 without_extra）。跟名單分開存：名單更新把它拿掉了，逐筆還是訂到隔天才退。"""
     _schema()
     with get_connection() as connection:
-        connection.executemany("UPDATE gap_pop_watch SET extra = 1 WHERE trade_date = ? AND code = ?", [(day, c) for c in codes])
+        connection.executemany("INSERT OR IGNORE INTO gap_pop_extra (trade_date, code) VALUES (?, ?)", [(day, c) for c in codes])
 
 
 def _save(info: tuple[str | None, str | None, str], rows: list[dict[str, Any]], watch: list[dict[str, Any]]) -> None:
@@ -441,6 +453,7 @@ def prune(today: date, keep_days: int = KEEP_DAYS) -> int:
     with get_connection() as connection:
         connection.execute("DELETE FROM gap_pop_days WHERE trade_date < ?", (cutoff,))
         connection.execute("DELETE FROM gap_pop_watch WHERE trade_date < ?", (cutoff,))
+        connection.execute("DELETE FROM gap_pop_extra WHERE trade_date < ?", (cutoff,))
         return int(connection.execute("DELETE FROM gap_pops WHERE trade_date < ?", (cutoff,)).rowcount or 0)
 
 
@@ -449,7 +462,7 @@ def without_extra(codes: Iterable[str], day: str) -> list[str]:
     codes = list(codes)
     try:
         with get_connection() as connection:
-            extra = {r[0] for r in connection.execute("SELECT code FROM gap_pop_watch WHERE trade_date = ? AND extra = 1", (day,))}
+            extra = {r[0] for r in connection.execute("SELECT code FROM gap_pop_extra WHERE trade_date = ?", (day,))}
     except sqlite3.OperationalError as exc:
         if "no such table" not in str(exc):                # 還沒有這張表＝沒開過隔日沖追蹤；其他的錯照丟，寧可這一輪不做也不要多抓
             raise
@@ -493,7 +506,7 @@ def refresh_list(now: datetime, fetch: Callable[[str], Any] = _fetch) -> str:
     items = parse_list(payload, source)
     if items is None:
         return "none"
-    engine.set_list(day, source, items, now)
+    engine.set_list(day, source, items, now, missed=bool(payload["gap"].get("miss")))
     return "ok"
 
 
@@ -524,7 +537,7 @@ def subscribe(now: datetime, service: Any = None) -> dict[str, Any]:
     if not codes:
         return {"requested": 0, "failed": 0}
     extra = set(codes) - usual - (active - ours - set(universe._busy["codes"]))      # 別人已經先訂的（自選股、點開看的）也不算；昨天的熱門股還沒退的不是
-    engine.mark_extra(day, extra)
+    mark_extra(day, extra)                                 # 先記再訂；之後別人（自選股、K 線圖）也要的分不出來，還是算 extra：寧可四項精選少看一檔，也不多花歷史流量
     _subs["codes"] |= extra
     result = service.ensure_stock_subscriptions(codes)
     failed = result.get("failed") or {}

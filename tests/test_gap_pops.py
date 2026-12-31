@@ -1,6 +1,7 @@
 """隔日沖盤中追蹤（gap_pops.py）：三種規則、名單、訂逐筆、大單累計、第一次的時間、late、重新啟動、換日、收盤後、端點、不多花永豐歷史流量。"""
 from __future__ import annotations
 
+import inspect
 import os
 import sqlite3
 import tempfile
@@ -149,6 +150,11 @@ class QuoteTests(unittest.TestCase):
         self.assertEqual((r["price"], r["volume"], r["mid"]), (100.0, 1000.0, [99.9, 100.1]))
         self.assertIs(gp.newer(self.BOARD, None), self.BOARD)
 
+    def test_an_estimated_shared_price_keeps_its_bid_and_ask(self):
+        self.assertEqual(self._newer(None, mid=[100.9, 101.1])["mid"], [100.9, 101.1])
+        self.assertEqual(self._newer(self.BOARD, mid=[100.9, 101.1])["mid"], [100.9, 101.1])
+        self.assertEqual(self._newer(self.BOARD, volume=900, mid=[100.9, 101.1])["mid"], [99.9, 100.1])
+
     def test_an_open_filled_with_the_price_is_unknown(self):
         self.assertIsNone(self._newer(None, open=101.0)["open"])
         self.assertEqual(self._newer(self.BOARD, open=101.0)["open"], 103.0)            # 位階那份有就用它的
@@ -181,8 +187,15 @@ class ListTests(Base):
         for bad in (None, [], "x", {"date": SOURCE, "gap": None}, {"date": SOURCE, "gap": {"rows": None}}):
             self.assertIsNone(gp.parse_list(bad, SOURCE))
         broken = _file(("9101", 20.0, 100, 1000, 0))
-        broken["gap"]["rows"] += [["9102"], ["9103", "測試9103", "TWSE", 100.0, 9.9, None, 100, 20.0, 0, []]]
+        broken["gap"]["rows"] += [["9102"], ["9103", "測試9103", "TWSE", 100.0, 9.9, None, 100, 20.0, 0, []], None]
         self.assertEqual([r["code"] for r in gp.parse_list(broken, SOURCE)], ["9101"])  # 壞掉的列跳過
+
+    def test_columns_are_found_by_name(self):
+        """鏡像的欄位換了順序、多了新的，照 gap.fields 找。"""
+        moved = _file(("9101", 20.0, 100, 1000, 1))
+        order = ["new", *reversed(GAP_FIELDS)]
+        moved["gap"].update(fields=order, rows=[[dict(zip(GAP_FIELDS, r)).get(f) for f in order] for r in moved["gap"]["rows"]])
+        self.assertEqual(gp.parse_list(moved, SOURCE), [_item("9101", 20.0, 100, 1000, 1)])
 
     def test_asks_for_the_previous_trading_day(self):
         did, asked = self._refresh(_at(8, 30), _file(("9101", 20.0, 1000, 5000, 1)))
@@ -233,7 +246,22 @@ class ListTests(Base):
         self.assertEqual(self.rows()[("9102", "a")]["time"], "09:00:05")
         self.restart()
         self.assertEqual(list(self.watch(now=_at(9, 10))), ["9101", "9102", "9103"])
+        gp._prep["tried"] = None
         self.assertEqual(self._refresh(_at(9, 45)), ("", []))                           # 09:30 以後不再看
+
+    def test_the_last_look_is_before_0930(self):
+        self.watch_list(_item("9101"), at=_at(8, 59))
+        self.assertEqual(self._refresh(_at(9, 30))[1], [])
+        self.assertEqual(self._refresh(_at(9, 29, 59), error=OSError("timeout"))[1], [SOURCE])
+
+    def test_an_update_with_unread_stocks_keeps_the_missing_ones(self):
+        """鏡像重算時有幾檔的分點沒讀到（miss）：少掉的那檔是不知道，不是沒有隔日沖。"""
+        self._refresh(_at(8, 30), _file(("9101", 20.0, 1000, 5000, 0), ("9102", 15.0, 500, 5000, 0)))
+        self.assertEqual(self._refresh(_at(9, 0), _file(("9101", 25.0, 1200, 5000, 0), miss=["9102"]))[0], "ok")
+        self.assertEqual({c: (w["pct"], w["net"]) for c, w in self.watch().items()}, {"9101": (25.0, 1200), "9102": (15.0, 500)})
+        self.assertEqual(self.e.wanted(DAY), ["9101", "9102"])
+        self.restart()
+        self.assertEqual(list(self.watch()), ["9101", "9102"])
 
     def test_a_dropped_stock_without_alerts_disappears(self):
         self.watch_list(_item("9101"), _item("9102"))
@@ -308,6 +336,27 @@ class SubscribeTests(Base):
         self.assertEqual(gp.without_extra(["9101", "9102"], DAY), ["9102"])
         self.assertEqual(gp.without_extra(["9101", "9102"], NEXT), ["9101", "9102"])
 
+    def test_dropped_from_the_list_is_still_only_ours(self):
+        """名單更新少了一檔：逐筆還訂著，四項精選還是不能去掃它。"""
+        import four_gate_signals as four
+
+        for i, items in enumerate(([_item("9101"), _item("9102")], [_item("9101")])):
+            self.watch_list(*items)
+            gp.subscribe(_at(8, 45 + 5 * i), self.service)
+        self.assertEqual((list(self.watch()), self.active), (["9101"], {"9101", "9102"}))
+        with patch.object(four, "list_tracked_stock_codes", return_value=["9101", "9102", "9105"]), patch.object(four, "evaluate_ticker", return_value=None) as evaluate:
+            four.collect_four_gate_signals(None, None, _at(10, 0))
+        self.assertEqual([c.args[2] for c in evaluate.call_args_list], ["9105"])
+
+    def test_opened_by_someone_after_we_subscribed_is_still_ours(self):
+        """分不出是誰要的：一樣算只因為這裡（寧可四項精選少看一檔，也不多花歷史流量）。先打開的才不算。"""
+        self.watch_list(_item("9101"), _item("9102"))
+        self.service.ensure_stock_subscriptions(["9102"])
+        gp.subscribe(_at(8, 45), self.service)
+        self.service.ensure_stock_subscriptions(["9101"])
+        gp.subscribe(_at(8, 50), self.service)
+        self.assertEqual(gp.without_extra(["9101", "9102"], DAY), ["9102"])
+
     def test_yesterdays_are_released_unless_someone_else_wants_them(self):
         self.watch_list(*(_item(c) for c in ("9101", "9102", "9103")))
         gp.subscribe(_at(8, 45), self.service)
@@ -359,7 +408,7 @@ class HistoryQuotaTests(Base):
     def setUp(self):
         super().setUp()
         self.watch_list(_item("9101"), _item("9102"))
-        self.e.mark_extra(DAY, {"9101"})
+        gp.mark_extra(DAY, {"9101"})
 
     def test_no_table_yet(self):
         with patch.object(database, "DATABASE_PATH", Path(self.temp_dir.name) / "empty.db"):
@@ -460,6 +509,33 @@ class EngineTests(Base):
         self.step(9, 2, 0, price=99.8, mid=[99.7, 99.9])
         self.assertEqual(self.rows()[("9101", "c")]["price"], 99.8)
 
+    def test_an_estimated_shared_price_needs_the_ask_to_fall_too(self):
+        """共用報價那份問的是證交所、這一盤沒成交：價格是委買委賣取中間的，跟位階那份一樣要賣的那一邊也跌過才算。"""
+        import mrl_daily_live
+
+        bar = {"date": DAY, "open": 103.0, "high": 103.5, "low": 101.5, "close": 101.9, "volume": 900.0, "prevClose": 100.0}
+        for at, mid, kinds in ((_at(9, 1), [101.4, 102.4], []), (_at(9, 2), [101.8, 101.9], ["a"])):
+            with patch("grail_radar._universe", return_value={}), patch("pick_list_preview.live_quotes", return_value={"9101": {**bar, "mid": mid}, "9102": bar}):
+                shared = mrl_daily_live._snapshot_quotes(["9101", "9102"], DAY)
+            self.assertEqual((shared["9101"]["mid"], "mid" in shared["9102"]), (mid, False))
+            self.e.on_shared_quotes(DAY, at, shared)
+            self.e.step(at)
+            self.assertEqual(([k for _, k in self.rows()], self.watch()["9101"]["price"]), (kinds, 101.9))
+
+    def test_an_estimated_price_turns_it_off_only_when_the_bid_is_back_too(self):
+        def on():
+            return {k: r["on"] for (_, k), r in self.rows().items()}
+
+        self.step(9, 1, 0, price=99.0)
+        self.step(9, 2, 0, price=99.5, mid=[99.0, 100.0])                               # 現價還在昨收下面，要賣的那一邊在昨收：不動
+        self.assertEqual(on(), {"a": 1, "c": 1})
+        self.step(9, 3, 0, price=100.2, mid=[100.0, 100.4])
+        self.assertEqual(on(), {"a": 1, "c": 0})
+        self.step(9, 4, 0, price=99.95, mid=[99.8, 100.1])                              # 關掉以後要再打開，也要要賣的那一邊跌過
+        self.assertEqual(on(), {"a": 1, "c": 0})
+        self.step(9, 5, 0, price=99.8, mid=[99.7, 99.9])
+        self.assertEqual(on(), {"a": 1, "c": 1})
+
     def test_an_older_quote_never_goes_back(self):
         self.step(9, 5, 0, price=99.0, volume=2000)
         self.step(9, 5, 5, price=103.0, volume=1999)
@@ -486,6 +562,21 @@ class EngineTests(Base):
         self.quotes["9104"] = _quote(101.0, volume=1100)
         self.e.step(_at(9, 6, 1))                                                       # 中間斷了 2 分鐘以上
         self.assertEqual(self.rows()[("9104", "a")]["late"], 1)
+
+    def test_not_late_when_the_open_was_only_hidden(self):
+        """只有共用報價的，第一次看到時現價剛好等於開盤價（分不出是不是頂替的）：之後開盤價有了，回頭看那時還不符合＝時間是真的。"""
+        self.watch_list(*(_item(c) for c in ("9101", "9102", "9103")))
+        for at, prices in ((_at(9, 3), (103.0, 103.0, 103.0)), (_at(9, 3, 30), (101.9, 102.9, 102.9)), (_at(9, 4), (99.0, 99.0, 102.9))):
+            opens = [103.0, 103.0 if prices[1] == 103.0 else 110.0, 103.0]                # 9102 真的開盤價是 110：第一次看到時早就跌過了
+            self.e.on_shared_quotes(DAY, at, {c: {"price": p, "open": o, "ref": 100.0, "volume": at.minute * 60 + at.second} for c, p, o in zip(("9101", "9102", "9103"), prices, opens)})
+            self.e.step(at)
+        self.assertEqual({k: (r["time"], r["late"]) for k, r in self.rows().items()},
+                         {("9101", "a"): ("09:03:30", 0), ("9101", "c"): ("09:04:00", 0), ("9102", "a"): ("09:03:30", 1), ("9102", "c"): ("09:04:00", 0)})
+
+    def test_a_reference_price_seen_once_is_remembered(self):
+        self.step(9, 5, 0, price=101.0)
+        self.step(9, 5, 5, price=99.0, ref=None, volume=1100)
+        self.assertEqual((self.watch()["9101"]["chg"], self.rows()[("9101", "c")]["time"]), (-1.0, "09:05:05"))
 
     def test_restart_reads_the_day_back(self):
         self.active = {"9101"}
@@ -537,7 +628,7 @@ class EngineTests(Base):
 
 
 class ForceTests(Base):
-    """大單累計：即時的蓋過落盤的、09:00 起、沒有逐筆是 null。"""
+    """大單累計：即時的加落盤的（同一分鐘取比較多的）、09:00 起、沒有逐筆是 null。"""
 
     def setUp(self):
         super().setUp()
@@ -573,15 +664,38 @@ class ForceTests(Base):
         self.e.step(_at(9, 0, 30))
         self.assertEqual(self.sold(), (0, 0))
 
-    def test_live_wins_over_saved_for_the_same_minute(self):
+    def test_the_same_minute_counts_once_and_takes_the_bigger_one(self):
         self._save(_bar(9, 0, 100, 10), _bar(9, 1, 50, 5))
         self.bars["9101"] = [_bar(9, 1, 80, 8)]
         self.e.step(_at(9, 1, 30))
         self.assertEqual(self.sold(), (180, 18))
-        self._save(_bar(9, 1, 200, 20), _bar(9, 2, 7), _bar(9, 3, 500))
+        self._save(_bar(9, 1, 70, 9), _bar(9, 2, 7))
         self.bars["9101"] = [_bar(9, 3, 9)]
-        self.e.step(_at(9, 3, 35))                                                      # 之後每分鐘再看一次落盤的：沒有即時的那一分鐘才用
-        self.assertEqual(self.sold(), (196, 18))
+        self.e.step(_at(9, 3, 35))                                                      # 之後每分鐘再看一次落盤的
+        self.assertEqual(self.sold(), (196, 19))
+
+    def test_restart_in_the_middle_of_a_minute(self):
+        """重新啟動那一分鐘：即時的只收到後半段，落盤的（舊的那台存的）比較多。"""
+        self._save(_bar(9, 19, 100), _bar(9, 20, 400))
+        self.bars["9101"] = [_bar(9, 20, 20)]
+        self.e.step(_at(9, 20, 50))
+        self.assertEqual((self.sold(), list(self.rows())), ((500, 0), [("9101", "b")]))
+
+    def test_the_total_never_goes_down(self):
+        """重新啟動後落盤的讀回來比較少（重新啟動那一分鐘被新的那台蓋掉了）：用記下的。"""
+        self.bars["9101"] = [_bar(9, 0, 300, 40)]
+        self.e.step(_at(9, 0, 30))
+        self.restart()
+        self.bars["9101"] = [_bar(9, 0, 20, 50)]
+        self.e.step(_at(9, 0, 50))
+        self.assertEqual(self.sold(), (300, 50))
+
+    def test_saved_bars_count_before_we_subscribe_again(self):
+        """重新啟動後還沒訂回來的那一小段：落盤的先算。"""
+        self._save(_bar(9, 0, 500, 60))
+        self.active = set()
+        self.e.step(_at(9, 5))
+        self.assertEqual((self.sold(), self.watch()["9101"]["live"], list(self.rows())), ((500, 60), 0, [("9101", "b")]))
 
     def test_yesterdays_bars_and_the_closing_match_do_not_count(self):
         self.bars["9101"] = [_bar(13, 29, 900, day=3), _bar(9, 0, 5), _bar(13, 30, 700)]
@@ -637,7 +751,7 @@ class CloseTests(Base):
         self.assertEqual({k: r["on"] for k, r in self.rows(now=_at(14, 0)).items()}, {("9101", "a"): 1, ("9101", "c"): 0})
         w = self.watch(now=_at(14, 0))
         self.assertEqual((w["9101"]["price"], w["9102"]["price"], w["9102"]["chg"]), (101.0, 98.0, -2.0))
-        self.assertFalse(self.out(now=_at(14, 0))["live"])
+        self.assertEqual((self.out(now=_at(14, 0))["live"], self.out(now=_at(14, 0))["asOf"]), (False, "13:35:00"))
         self.restart()
         self.assertEqual(self.rows(now=_at(14, 0))[("9101", "c")]["on"], 0)
 
@@ -674,10 +788,11 @@ class LoopTests(Base):
         self.watch_list(_item("9101"))
         self.quotes["9101"] = _quote(99.0)
         self.e.step(_at(9, 5))
+        gp.mark_extra(DAY, ["9101"])
         self.assertEqual(gp.prune(date(2027, 1, 4) + timedelta(days=45)), 0)
         self.assertEqual(gp.prune(date(2027, 1, 4) + timedelta(days=46)), 2)
         with get_connection() as connection:
-            self.assertEqual([connection.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in ("gap_pops", "gap_pop_watch", "gap_pop_days")], [0, 0, 0])
+            self.assertEqual([connection.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in ("gap_pops", "gap_pop_watch", "gap_pop_days", "gap_pop_extra")], [0, 0, 0, 0])
 
     def test_switch_off(self):
         self.watch_list(_item("9101"))
@@ -693,6 +808,11 @@ class LoopTests(Base):
             self.assertEqual(sorted(c.kwargs["name"] for c in thread.call_args_list), ["gap-pops", "gap-pops-list"])
         self.assertIn(self.e.on_shared_quotes, mrl_daily_live._quote_listeners)
         mrl_daily_live.remove_quote_listener(self.e.on_shared_quotes)
+
+    def test_started_with_the_other_collectors(self):
+        import persistent_app
+
+        self.assertRegex(inspect.getsource(persistent_app._persistent_lifespan), r"(?m)^ +start_gap_pops_collector\(\)")
 
     def test_default_quotes_are_formal_trades_or_the_exchange(self):
         with (patch.object(band_board, "_refresh_market") as refresh, patch("turnover_rank._live_memo", {"date": DAY, "quotes": {"9101": {"close": 99.0, "volume": 10, "prevClose": 100.0, "open": 103.0}}}),
