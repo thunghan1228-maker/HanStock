@@ -135,6 +135,23 @@ class SharedQuoteTests(Base):
         self.e.step(_at(10, 0))
         self.assertEqual(len(self.rows()), 1)
 
+    def test_older_board_quote_does_not_take_the_values_back(self):
+        """最小阻力線 13:31 停：之後退回位階那份，證交所的還停在比較早的時候 → 記下的不動，等官方日K。"""
+        self.stocks["9101"] = _q(vol=900, oc=1.0, close=101.0, chg=2.0, src="m")
+        self._shared(_at(13, 30, 50))
+        for t in (_at(13, 30, 55), _at(13, 32, 25), _at(13, 35, 5)):
+            pp.tick(t)
+            r = self.one("9101", "f")
+            self.assertEqual((r["on"], r["now"], r["vol"], r["turn"]), (1, 105.0, 1200, 12.0), t)
+        self.restart()
+        pp._loop_state["checked"] = None
+        pp.tick(_at(13, 40, 5))                                                         # 重新啟動讀回來的也一樣
+        self.assertEqual((self.one("9101", "f")["on"], self.one("9101", "f")["vol"]), (1, 1200))
+        self.stocks["9101"] = _q(vol=1190, oc=1.0, close=101.0, chg=2.0, src="k")       # 官方日K的量少一點：照官方的
+        pp.tick(_at(14, 30))
+        r = self.one("9101", "f")
+        self.assertEqual((r["on"], r["now"], r["vol"]), (0, 101.0, 1190))
+
     def test_no_reference_price_keeps_the_change(self):
         r = pp.fresher(_q(vol=900), {"price": 105.0, "volume": 1200, "open": 100.0, "ref": None})
         self.assertEqual((r["chg"], r["oc"]), (3.0, 5.0))
@@ -171,7 +188,7 @@ class RoundTests(Base):
         self.assertEqual([(r["code"], r["kind"]) for r in self.rows()], [("9102", "h"), ("9101", "f")])
 
     def test_late_only_when_nobody_was_looking(self):
-        self.stocks["9101"] = _q()
+        self.stocks.update({"9101": _q(), "9102": _q(vol=900), "9103": _q(vol=900)})
         self.e.step(_at(9, 1, 59))
         self.assertEqual(self.one("9101", "f")["late"], 0)
         self.stocks["9102"] = _q()
@@ -182,11 +199,42 @@ class RoundTests(Base):
         self.assertEqual(self.one("9103", "f")["late"], 1)
 
     def test_starting_late_marks_the_first_round(self):
-        self.stocks["9101"] = _q()
+        self.stocks.update({"9101": _q(), "9102": _q(vol=900)})
         self.e.step(_at(9, 45))
         self.stocks["9102"] = _q()
         self.e.step(_at(9, 45, 10))
         self.assertEqual((self.one("9101", "f")["late"], self.one("9102", "f")["late"]), (1, 0))
+
+    def test_a_stock_whose_quote_comes_a_round_later_is_still_late(self):
+        """重新啟動：第一輪只有訂逐筆的有報價，證交所那份晚一兩輪才到——一看到就已經符合的，真正的時間更早。"""
+        self.stocks["9101"] = _q(vol=900)
+        self.e.step(_at(10, 0, 40))
+        self.stocks["9102"] = _q()
+        self.e.step(_at(10, 1, 0))
+        self.assertEqual((self.one("9102", "f")["time"], self.one("9102", "f")["late"]), ("10:01:00", 1))
+        self.stocks["9101"] = _q()                                                      # 一直看著的那一檔不算
+        self.e.step(_at(10, 1, 10))
+        self.assertEqual(self.one("9101", "f")["late"], 0)
+
+    def test_not_knowing_is_not_the_same_as_dropping_out(self):
+        self.stocks["9101"] = _q()
+        self.e.step(_at(9, 0, 5))
+        self.stocks["9101"] = _q(oc=None)                                               # 這一輪沒有開盤價
+        self.e.step(_at(9, 0, 15))
+        self.assertEqual(self.one("9101", "f")["on"], 1)
+        self.restart()
+        self.stocks = {"9102": _q(vol=900)}
+        self.e.step(_at(10, 0))
+        self.stocks.update({"9101": _q(close=105.0), "9103": _q()})
+        with patch.object(self.e, "_shares", side_effect=RuntimeError("locked")), self.assertLogs(pp.logger, "WARNING"):
+            self.e.step(_at(10, 0, 10))                                                 # 第二批的發行股數讀不到
+        self.assertEqual((self.one("9101", "f")["on"], self.one("9101", "f")["now"], self.one("9103", "f")), (1, 105.0, None))
+        for m in range(1, 6):
+            self.e.step(_at(10, m, 10))
+        self.assertEqual((self.one("9103", "f")["time"], self.one("9103", "f")["late"]), ("10:05:10", 1))
+        self.stocks["9101"] = _q(oc=1.0)
+        self.e.step(_at(10, 5, 20))
+        self.assertEqual(self.one("9101", "f")["on"], 0)
 
     def test_restart_reads_the_day_back(self):
         self.stocks["9101"] = _q(close=103.0)

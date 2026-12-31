@@ -4,7 +4,7 @@
   - f＝資金關注焦點、h＝大量換手高危：規則跟網頁 bndDefs 那兩條一模一樣（改門檻要兩邊一起改），見 judge()。
   - u＝紅線・首次天燈（flip_live 的 firstUp）、v＝紅線・長線翻多（flipUp）：今天盤中出現過的，加同一個「量夠不夠」；ETF 不列（band_board 沒有的代號就不列）。
   - 同一檔同一種一天一筆：第一次符合的時間、那時的價不再變；掉出去的留著、on＝0，回來又是 1。
-  - late＝1：開始看的那一輪（重新啟動、或中間斷了一段）就已經符合，真正的時間更早。
+  - late＝1：這一檔第一次看得到（重新啟動、證交所報價晚到、中間斷了一段）就已經符合，真正的時間更早。
 盤中（09:00～13:35）每 10 秒一輪；之後到 17:30 每 5 分鐘用官方日K把當天的列再對一次（只改 on 和最後的值，不再新增）；其他時間什麼都不做。
 
 資料只用手上有的：band_board（位階那份：盤中的價、量、前一天的量和漲跌）、fundamentals_daily 的發行股數（每個代號一天讀一次）、flip_live 存的紅線；
@@ -131,7 +131,7 @@ class PopEngine:
         self._rows: dict[tuple[str, str], dict[str, Any]] = {}
         self._waiting: set[tuple[str, str]] = set()        # 紅線已經出現、量還不夠的：量夠的那一刻才算第一次
         self._dirty: set[tuple[str, str]] = set()          # 新的、on 變了、還沒存的
-        self._judged: datetime | None = None               # 上一次比 f、h／看紅線是什麼時候（判斷 late）
+        self._judged: dict[str, datetime] = {}             # 每一檔上一次比 f、h、上一次看紅線是什麼時候（判斷 late）：剛啟動時只有訂逐筆的有報價，其他的晚一兩輪才到
         self._looked: datetime | None = None
         self._saved_at: datetime | None = None
         self._lots: dict[str, int] = {}
@@ -180,7 +180,8 @@ class PopEngine:
             self._rows = {(r["code"], r["kind"]): r for r in rows}
             self._waiting.clear()
             self._dirty.clear()
-            self._judged = self._looked = self._saved_at = None
+            self._judged.clear()
+            self._looked = self._saved_at = None
 
     # ---------------------------------------------------------------- 一輪
 
@@ -196,12 +197,16 @@ class PopEngine:
             return None
         self.load(day)
         ix, shared = {f: i for i, f in enumerate(board["fields"])}, {} if closing else self._shared_now(day, now)
-        cols = [(f, ix[f]) for f in ("name", "close", "chg", "vol", "av", "oc", "vol1", "chg1")]
+        cols = [(f, ix[f]) for f in ("name", "close", "chg", "vol", "av", "oc", "vol1", "chg1", "src")]
         quotes = {}
         for a in board["rows"]:
             r = {f: a[i] for f, i in cols}
             if r["close"] and r["close"] > 0 and r["vol"] and r["vol"] > 0:
                 quotes[a[0]] = fresher(r, shared.get(a[0]))
+        for (code, _kind), r in self._rows.items():        # 共用報價停了（13:31 以後）會退回位階那份，證交所的可能舊很多：當天的量不會變少，比記下的少＝舊的，這一輪不看（官方日K照用）
+            q = quotes.get(code)
+            if q and q["src"] != "k" and q["vol"] < (r["vol"] or 0):
+                del quotes[code]
         session = bool(board.get("session"))
         lots = self._lots_of_day(day, now, sorted(quotes))
         hits = {(code, k) for code, r in quotes.items() if (k := judge(r, lots.get(code, 0), session))} if lots else set()
@@ -229,15 +234,14 @@ class PopEngine:
         clock = now.strftime("%H:%M:%S")
         self.since, self.as_of = self.since or clock, clock
         before = len(self._rows)
-        if lots:
-            late = self._late(now, self._judged)
-            self._judged = now
-            for key, r in self._rows.items():
-                if key[1] in "fh" and key[0] in quotes:
-                    self._turn(key, r, key in hits)
-            if not closing:
-                for key in hits - self._rows.keys():
-                    self._add(key, clock, late, quotes[key[0]]["close"], True)
+        able = {code for code, r in quotes.items() if code in lots and r["oc"] is not None}     # 這一輪比得出來的；缺發行股數、開盤價＝不知道，不是不符合
+        for key, r in self._rows.items():
+            if key[1] in "fh" and key[0] in able:
+                self._turn(key, r, key in hits)
+        if not closing:
+            for key in hits - self._rows.keys():
+                self._add(key, clock, self._late(now, self._judged.get(key[0])), quotes[key[0]]["close"], True)
+        self._judged.update(dict.fromkeys(able, now))
         if flips is not None:
             late = self._late(now, self._looked)
             self._looked = now
