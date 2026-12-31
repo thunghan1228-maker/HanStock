@@ -191,6 +191,9 @@ async def _persistent_lifespan(fastapi_app):
             from tick_runs import start_tick_runs_collector
 
             start_tick_runs_collector()  # 連次連量、買賣盤竭盡：用本來就訂著的逐筆算，存起來之後算勝率（2026-12-24 使用者）
+            from pick_pops import start_pick_pops_collector
+
+            start_pick_pops_collector()  # 盤中選股跳窗：焦點、高危、兩種紅線今天幾點第一次符合，只用手上有的報價，不問永豐（2026-12-31 使用者）
             from stock_futures_board import start_stock_futures_close_grabber
 
             start_stock_futures_close_grabber()  # 股期看板：收盤後、夜盤前自己抓幾次，記下 13:45 白天盤收盤那筆（2026-12-09）
@@ -886,6 +889,15 @@ def get_pick_conds_status() -> dict[str, Any]:
     from pick_conds import status
 
     return {"status": "ok", **status()}
+
+
+@app.get("/api/hub/pick-pops")
+def get_pick_pops(date: str | None = Query(None)) -> dict[str, Any]:
+    """盤中選股跳窗（2026-12-31 使用者；pick_pops.py）：資金關注焦點、大量換手高危、紅線・首次天燈、紅線・長線翻多今天幾點第一次符合、現在還符不符合。
+    不給 date＝今天有資料就今天，不然最近有資料的一天。只讀記下來的，不問永豐。"""
+    from pick_pops import payload
+
+    return payload(date=_day_param(date))
 
 
 @app.get("/api/hub/tick-runs")
