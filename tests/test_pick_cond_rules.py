@@ -1199,6 +1199,10 @@ class NeedTests(unittest.TestCase):
             self.assertIsNone(mark(key, bars[:need - 1]) if need > 1 else None, key)
             self.assertIsNotNone(mark(key, bars[:need]), key)
 
+    def test_only_support_turn_is_daily_only(self):
+        """週線、月線也要有的規則靠名稱開頭認。2026-12-31 出過事：dual20 沒有底線，被當成只有日線有，月線的雙助漲共振一直沒有資料。"""
+        self.assertEqual([key for key, _, _ in RULES if not rules.on_long_tf(key)], ["sup_turn"])
+
     def test_every_key_was_seen_on_both_sides(self):
         """上面每一條都要有多方、空方、都不成立的例子（跑整個檔案才查）。"""
         if len(SEEN) < len(RULES) * 0.9:
