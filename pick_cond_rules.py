@@ -559,7 +559,7 @@ Rule = Callable[[Series, int], int]
 RULES: list[tuple[str, int, Rule]] = []        # (名字, 至少要幾根, 怎麼算)
 TECH_PREFIXES = ("ma_", "bias", "k_", "k3_", "tw_", "hi", "near240", "up3", "up5", "limit", "kd_", "rsi_", "macd_", "dmi_", "bb_", "bl", "yb_", "yy_", "fish_", "gate_", "fox",
                  "cloud2_", "conv_", "lamp", "purple", "stair4_", "quad", "pw_",
-                 "v_", "near20_", "near_top", "up2", "up4", "dual_", "god5_")
+                 "v_", "near20_", "near_top", "up2", "up4", "dual", "god5_")
 
 
 def rule(key: str, need: int) -> Callable[[Rule], Rule]:
