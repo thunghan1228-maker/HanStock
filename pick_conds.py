@@ -312,7 +312,7 @@ def build_day(days: Sequence[str], *, codes: Sequence[str] | None = None, pause:
                 "SELECT DISTINCT stock_code FROM bars_1d WHERE bar_time >= ? AND bar_time < ?", (recent[-1], until))]
     codes = sorted({c for c in codes if (etf_list.is_etf if etf else lamp4._is_stock)(c)})
     events = flip_live._load_events(codes)
-    older = _Older(codes) if older_bars.ready() else None
+    older = _Older(codes) if older_bars.usable() else None
     bases = day_base.load(recent[-1], recent[0])
     names = flip_live._names()
     dr = {c for c in codes if c.startswith("91") and str(names(c) or "").strip().endswith("-DR")}
@@ -600,7 +600,7 @@ def status() -> dict[str, Any]:
     for day, part, built_at, size in rows:
         days.setdefault(str(day), {})[str(part)] = {"builtAt": built_at, "kb": round(size / 1024, 1)}
     latest = payload() if enabled() else _empty("off", None, "d")
-    return {"enabled": enabled(), "running": _started, "rulesVersion": RULES_VERSION, "older": older_bars.ready(), "days": days,
+    return {"enabled": enabled(), "running": _started, "rulesVersion": RULES_VERSION, "older": older_bars.usable(), "days": days,
             "latest": {k: latest[k] for k in ("status", "date", "complete", "sig", "asOf")} | {
                 "codes": len(latest["codes"]), "conds": len(latest["conds"]), "none": latest["none"]},
             **_state, "hedge": chips_daily.collector_status()["hedge"], "sbl": sbl_balance.collector_status()}

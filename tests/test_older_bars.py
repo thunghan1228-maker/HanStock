@@ -174,7 +174,7 @@ class Sources:
         if name in self.no_files:
             raise HTTPError(url, 404, "Not Found", None, None)  # type: ignore[arg-type]
         if name == "quotes/index.json":
-            return json.dumps({"months": {ym: {"days": sum(d[:7] == ym for d in DAYS), "last": max(d for d in DAYS if d[:7] == ym)} for ym in months}}).encode()
+            return json.dumps({"months": {ym: {"days": sum(d[:7] == ym and d not in self.false_closed for d in DAYS), "last": max(d for d in DAYS if d[:7] == ym)} for ym in months}}).encode()
         if name.startswith("quotes/"):
             ym = name[7:14]
             days = {d: [[c, "編的", *r[1:5], r[6], r[5]] for c, r in BY_DAY[d].items() if STOCKS[c][0] == "OTC"] for d in DAYS if d[:7] == ym and d not in self.false_closed}
@@ -330,6 +330,52 @@ class WholeRunTests(Case):
         self.assertEqual([d for d in self.src.asked if d in DAYS], DAYS[at + 10:at + 30])
         self.check_series()
 
+    def test_a_gap_is_never_listed(self) -> None:
+        """抄的那一段用完了（關掉太久）：補好以前，週線、月線照舊只用 bars_1d 的，不可以拿中間缺一段的去算。"""
+        self.recent()
+        cut = DAYS[DAYS.index(SEAM) + 100]
+        with patch.object(ob, "HANDOVER_DAYS", 10), patch.object(ob, "HANDOVER_LOW", 5):
+            self.build()
+            with get_connection() as c:
+                c.execute("DELETE FROM bars_1d WHERE bar_time < ?", (cut,))
+            alone = pc.build_day([DAY], pause=0)[DAY]                                            # 沒有更早的日K 時的結果
+            with get_connection() as c:
+                c.executemany("INSERT OR IGNORE INTO bars_1d (stock_code, bar_time, open, high, low, close, volume) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                              [(k, r[0] + "T00:00:00+00:00", *r[1:5], (r[5] + 500) // 1000) for k, rows in WORLD.items() for r in rows if r[0] >= SEAM])
+            self.assertEqual(self.round(), "done")
+            self.assertTrue(ob.version())
+            self.assertGreater(pc.build_day([DAY], pause=0)[DAY]["m"]["conds"].keys(), alone["m"]["conds"].keys())
+            with get_connection() as c:
+                c.execute("DELETE FROM bars_1d WHERE bar_time < ?", (cut,))
+            self.assertEqual(ob.version(), "")
+            self.assertEqual(pc.build_day([DAY], pause=0)[DAY], alone)
+            self.src.asked.clear()
+            self.assertEqual(self.round(), "done")                                               # 缺口比接縫晚好幾個月，一樣補得回來
+        self.assertEqual([d for d in self.src.asked if d in DAYS], DAYS[DAYS.index(SEAM) + 10:DAYS.index(cut)])
+        self.assertTrue(ob.version())
+        self.check_series()
+
+    def test_the_mirror_comes_months_later(self) -> None:
+        """鏡像很晚才回補：那時候 bars_1d 開頭已經刪掉好幾個月，刪掉的那一段兩個市場都要補到。"""
+        self.recent()
+        self.src.lost_months = {"2021-05"}
+        self.assertEqual(self.round(), "waiting")
+        with get_connection() as c:
+            c.execute("DELETE FROM bars_1d WHERE bar_time < ?", (DAYS[DAYS.index(SEAM) + 70],))
+        self.src.lost_months = set()
+        self.assertEqual(self.round(), "done")
+        self.assertEqual(ob.status()["otc"]["left"], 0)
+        self.check_series()
+
+    def test_switched_off(self) -> None:
+        """HANSTOCK_OLDER_BARS_ENABLED=false：收齊了也不用，名單回到只用 bars_1d 的樣子。"""
+        self.recent()
+        alone = pc.build_day([DAY], pause=0)[DAY]
+        self.assertEqual(self.round(), "done")
+        with patch.dict("os.environ", {"HANSTOCK_OLDER_BARS_ENABLED": "false"}):
+            self.assertEqual((ob.version(), pc.build_day([DAY], pause=0)[DAY]), ("", alone))
+        self.assertTrue(ob.version())
+
 
 class PolitenessTests(Case):
     def test_only_outside_the_session(self) -> None:
@@ -403,6 +449,22 @@ class PolitenessTests(Case):
         self.src.false_closed = set()
         self.assertEqual((self.round(), ob.ready()["doubts"], self.src.asked.count("2021-03-02")), ("done", [], 1))
         self.check_series()
+
+    def test_a_doubt_is_settled_when_the_mirror_is_mended_later(self) -> None:
+        """鏡像一直記成休市：問三次先收（列在 doubts）；之後鏡像補好了，自己再讀那一天、名單換新的版本，不用動資料庫。"""
+        self.recent()
+        self.src.false_closed = {"2021-03-02"}
+        self.assertEqual([self.round() for _ in range(3)], ["waiting", "waiting", "done"])
+        first, asked = ob.ready(), len(self.src.files)
+        self.assertEqual(first["doubts"], ["2021-03-02"])
+        self.assertEqual((self.round(), self.src.files[asked:]), ("done", ["quotes/index.json"]))   # 鏡像沒有變：只看一眼目錄
+        self.assertEqual(ob.ready(), first)
+        self.src.false_closed = set()
+        self.assertEqual((self.round(), ob.ready()["doubts"], self.src.asked.count("2021-03-02")), ("done", [], 1))
+        self.assertNotEqual(ob.version(), first["version"])
+        self.check_series()
+        asked = len(self.src.files)
+        self.assertEqual((self.round(), len(self.src.files)), ("done", asked))                   # 沒有對不上的日子了：不再連外
 
     def test_too_many_doubts(self) -> None:
         self.recent()

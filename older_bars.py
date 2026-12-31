@@ -11,6 +11,7 @@ bars_1d 不加長：很多功能是「有幾根讀幾根」，加長會讓它們
   - 上市：證交所每日行情，跟 bars_history 同一支，一天一個請求、隔 4 秒，約 700 天。從 START 抓到 bars_1d 第一天的前一天。
   - 上櫃：tw-groups data 分支的鏡像 tpex/quotes/YYYY-MM.json.gz。沒有的月份要手動跑一次 tpex-quotes.yml（months＝2021-01:2023-09）。
   - 休市日兩邊對：一邊沒資料、另一邊有開盤＝沒資料那邊那次沒回好，再問（最多 3 次）；還是不一樣就列在 doubts，超過 MAX_DOUBT 天就不算收齊。
+    收齊以後，鏡像那幾個月要是又補過，會自己再讀那幾天、重新整理一次。
   - 事件：證交所減資、變更面額、ETF 分割一年一份，除權息一個月一份；櫃買減資、除權息一年一份（鏡像）；上櫃變更面額看漲跌反推；
     最後看日K推測停止買賣後整數倍的跳空（ETF 分割）。規則全部用 price_adjust、dividend_adjust 那幾支，跟 bars_1d 同一套。
 
@@ -18,6 +19,7 @@ bars_1d 不加長：很多功能是「有幾根讀幾根」，加長會讓它們
   - bars_1d 的第一天常常在一週、一個月的中間（2023-10-04 是星期三）：前面的 10/02、10/03 由這裡補，那一週、那個月才完整。
   - 同一檔同一天兩邊都有＝用 bars_1d 的，不會算兩次。
   - bars_1d 只留 800 個交易日，舊的會一天一天刪掉：這裡先從 bars_1d 多抄 HANDOVER_DAYS 天放著，快用完再抄一段（不用連外），中間不會斷。
+    真的斷了（關掉太久、一直失敗）：usable() 回 None，名單照舊只用 bars_1d，缺的那一段回去問來源，補好才再用。
   - 還原：整段（更早的＋bars_1d 的）用同一份事件從頭乘一次，價格在接縫是連的。
 
 什麼時候跑：開機 30 分鐘後開始；交易日只有 18:00～隔天 07:30 抓，不開盤的日子整天都可以；bars_history 在跑的時候等它（同一個網站不要兩邊一起問）。
@@ -73,7 +75,7 @@ _lock = threading.Lock()
 _run_lock = threading.Lock()
 _ready_schema: str | None = None
 _state: dict[str, Any] = {"running": False, "stage": None, "note": None, "lastRunAt": None, "lastResult": None, "lastError": None, "nextRunAt": None,
-                          "failures": 0, "otcMissing": []}
+                          "failures": 0, "otcMissing": [], "first": None}
 _mirror_seen: tuple[str, list[str]] = ("", [])      # 上次讀完還缺日子的那份鏡像（月份清單, 缺哪幾天）：鏡像沒有變就不用整批重讀
 
 
@@ -183,9 +185,21 @@ def ready() -> dict[str, Any] | None:
     return out if out and out.get("format") == FORMAT and out.get("start") == START.isoformat() else None
 
 
+def usable() -> dict[str, Any] | None:
+    """條件名單可不可以用：收齊了、開關開著、跟 bars_1d 接得起來。抄過來的那一段用完了還沒再抄（關掉太久），中間會缺一段：
+    寧可照舊只用 bars_1d，不拿缺一段的去算；補好以後自己恢復。"""
+    done = ready() if enabled() else None
+    if done:
+        with get_connection() as connection:
+            first = _bar_day(connection, "0000")
+        if first is None or first > done["until"]:
+            return None
+    return done
+
+
 def version() -> str:
-    """條件名單的版本要接這個：還沒收齊＝空的；收齊、重抓過會變。從 bars_1d 抄過來的不影響（內容一樣，只是換地方放）。"""
-    done = ready()
+    """條件名單的版本要接這個：還不能用＝空的；收齊、重抓過會變。從 bars_1d 抄過來的不影響（內容一樣，只是換地方放）。"""
+    done = usable()
     return done["version"] if done else ""
 
 
@@ -337,13 +351,32 @@ def _months(first: date, last: date) -> list[str]:
     return [f"{a:%Y-%m}" for a, _b in dividend_adjust.month_ranges(first, last)]
 
 
-def _collect_otc(todo: Sequence[str], seam: str, raw: Callable[[str], bytes]) -> list[str]:
-    """上櫃：從鏡像一個月一份讀，補 todo 那幾天；順便從頭到接縫的下個月用漲跌反推變更面額。回鏡像還沒有的月份、日子（空的＝都有）。
+def _mirror_months(first: str, raw: Callable[[str], bytes]) -> tuple[list[str], dict[str, Any]]:
+    """(要讀的月份：從頭到 bars_1d 第一天的下個月, 鏡像目錄裡每個月有幾天)。"""
+    listed = json.loads(bars_history._mirror_get("quotes/index.json", volatile=True, raw=raw).decode("utf-8")).get("months") or {}
+    return _months(START, _after(first)), listed
+
+
+def _after(first: str) -> date:
+    return (date.fromisoformat(first).replace(day=1) + timedelta(days=32)).replace(day=28)
+
+
+def _mended(first: str, raw: Callable[[str], bytes]) -> bool:
+    """收齊以後還有對不起來的日子（doubts）：鏡像那幾個月後來有沒有補過。只看一眼目錄；連不到＝沒有。"""
+    try:
+        months, listed = _mirror_months(first, raw)
+    except Exception:  # noqa: BLE001
+        logger.warning("更早的日K：鏡像目錄讀不到", exc_info=True)
+        return False
+    return {ym: (listed.get(ym) or {}).get("days") for ym in months} != _get("mirror")
+
+
+def _collect_otc(todo: Sequence[str], first: str, raw: Callable[[str], bytes]) -> list[str]:
+    """上櫃：從鏡像一個月一份讀，補 todo 那幾天；順便從頭到 bars_1d 第一天（first）的下個月用漲跌反推變更面額。回鏡像還沒有的月份、日子（空的＝都有）。
     每次都從 START 開始讀（要接著前一次成交的收盤），少了哪個月就先不做，等鏡像補好。"""
     global _mirror_seen
-    after = (date.fromisoformat(seam).replace(day=1) + timedelta(days=32)).replace(day=28)
-    months = _months(START, after)
-    listed = json.loads(bars_history._mirror_get("quotes/index.json", volatile=True, raw=raw).decode("utf-8")).get("months") or {}
+    after = _after(first)
+    months, listed = _mirror_months(first, raw)
     missing = [ym for ym in months if ym not in listed]
     if missing:
         return missing
@@ -368,11 +401,13 @@ def _collect_otc(todo: Sequence[str], seam: str, raw: Callable[[str], bytes]) ->
             events.extend(price_adjust.quote_ref_events(iso, rows, before, trading[-5:][::-1]))
             trading.append(iso)
             for row in rows:
-                before[str(row[0])] = (iso, float(row[5]))
+                before[str(row[0]).strip().upper()] = (iso, float(row[5]))
             if iso in wanted:
                 _save_day(iso, "OTC", [(str(r[0]).strip().upper(), *map(float, r[2:6]), shares_to_lots(r[7])) for r in rows])
         time.sleep(0.05)
     _save_events("adjust", events)
+    with get_connection() as connection:
+        _put(connection, "mirror", {ym: listed[ym].get("days") for ym in months})
     _mirror_seen = (look, missing) if missing else ("", [])
     return missing
 
@@ -584,8 +619,12 @@ def _round(pace: _Pace, tse: Callable[[date], list[dict[str, Any]]], table: Call
         seam = first
         with get_connection() as connection:
             _put(connection, "seam", seam)
-    left = plan(_have(), first)
+    _state["first"] = first
+    have = _have()
+    left = plan(have, first)
     done = ready()
+    if done and left["doubts"] and not left["otc"] and _mended(max(seam, first), raw):
+        left["otc"] = [day for day in left["doubts"] if not have[day, "OTC"][0]]              # 鏡像後來補過：記成休市的那幾天再讀一次
     if done and not left["tse"] and not left["otc"]:
         if _margin(first, done["until"]) < HANDOVER_LOW:
             _state["stage"] = "handover"
@@ -597,7 +636,7 @@ def _round(pace: _Pace, tse: Callable[[date], list[dict[str, Any]]], table: Call
         _state["stage"] = "otc"
         pace.wait_turn()
         try:
-            waiting = _collect_otc(left["otc"], seam, raw)
+            waiting = _collect_otc(left["otc"], max(seam, first), raw)                 # 鏡像很晚才補好的話，bars_1d 開頭可能已經刪掉好幾個月
         except Exception as error:  # noqa: BLE001 - 鏡像連不到：上市照樣補
             waiting = left["otc"]
             _state["lastError"] = f"上櫃鏡像：{type(error).__name__}: {error}"[:300]
@@ -608,7 +647,7 @@ def _round(pace: _Pace, tse: Callable[[date], list[dict[str, Any]]], table: Call
     waiting = [*waiting, *_collect_events(seam, pace, table, raw)]
     left = plan(_have(), first)
     if waiting or left["tse"] or left["otc"] or len(left["doubts"]) > MAX_DOUBT:
-        _state["note"] = "還缺：" + "、".join([*waiting, *left["tse"], *left["doubts"]][:8])
+        _state["note"] = "還缺：" + "、".join([*dict.fromkeys([*waiting, *left["tse"], *left["otc"], *left["doubts"]])][:8])
         return "waiting"
     _state.update(stage="pack", note="整理成一檔一列")
     _publish(first, left["doubts"], sleep, infer=True)
@@ -625,7 +664,7 @@ def status() -> dict[str, Any]:
         days = {d: n for (d, m), (n, _t) in have.items() if m == market}
         out[market.lower()] = {"days": sum(1 for n in days.values() if n), "closed": sum(1 for n in days.values() if not n), "last": max(days, default=None)}
     if seam:
-        left = plan(have, seam)
+        left = plan(have, max(seam, _state["first"] or seam))
         for market in ("tse", "otc"):
             out[market]["left"] = len(left[market])
         jobs = [name for name, *_rest in _event_jobs(seam)]
