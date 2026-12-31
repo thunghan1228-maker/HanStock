@@ -868,6 +868,15 @@ def get_etf_list(date: str | None = Query(None)) -> dict[str, Any]:
     return payload(_day_param(date))
 
 
+@app.get("/api/hub/pick-extra")
+def get_pick_extra(date: str | None = Query(None)) -> dict[str, Any]:
+    """選股頁「當沖率百大」「注意股」（2026-12-31；pick_extra.py）：全市場當沖率、當天公布的注意股和第幾款（還沒公布的市場用前一次）。
+    date（YYYY-MM-DD）＝那一天（含）以前最近的一次。只讀資料庫，不連外。"""
+    from pick_extra import payload
+
+    return payload(_day_param(date))
+
+
 @app.get("/api/hub/pick-conds/status")
 def get_pick_conds_status() -> dict[str, Any]:
     """選股頁條件分頁：算好哪幾天、哪幾條算不出來和原因、自營商避險和借券賣出餘額各收到哪幾天、最後一次抓的結果。"""

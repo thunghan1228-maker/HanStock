@@ -17,9 +17,7 @@ from packed_rows import fetch_rows
 TOP = 100
 LOOK_DAYS = 5              # 往回找幾個交易日有沒有到齊的
 WINDOW = 6                 # 最多要看幾天（使用率比 5 天前＝6 天）
-HOLDER_STEP = 0.3          # 千張大戶一週多幾個百分點才算
 HOLDER_GAP_DAYS = 16       # 兩次結算隔超過這麼多天＝中間少了一週（春節會隔兩週）
-LOCK_PART, LOCK_MIN = 0.05, 20
 MARKETS = {"TSE": "上市", "OTC": "上櫃"}
 FLOWS = (("fi", "外資"), ("ti", "投信"), ("de", "自營商"), ("in", "三大法人"))
 FLOW_KEYS = ("3", "5", "s1", "s5", "a1", "a5")
@@ -154,8 +152,7 @@ def _margin(out: _Out, feed: Feed, closes: dict, shares: dict[str, int]) -> None
         now, before = feed.at(k).get(code), feed.at(k + 1).get(code)
         if now is None or before is None or not (change(k, code) or 0) > 0:
             return False
-        more = now[3] - before[3]
-        return more >= LOCK_MIN and more >= before[3] * LOCK_PART
+        return now[3] > before[3]   # 融資、融券同一天都增加就算（2026-12-31 照參考版面校正：原本還要融券多 5% 而且 20 張）
 
     def growth(code: str) -> float | None:
         now, before = usage(0, code), usage(5, code)
@@ -226,7 +223,7 @@ def _holders(out: _Out, connection: Any, day: str) -> str | None:
         elif any(_apart(a, b) > HOLDER_GAP_DAYS for a, b in zip(dates[:weeks], dates[1:weeks])) or _apart(day, dates[0]) > HOLDER_GAP_DAYS:
             out.skip([key], "集保資料中間少了一週，算不出每週增減")
         elif key == "bh_w1":
-            out.flags(key, lambda c: 0 if (x := step(0, c)) is None or abs(x) < HOLDER_STEP else 1 if x > 0 else -1)
+            out.flags(key, lambda c: 0 if not (x := step(0, c)) else 1 if x > 0 else -1)   # 比上週多（少）就算（2026-12-31 照參考版面校正：原本要差 0.3 個百分點）
         else:
             out.flags(key, lambda c: _same_side([step(0, c), step(1, c)]))
     return dates[0] if dates else None

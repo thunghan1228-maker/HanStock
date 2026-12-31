@@ -400,6 +400,14 @@ class Series:
         s = self.rising(i)
         return s if s and self.leaning(i) == s else 0
 
+    def dual_short(self, i: int) -> int:
+        """根數不夠算 50 根那一條時用的雙助漲：只看 20 根的「指數均線減簡單均線」這一根比前一根大，而且四樓梯偏多（還沒出現過訊號的那幾組不算）；雙助跌反過來。"""
+        n = DUAL_LENS[0]
+        now, last = (self.ema(n)[j] - self.ma(n, j) for j in (i, i - 1))
+        gap = EPS * abs(self.C[i])
+        s = 1 if now - last > gap else -1 if last - now > gap else 0
+        return s if s and self.leaning(i) == s else 0
+
     def dual_far(self, i: int) -> int:
         """雙助漲，而且月線、季線的「指數均線減簡單均線」都是正的；雙助跌＝都是負的。"""
         s, gap = self.dual(i), EPS * abs(self.C[i])
@@ -831,15 +839,25 @@ def _k_run3(t: Series, i: int) -> int:
 # K線分頁「平均K線」那一排
 
 TOWER_DAYS = 20                    # 寶塔線：跟前 20 根的收盤比
-PIVOT_DAYS, PIVOT_BODY, PIVOT_PART = 5, 0.7, 0.75
+PIVOT_DAYS, PIVOT_BODY, PIVOT_RANGE, PIVOT_RANGE_DAYS = 5, 2 / 3, 0.55, 20
 
 
 def _pivot(t: Series, i: int) -> int:
-    """變盤紅K：平均K線是紅的，但實體縮到近 5 根（含今天）平均的 7 成以下，而且有影線（實體不到整根的 75%）。綠的一樣算。"""
+    """變盤紅K：平均K線是紅的，但是縮得很小——實體不到近 5 根（含今天）平均的三分之二，或整根高低差不到近 20 根平均波動（含跳空）的 0.55 倍。綠的一樣算。
+    參考版面沒有寫定義，這是我們自己推出來的，還沒有完全對上。"""
     O, H, L, C = t.avg_bars()
     body = abs(C[i] - O[i])
-    mean = sum(abs(C[j] - O[j]) for j in range(i - PIVOT_DAYS + 1, i + 1)) / PIVOT_DAYS
-    return t.tone(i) if ge(mean * PIVOT_BODY, body) and ge((H[i] - L[i]) * PIVOT_PART, body) else 0
+    if not ge(sum(abs(C[j] - O[j]) for j in range(i - PIVOT_DAYS + 1, i + 1)) / PIVOT_DAYS * PIVOT_BODY, body):
+        wave = sum(max(t.H[j], t.C[j - 1]) - min(t.L[j], t.C[j - 1]) for j in range(i - PIVOT_RANGE_DAYS + 1, i + 1)) / PIVOT_RANGE_DAYS
+        if not ge(wave * PIVOT_RANGE, H[i] - L[i]):
+            return 0
+    return t.tone(i)
+
+
+def _k_ha_eat2(t: Series, i: int) -> int:
+    """平均K連首紅吃紅：平均K線今天剛翻紅，而且 K 線連兩根紅K、今天這根把昨天那根整個包住（開盤不高於昨天開盤、收盤不低於昨天收盤）。綠的反過來。"""
+    o, c, o1, c1 = t.O[i], t.C[i], t.O[i - 1], t.C[i - 1]
+    return _k_ha_turn(t, i) & pair(t.red(i - 1) and t.red(i) and ge(o1, o) and ge(c, c1), t.black(i - 1) and t.black(i) and ge(o, o1) and ge(c1, c))
 
 
 @rule("k_ha_run3", 4)
@@ -856,8 +874,8 @@ def _k_ha_turn(t: Series, i: int) -> int:
 
 rule("k_ha_on", 2)(lambda t, i: side(t.tone(i)))
 rule("k_ha_turn", 2)(_k_ha_turn)
-rule("k_ha_eat2", 4)(lambda t, i: side(t.tone_run(i)) & _k_eat2(t, i) if abs(t.tone_run(i)) == 2 else 0)      # 平均K線剛連兩根紅，K線也是首連續紅吃紅
-rule("k_ha_pivot", 6)(lambda t, i: side(_pivot(t, i)))
+rule("k_ha_eat2", 3)(_k_ha_eat2)
+rule("k_ha_pivot", PIVOT_RANGE_DAYS + 1)(lambda t, i: side(_pivot(t, i)))
 rule("k_ha_ma20", 20)(lambda t, i: _k_ha_turn(t, i) & pair(gt(t.C[i], t.ma(20, i)), gt(t.ma(20, i), t.C[i])))
 rule("k_ha_stair", 56)(lambda t, i: _k_ha_turn(t, i) & side(t.stair(i)))
 
@@ -1237,6 +1255,7 @@ for _n in (1, 2, 3, 5):                                               # 5 財神
     rule(f"god5_{_n}", 6 + _n)(lambda t, i, n=_n: side(t.side_of(GOD_LEN, i)) if any(t.stepped(GOD_LEN, j) for j in range(i - n + 1, i + 1)) else 0)
 rule("dual_on", 56)(lambda t, i: side(t.dual(i)))
 rule("dual_new", 57)(lambda t, i: _new(t.dual, i))
+rule("dual20", 35)(lambda t, i: side(t.dual_short(i)))      # 月線還沒有 56 根，雙助漲算不出來：網頁「日週月共振」的月線那一份先用這一條
 rule("dual_pos", 56)(lambda t, i: side(t.dual_far(i)))
 rule("dual_pos_new", 57)(lambda t, i: _new(t.dual_far, i))
 rule("cloud2_dual", 56)(lambda t, i: side(t.touch(i)) & side(t.dual(i)))
