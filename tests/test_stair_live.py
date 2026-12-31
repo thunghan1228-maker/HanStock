@@ -215,6 +215,29 @@ class StairLiveTests(base.StairStreakTests):
         row = self._row(self._live(), "9401")
         self.assertEqual((row["x"], row["needT"], row["keepT"]), (2, None, None))      # 關鍵價算出來是負的：怎麼跌都還在上面
 
+    def test_a_key_price_beyond_the_daily_limit_is_out_of_reach(self):
+        """離現價不到 3%，可是要漲（跌）停以上才過得了：那一腳今天到不了（−1）。昨收 100、現價 107.5（空方 92.5）。"""
+        def dip(gap):                                                          # 倒數 9 根裡 8 根收低 gap 元：關鍵價＝100 + 8 × gap
+            return _flat(111) + [(100.0, 101.0, 98.0, 100.0 - gap, 9000)] * 8 + [(100.0, 101.0, 98.0, 100.0, 9000)]
+
+        def bump(gap):
+            return _flat(111) + [(100.0, 102.0, 99.0, 100.0 + gap, 9000)] * 8 + [(100.0, 102.0, 99.0, 100.0, 9000)]
+
+        self._trust_stock("9401", dip(1.3))                                    # 投信那一腳：要高過 110.4，比漲停還高
+        self._trust_stock("9402", dip(1.2))                                    # 要高過 109.6：到得了
+        self._trust_stock("9403", bump(1.3), trust=-3000, main=-9)
+        self._trust_stock("9404", bump(1.2), trust=-3000, main=-9)
+        for code, high in (("9405", 110.0), ("9406", 109.9)):                  # 四樓梯那一腳同一種規矩
+            self._trust_stock(code, _flat(109) + [(100.0, high, 99.0, 100.0, 9000)] + _flat(10), foreign=5000, trust=0)
+        fv.rebuild("test")
+        for code in ("9401", "9402", "9403", "9404", "9405", "9406"):
+            self._quote(code, 92.5 if code in ("9403", "9404") else 107.5, ref=100.0)
+        out = self._live()
+        self.assertEqual([(self._row(out, c)["x"], self._row(out, c)["need"], self._row(out, c)["needT"]) for c in ("9401", "9402", "9403", "9404")],
+                         [(2, None, -1), (2, None, 109.6), (-2, None, -1), (-2, None, 90.4)])
+        self.assertIsNone(self._row(out, "9405"))
+        self.assertEqual((self._row(out, "9406")["x"], self._row(out, "9406")["need"]), (1, 109.9))
+
     def test_was_x_follows_the_teachers_rule_of_the_day_before(self):
         """前一個交易日在不在榜：照 x 的規則（當天轉賣的不算），跟 was（以前那三類）分開。"""
         for code in ("9401", "9402"):
@@ -244,6 +267,11 @@ class StairLiveTests(base.StairStreakTests):
             row = self._row(out, code)
             self.assertEqual((row["x"], row["needT"]), (2, None), code)        # 沒換算的話 90.5 比 95.6 低，會被當成掉出去
             self.assertAlmostEqual(row["keepT"], level * 0.9, places=1)
+        for price, need, need_t in ((89.5, 90.9, None), (85.9, -1, round(level * 0.9, 2))):      # 還沒到的關鍵價也要換算：四樓梯 101 × 0.9、均線 95.6 × 0.9
+            for code in ("9401", "9402"):
+                self._quote(code, price, ref=90.45)
+            out = self._live()
+            self.assertEqual([(self._row(out, c)["need"], self._row(out, c)["needT"]) for c in ("9401", "9402")], [(need, need_t)] * 2)
         self.quotes.clear()
         row = self._row(self._live(_at(8, 40)), "9401")                        # 還沒開盤：先當作平盤
         self.assertEqual((row["price"], row["needT"], row["src"]), (90.45, None, "c"))
