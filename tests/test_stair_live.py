@@ -17,7 +17,7 @@ from tests.test_flip_live import DAY, PREV, _bars, _dividend, _flat, _insert, _w
 
 UP, HOLD, DOWN, SHELF, SHELF_DOWN = base.UP, base.HOLD, base.DOWN, base.SHELF, base.SHELF_DOWN
 NEXT = "2026-12-15"
-OLD_LIVE = (78, "74c4e31ee640cb68")                             # 加 x 之前那一版跑 _random_quotes() 的 (幾列, 指紋)
+OLD_LIVE = (69, "547374e358a9aea0")                             # 加 x 之前那一版跑 _random_quotes() 的（四樓梯已經到了的列，不含 keep）(幾列, 指紋)
 
 
 def _at(hh, mm, day=14):
@@ -45,6 +45,31 @@ class NextSidesTests(unittest.TestCase):
         self.assertEqual(lamp4.next_sides(lamp, 101.0), [0] * 4)
         self.assertEqual(lamp4.next_sides(lamp, 101.05), [1] * 4)
         self.assertEqual(lamp4.next_sides(lamp, 98.95), [-1] * 4)
+
+    def test_the_key_price_is_where_the_four_groups_agree(self):
+        """關鍵價是用昨天的四組算的：這一邊過了就四組都在，另一邊就不是。拿 next_sides 一檔一檔對。"""
+        rng, seen = random.Random(11), {"none": 0, "back": 0, "flip": 0}
+        for n in range(1500):
+            c, bars, drift = 100.0, [], rng.choice((-0.004, 0, 0.004))
+            for _k in range(rng.choice((40, 55, 70, 120))):
+                o, c = c, max(5.0, c * (1 + drift + rng.uniform(-0.02, 0.02)))
+                bars.append(_b(o, max(o, c) * 1.004, min(o, c) * 0.996, c))
+            lamp = lamp4.summarize(bars)
+            for side in (1, -1):
+                level = sl._stair_level(lamp, side)
+                if level is None:
+                    seen["none"] += 1
+                    self.assertNotEqual(lamp4.next_sides(lamp, 1e6 if side > 0 else 1e-6), [side] * 4)
+                    continue
+                self.assertEqual(lamp4.next_sides(lamp, level * (1 + side * 1e-6)), [side] * 4)
+                self.assertNotEqual(lamp4.next_sides(lamp, level * (1 - side * 1e-6)), [side] * 4)
+                seen["back" if all(s * side > 0 for s in lamp["st"]) else "flip"] += 1
+        self.assertGreater(min(seen.values()), 100, seen)
+
+    def test_a_key_price_exactly_at_the_limit_is_out_of_reach_on_both_sides(self):
+        for side, level, price in ((1, 110.0, 109.0), (-1, 90.0, 91.0)):       # 要過漲（跌）停才算＝今天到不了；90／100−1 會差一點點不到 10 %
+            self.assertEqual(sl._near(level, {"end": 100.0}, side, price, 100.0, 100.0), sl.FAR)
+            self.assertNotEqual(sl._near(level - side * 0.1, {"end": 100.0}, side, price, 100.0, 100.0), sl.FAR)
 
 
 class StairLiveTests(base.StairStreakTests):
@@ -103,8 +128,11 @@ class StairLiveTests(base.StairStreakTests):
         row = self._row(self._live(), "9402")
         low = min(b[2] for b in _flat(116)[-9:] + [UP, HOLD, HOLD, HOLD])
         self.assertEqual((row["was"], row["vol"], row["need"], row["keep"]), (1, 499, None, low))      # 量不到 500 也列，網頁自己分
-        self._quote("9402", low - 0.1)
-        self.assertIsNone(self._row(self._live(), "9402"))                     # 跌破 13 根最低：那一組翻空，離前高又遠
+        self._quote("9402", low - 0.1)                                         # 跌破 13 根最低一點點：收盤回到那個低點上面，四組就還是昨天那一邊 → 差一點，不是要過前高
+        row = self._row(self._live(), "9402")
+        self.assertEqual((row["was"], row["need"], row["keep"]), (1, low, None))
+        self._quote("9402", round(low * 0.96, 1))                              # 離低點 3% 以上
+        self.assertIsNone(self._row(self._live(), "9402"))
 
     def test_the_estimate_at_the_closing_price_is_the_official_list(self):
         rng, closes = random.Random(3), {}
@@ -299,14 +327,24 @@ class StairLiveTests(base.StairStreakTests):
             self._quote(code, round(fv._book["entries"][code].raw_last * (1 + rng.uniform(-0.06, 0.06)), 1), rng.choice((100.0, 499.0, 500.0, 8000.0)))
 
     def test_the_old_columns_did_not_move(self):
-        """舊欄位要跟加 x 之前那一版逐字一樣（指紋是拿舊版程式跑同一份資料記下來的）；多出來的列 m、t、k 都是 0，舊的網頁不會列。"""
+        """四樓梯已經到了的列，舊欄位（keep 除外）要跟加 x 之前那一版逐字一樣（指紋是拿舊版程式跑同一份資料記下來的）；多出來的列 m、t、k 都是 0，舊的網頁不會列。"""
         self._random_quotes()
         out = self._live()
-        old = [r[:13] for r in out["rows"] if r[10] != -1]
+        old = [r[:11] + r[12:13] for r in out["rows"] if r[10] is None]
         extra = [r for r in out["rows"] if r[10] == -1]
-        self.assertGreaterEqual(len(extra), 3)
+        self.assertGreaterEqual(len(extra), 2)
         self.assertTrue(all(r[6:9] == [0, 0, 0] and r[14] != -1 and abs(r[13]) >= 2 for r in extra))
         self.assertEqual((len(old), base._digest(old)), OLD_LIVE)
+
+    def test_a_stair_that_turned_today_falls_out_at_the_old_high(self):
+        """今天才翻上來的那一組，收盤回到前高以下就又不算了；不是要跌破前低才掉出去。"""
+        _insert(_bars("9404", _flat(120)))
+        base._inst("9404", [5000] * 6)
+        fv.rebuild("test")
+        high = max(b[1] for b in _flat(1))
+        self._quote("9404", round(high * 1.02, 1))
+        row = self._row(self._live(), "9404")
+        self.assertEqual((row["need"], row["keep"]), (None, high))
 
     def test_an_ex_dividend_gap_is_not_a_break(self):
         _insert(_bars("9403", _flat(116) + [UP, HOLD, HOLD, HOLD]))

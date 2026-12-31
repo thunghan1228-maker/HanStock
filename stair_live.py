@@ -88,18 +88,19 @@ def _was(e: Any, day: str, streak: dict[str, Any], side: int) -> tuple[int, int]
     return int(h[1] == side and side in _hits(streak, e.code)), int(stair_streak.mark_x(streak["kept"].get(e.code, 0), h[1], h[5]) * side > 0)
 
 
-def _gap(lamp: dict[str, Any], sides: list[int], side: int) -> float | None:
-    """四樓梯還沒全到 side 那一邊：收盤要過的價位（還原價）；有一組不滿 N 根、還不知道在哪一邊＝None（價格再怎麼走都不算）。"""
-    levels = [lv for lv, s in zip(lamp["lv"], sides) if s != side]
-    if not levels or any(lv is None for lv in levels):
+def _stair_level(lamp: dict[str, Any], side: int) -> float | None:
+    """四組要都在 side 那一邊，下一根收盤要過的價位（還原價）：昨天就在這一邊的那一組，不跌破前 N 根最低就好（空方：不站上最高）；昨天不在的，要站上最高（空方：跌破最低）。
+    四組取最難的那一個。現價過了它＝已經到了、它就是掉出去的價；還沒過＝還差到它。有一組不滿 N 根＝None（價格再怎麼走都不算）。"""
+    if any(lv is None for lv in lamp["lv"]):
         return None
-    return max(lv[0] for lv in levels) if side > 0 else min(lv[1] for lv in levels)      # type: ignore[index]
+    levels = [lv[(side > 0) == (st * side > 0)] for lv, st in zip(lamp["lv"], lamp["st"])]      # lv＝(最高, 最低)
+    return max(levels) if side > 0 else min(levels)
 
 
 def _near(level: float, lamp: dict[str, Any], side: int, price: float, ref: float | None, start: float) -> float:
     """還沒到的那一腳：關鍵價（還原價）換成現在的價位；離現在 NEAR_PCT % 以上、比漲（跌）停還遠＝FAR。"""
     need = level * start / lamp["end"]
-    if side * (need / price - 1) * 100 > NEAR_PCT or (ref and side * (need / ref - 1) * 100 >= LIMIT_PCT):
+    if side * (need / price - 1) * 100 > NEAR_PCT or (ref and round(side * (need / ref - 1) * 100, 6) >= LIMIT_PCT):
         return FAR
     return need
 
@@ -161,14 +162,11 @@ def rows_of(book: dict[str, Any], day: str, base_day: str, quotes: dict[str, dic
             if not any(hit):
                 continue
             need = keep = None
+            level = None if start is None else _stair_level(lamp, side)      # 官方日K已經到了：收盤定了，沒有關鍵價
             if all(s == side for s in sides):
-                if start is not None:
-                    lows = [lv[1 if side > 0 else 0] for lv in lamp["lv"] if lv is not None]
-                    keep = (max(lows) if side > 0 else min(lows)) * start / lamp["end"] if lows else None      # 13 根那一組最先翻
-            elif start is None or (level := _gap(lamp, sides, side)) is None:
-                need = FAR
+                keep = None if level is None else level * start / lamp["end"]
             else:
-                need = _near(level, lamp, side, price, ref, start)
+                need = FAR if level is None else _near(level, lamp, side, price, ref, start)      # type: ignore[arg-type]
             legs = chips["legs"].get(code, 0)
             x = legs if legs * side > 0 else 0
             need_t, keep_t = _trust_leg(lamp, side, price, ref, start) if abs(x) & stair_streak.TRUST else (FAR, None)
