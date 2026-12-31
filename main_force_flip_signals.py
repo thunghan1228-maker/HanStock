@@ -24,6 +24,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from daily_bars_store import load_daily_bars
+from gap_pops import without_extra
 from intraday_signal_store import delete_signals_for_ticker, save_intraday_signals
 from main_force_store import list_main_force_codes_for_date, load_main_force_bars
 from otc_index import taipei_minute_of_day, taipei_trade_date
@@ -498,7 +499,7 @@ def backfill_flip_signals(
     紀錄，以完整 09:00 起的當日 kbars 重算為準（即時路徑訂閱較晚時累計值只從訂閱
     起算，不準）；只有真的拿到當天 kbars 才刪除重寫。歷史額度用完時整批停下、回報
     quotaBlocked，排程之後再試。"""
-    target = codes if codes is not None else list_main_force_codes_for_date(trade_date, "1m")
+    target = codes if codes is not None else without_extra(list_main_force_codes_for_date(trade_date, "1m"), trade_date)   # 只因為隔日沖追蹤才有逐筆的不重播（要抓永豐歷史）
     group_codes = {  # 只重播 55 個一般族群的股票，股期標的清單不算
         str(code).upper() for name, members in STOCK_GROUPS.items() if name not in SPECIAL_GROUP_NAMES for code, _name in members
     }

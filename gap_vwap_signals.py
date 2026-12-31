@@ -20,6 +20,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from daily_bars_store import load_daily_bars
+from gap_pops import without_extra
 from intraday_signal_store import delete_signals_for_ticker, save_intraday_signals
 from main_force_store import list_main_force_codes_for_date
 from otc_index import taipei_minute_of_day, taipei_trade_date
@@ -261,7 +262,7 @@ def backfill_gap_vwap_signals(
     只重播當天有主力副圖資料（＝當天被訂閱到、有 tick）的族群股票；跟主力翻多空回補共用
     同一份多日 kbars 快取。開盤價＝當天第一根 1 分 K 的開盤、VWAP＝收盤×量累計，昨收＝日K
     （沒有就用前一天最後一根 1 分 K 收盤）。只有真的拿到當天 kbars 才刪除重寫。"""
-    target = codes if codes is not None else list_main_force_codes_for_date(trade_date, "1m")
+    target = codes if codes is not None else without_extra(list_main_force_codes_for_date(trade_date, "1m"), trade_date)   # 只因為隔日沖追蹤才有逐筆的不重播（要抓永豐歷史）
     group_codes = industry_group_codes()
     target_codes = sorted(code for code in {str(code).strip().upper() for code in target} if code in group_codes)
     monitor = get_gap_vwap_monitor()

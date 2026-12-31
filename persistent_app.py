@@ -194,6 +194,9 @@ async def _persistent_lifespan(fastapi_app):
             from pick_pops import start_pick_pops_collector
 
             start_pick_pops_collector()  # 盤中選股跳窗：焦點、高危、兩種紅線今天幾點第一次符合，只用手上有的報價，不問永豐（2026-12-31 使用者）
+            from gap_pops import start_gap_pops_collector
+
+            start_gap_pops_collector()  # 隔日沖追蹤：昨天隔日沖買的，今天開高走低、翻黑、大單在倒幾點第一次出現（2026-12-31 使用者）
             from stock_futures_board import start_stock_futures_close_grabber
 
             start_stock_futures_close_grabber()  # 股期看板：收盤後、夜盤前自己抓幾次，記下 13:45 白天盤收盤那筆（2026-12-09）
@@ -897,6 +900,15 @@ def get_pick_pops(date: str | None = Query(None)) -> dict[str, Any]:
     """盤中選股跳窗（2026-12-31 使用者；pick_pops.py）：資金關注焦點、大量換手高危、紅線・首次天燈、紅線・長線翻多今天幾點第一次符合、現在還符不符合。
     不給 date＝今天有資料就今天，不然最近有資料的一天。只讀記下來的，不問永豐。"""
     from pick_pops import payload
+
+    return payload(date=_day_param(date))
+
+
+@app.get("/api/hub/gap-pops")
+def get_gap_pops(date: str | None = Query(None)) -> dict[str, Any]:
+    """隔日沖盤中追蹤（2026-12-31 使用者；gap_pops.py）：前一個交易日隔日沖買的那幾檔，今天開高走低、翻黑、大單在倒幾點第一次出現、現在還是不是；watch＝每一檔現在怎樣（盤前 08:30 起就有名單）。
+    不給 date＝交易日 08:30 起是今天，其他時候是最近有名單的一天。只讀記下來的，不問永豐。只是提醒，不是買賣訊號。"""
+    from gap_pops import payload
 
     return payload(date=_day_param(date))
 

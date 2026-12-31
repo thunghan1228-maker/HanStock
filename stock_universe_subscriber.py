@@ -103,6 +103,11 @@ def subscribe_busy(service=None, now: datetime | None = None) -> dict:
         if not codes:
             return {"skipped": "no_daily_bars"}
         gone = [c for c in _busy["codes"] if c not in codes]
+        if gone:
+            from gap_pops import take_over
+
+            kept = take_over(gone, today)                 # 今天隔日沖追蹤也要的不退（2026-12-31），改由它隔天退；不然兩邊退來退去
+            gone = [c for c in gone if c not in kept]
         _busy.update(day=today, codes=codes)
         if gone:
             service.release_stocks(gone)

@@ -25,6 +25,7 @@ from datetime import datetime
 from typing import Any
 
 from database import get_connection
+from gap_pops import without_extra
 from intraday_signal_store import save_intraday_signals
 from main_force_store import (
     list_tracked_stock_codes,
@@ -263,7 +264,8 @@ def evaluate_ticker(service: Any, hub: Any, ticker: str, now: datetime) -> dict[
 def collect_four_gate_signals(service: Any, hub: Any, now: datetime | None = None) -> dict[str, Any]:
     current = now.astimezone(TW_TZ) if now is not None else datetime.now(TW_TZ)
     today = current.strftime("%Y-%m-%d")
-    candidates = list_tracked_stock_codes(today)
+    # 2026-12-31：只因為隔日沖追蹤才訂逐筆的不掃——條件差不多時這裡會去抓那檔的永豐歷史，不能因為多訂幾檔就多花流量
+    candidates = without_extra(list_tracked_stock_codes(today), today)
     pending: list[dict[str, Any]] = []
     errors: list[str] = []
     for ticker in candidates:
