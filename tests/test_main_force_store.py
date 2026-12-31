@@ -787,6 +787,28 @@ class MainForceStoreTests(unittest.TestCase):
         other = client.get("/api/hub/bars1d/9104").json()["bars"]                                     # 別檔沒有集保、融券資料：欄位在、都是 None
         self.assertEqual([(b["bigLotPct"], b["bigLotN"], b["bigLotDate"], b["shortBal"]) for b in other], [(None, None, None, None)])
 
+    def test_daily_bars_endpoint_carries_lending_balance(self):
+        """借券賣出餘額（張）：資料庫存的是股，照日期帶；0 是 0、沒有收到的日子和沒有這檔的是 None。查一檔要走代號索引。"""
+        from fastapi.testclient import TestClient
+
+        import persistent_app
+        import sbl_balance
+
+        days = ["2026-12-22", "2026-12-23", "2026-12-24", "2026-12-28"]
+        with database.get_connection() as connection:
+            for code in ("9106", "9107"):
+                for day in days:
+                    connection.execute("INSERT INTO bars_1d (stock_code, bar_time, open, high, low, close, volume) VALUES (?, ?, 9, 9, 9, 9, 1)", (code, day + "T00:00:00+00:00"))
+        sbl_balance.save("2026-12-23", "TSE", [{"code": "9106", "prev": 0, "balance": 1_234_600}], "test")
+        sbl_balance.save("2026-12-24", "TSE", [{"code": "9106", "prev": 1_234_600, "balance": 0}, {"code": "9108", "prev": 0, "balance": 5000}], "test")
+        client = TestClient(persistent_app.app)
+        bars = client.get("/api/hub/bars1d/9106").json()["bars"]
+        self.assertEqual([(b["ts"][:10], b["sblBal"]) for b in bars], [(days[0], None), (days[1], 1235), (days[2], 0), (days[3], None)])
+        self.assertEqual([b["sblBal"] for b in client.get("/api/hub/bars1d/9107").json()["bars"]], [None] * 4)
+        with database.get_connection() as connection:
+            plan = " ".join(str(row[3]) for row in connection.execute("EXPLAIN QUERY PLAN SELECT trade_date, balance FROM sbl_daily WHERE stock_code = ?", ("9106",)))
+        self.assertIn("SEARCH", plan)
+
     def test_load_daily_main_force_net_amount_empty_for_untracked_code(self):
         self.assertEqual(load_daily_main_force_net_amount("9999"), {})
 

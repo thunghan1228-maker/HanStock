@@ -11,6 +11,8 @@
   4. 同一張表的融券餘額，加起來要跟 margin_daily（融資融券表，張）對得上：差約 1000 倍＝股、差不多＝張；都不是就不收。
 慢、有上限：開機 12 分鐘後才開始、盤中不抓、最多往回補 6 個交易日、每次之間停幾秒、同一天的表同一市場一天最多試 8 次；抓不到就放著，
 用到它的條件會寫「沒有資料」，不影響別的。
+K 線圖副圖「借券」要看一段時間：最近 6 天都好了，再慢慢往回補到 60 個交易日（一輪最多問 8 次、一天的表一天最多試 2 次；上櫃只看鏡像有哪些日子，
+不為了舊的日子直接問櫃買）。補完就不再問。
 """
 
 from __future__ import annotations
@@ -37,7 +39,10 @@ TPEX_SBL_URL = "https://www.tpex.org.tw/www/zh-tw/margin/sbl?date={slash}&respon
 MIRROR_INDEX = "sbl-stock-index.json"
 MIRROR_DAY = "sbl-stock-{day}.json"
 BACKFILL_DAYS = 6
-KEEP_DAYS = 120                       # 日曆天
+DEEP_DAYS = 60                        # K 線圖副圖「借券」：往回補到這麼多個交易日
+DEEP_PER_RUN = 8                      # 舊的日子一輪（30 分鐘）最多問幾次，兩個市場合計
+DEEP_TRIES = 2                        # 舊的日子同一天的表，同一市場一天最多試幾次
+KEEP_DAYS = 120                       # 日曆天（60 個交易日大約 90 天，過年也夠）
 START_DELAY_SECONDS = 12 * 60
 POLL_SECONDS = 30 * 60
 REQUEST_PAUSE = 6.0
@@ -73,6 +78,8 @@ def _schema(connection) -> None:
             PRIMARY KEY (trade_date, stock_code)
         )"""
     )
+    # 開 K 線圖按代號查（balances_of）：主鍵以日期開頭用不上，沒有這個會整張掃
+    connection.execute("CREATE INDEX IF NOT EXISTS idx_sbl_daily_code ON sbl_daily (stock_code, trade_date)")
 
 
 def save(trade_date: str, market: str, rows: list[dict[str, Any]], source: str) -> int:
@@ -89,6 +96,15 @@ def save(trade_date: str, market: str, rows: list[dict[str, Any]], source: str) 
             [(trade_date, r["code"], market, r["prev"], r["balance"], source, now.isoformat(timespec="seconds")) for r in rows])
         connection.execute("DELETE FROM sbl_daily WHERE trade_date < ?", (min(oldest, trade_date),))
     return len(rows)
+
+
+def balances_of(code: str) -> dict[str, int]:
+    """這一檔每天的借券賣出餘額（張）：{日期: 張}。只讀資料庫；表裡存的是股，四捨五入成張。"""
+    initialize_database()
+    with get_connection() as connection:
+        _schema(connection)
+        rows = connection.execute("SELECT trade_date, balance FROM sbl_daily WHERE stock_code = ?", (str(code).strip().upper(),)).fetchall()
+    return {str(r[0]): (int(r[1]) + 500) // 1000 for r in rows}
 
 
 def stored(limit: int = 12) -> dict[str, dict[str, int]]:
@@ -193,10 +209,13 @@ def to_shares(rows: list[dict[str, Any]], unit: str | None, margin_lots: dict[st
 
 
 def _margin_lots(day: str, market: str) -> dict[str, int]:
+    """那天的融券餘額（張）：官方融資融券表；舊的日子官方表沒收，用選股模型回補的那份（model_short_daily，也是張）。"""
     initialize_database()
     with get_connection() as connection:
         margin_balance._schema(connection)
         rows = connection.execute("SELECT stock_code, short_balance FROM margin_daily WHERE trade_date = ? AND market = ? AND short_balance > 0", (day, market)).fetchall()
+        if not rows and connection.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'model_short_daily'").fetchone():
+            rows = connection.execute("SELECT stock_code, balance FROM model_short_daily WHERE trade_date = ? AND balance > 0", (day,)).fetchall()
     return {str(r[0]).strip().upper(): int(r[1]) for r in rows}
 
 
@@ -252,7 +271,8 @@ def collect_once(now: datetime | None = None, fetcher: Callable[[str], Any] | No
         _tries_on = now.date().isoformat()
         _tries.clear()
     days = margin_balance._recent_trading_days(now, BACKFILL_DAYS)      # 21:00 以後才算今天的（跟融資融券表同一個時間公布）
-    have = stored(BACKFILL_DAYS * 2)
+    older = margin_balance._recent_trading_days(now, max(DEEP_DAYS, BACKFILL_DAYS))[BACKFILL_DAYS:]
+    have = stored(DEEP_DAYS + BACKFILL_DAYS * 2)
     listed: list[str] | None = None
     asked = 0
 
@@ -288,11 +308,34 @@ def collect_once(now: datetime | None = None, fetcher: Callable[[str], Any] | No
             except Exception as error:  # noqa: BLE001
                 result["errors"].append(f"{market} {day}: {type(error).__name__}: {error}"[:300])
                 break
+    recent = stored(BACKFILL_DAYS * 2)
+    if any("TSE" not in recent.get(d, {}) for d in days):              # 最近幾天的上市還沒好（連不上、還沒公布）：舊的先不補
+        return result
+    left = DEEP_PER_RUN
+    for market in MARKETS:
+        for day in older:
+            if left <= 0:
+                break
+            if market in have.get(day, {}) or _tries.get((day, market), 0) >= DEEP_TRIES:
+                continue
+            if market == "OTC":
+                if listed is None:
+                    listed = _otc_listed(call, result)
+                if day not in listed:
+                    continue
+            left -= 1
+            url = TWSE_SBL_URL.format(ymd=day.replace("-", "")) if market == "TSE" else _mirror_url(MIRROR_DAY.format(day=day), volatile=False)
+            try:
+                ask(day, market, "twse" if market == "TSE" else "mirror", lambda u=url, d=day, m=market: _checked(call(u), d, m))
+            except Exception as error:  # noqa: BLE001
+                result["errors"].append(f"{market} {day}（補舊的）: {type(error).__name__}: {error}"[:300])
+                if not isinstance(error, RuntimeError):                # 連不上：這一輪停；那天的表對不上：跳過那天
+                    break
     return result
 
 
 def collector_status() -> dict[str, Any]:
-    return {"enabled": _enabled(), "pollSeconds": POLL_SECONDS, "backfillDays": BACKFILL_DAYS, "days": stored(BACKFILL_DAYS),
+    return {"enabled": _enabled(), "pollSeconds": POLL_SECONDS, "backfillDays": BACKFILL_DAYS, "deepDays": DEEP_DAYS, "storedDays": len(stored(KEEP_DAYS)), "days": stored(BACKFILL_DAYS),
             "tries": {f"{m} {d}": n for (d, m), n in sorted(_tries.items(), reverse=True)[:12]},
             "waitMinutes": {k: round((until - time.time()) / 60) for k, until in _blocked.items() if until > time.time()}, **_state}
 

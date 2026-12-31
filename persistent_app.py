@@ -2796,6 +2796,7 @@ def get_daily_bars(
     還原日線（adjusted=1）不會調整這三個張數，跟 mainNet 一樣。
 
     shortBal（張）：融券餘額，來源跟 marginBal 一樣（官方表晚上才公布，沒有的日子用回補的）；兩邊都沒有是 null。
+    sblBal（張）：借券賣出餘額（sbl_balance.py 每晚收的，沒有收到的日子是 null；2026-12-31 K 線圖副圖「借券」）。
     bigLotPct／bigLotN／bigLotDate：千張大戶（集保 1,000 張以上）持股比例 %、人數、那次結算日——每根帶「那天以前最近一次
     結算」的數字（集保每週五結算），第一次結算以前、集保沒有這檔的是 null（2026-12-23 使用者：K 線圖副圖加千張大戶、融券）。"""
     code = _normalize_stock_code(stock_code)
@@ -2815,6 +2816,12 @@ def get_daily_bars(
         lot_weeks = thousand_lot_weekly(code)   # 千張大戶：集保每週五結算（K 線圖副圖，2026-12-23 使用者）
     except Exception:  # noqa: BLE001
         lot_weeks = []
+    try:
+        from sbl_balance import balances_of
+
+        lending = balances_of(code)
+    except Exception:  # noqa: BLE001
+        lending = {}
     # 春節前「只結算不交易」的那幾天也會是結算日（那天沒有 K 棒）：算在前一個交易日那根，才不會跟下一週的併成一次
     lot_days = [w[0] if is_trading_day(w[0]) else previous_trading_day(w[0]).isoformat() for w in lot_weeks]
     for bar in bars:
@@ -2822,6 +2829,7 @@ def get_daily_bars(
         ex = extras.get(day) or {}
         lot = lot_weeks[bisect_right(lot_days, day) - 1] if lot_days and lot_days[0] <= day else None   # 那天以前最近一次結算
         bar["shortBal"] = ex.get("shortBal")
+        bar["sblBal"] = lending.get(day)
         bar["bigLotPct"] = lot[1] if lot else None
         bar["bigLotN"] = lot[2] if lot else None
         bar["bigLotDate"] = lot[0] if lot else None

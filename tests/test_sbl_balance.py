@@ -116,7 +116,14 @@ class CollectTests(unittest.TestCase):
     def _run(self, now=NIGHT):
         return module.collect_once(now, self._fetch, pause=6.0, sleep=self.waits.append)
 
+    def setDeep(self, days, per_run=20):
+        for name, value in (("DEEP_DAYS", days), ("DEEP_PER_RUN", per_run)):
+            p = patch.object(module, name, value)
+            p.start()
+            self.patches.append(p)
+
     def test_backfills_six_days_once(self):
+        self.setDeep(0)
         out = self._run()
         self.assertEqual([d for d, m in module.stored().items() if "TSE" in m], DAYS)      # 最多往回 6 個交易日，新的先
         self.assertEqual([x["date"] for x in out["saved"]], DAYS)
@@ -125,6 +132,45 @@ class CollectTests(unittest.TestCase):
         self._run()
         self.assertEqual(len(self.urls), before)                                           # 上市都有了；上櫃兩條路都不通，12 小時內不再問
         self.assertEqual(sum("tpex.org.tw" in u for u in self.urls), 1)
+
+    def test_older_days_come_after_the_recent_ones_a_few_per_round(self):
+        """最近 6 天先補好，再往回補到 DEEP_DAYS（K 線圖副圖「借券」），一輪最多 DEEP_PER_RUN 次；6 天外上櫃只看鏡像有哪些日子。"""
+        self.setDeep(20, 8)
+        old = margin_balance._recent_trading_days(NIGHT, 20)
+        self.otc = lambda day: OSError("擋")
+        self.mirror = {d: tpex(d) for d in old[:9]}
+        first = self._run()
+        self.assertEqual([x["date"] for x in first["saved"] if x["market"] == "TSE"][:6], DAYS)
+        have = module.stored(99)
+        self.assertEqual(sum(d not in DAYS for x in first["saved"] for d in [x["date"]]), 8)
+        self.assertTrue(all(len(have[d]) == 2 for d in DAYS))
+        for _ in range(3):                                                                  # 舊的 14 天上市＋3 天上櫃，一輪 8 次：3 輪以內補完
+            before = len(self.urls)
+            self._run()
+            self.assertLessEqual(sum("TWT93U" in u or "sbl-stock-20" in u for u in self.urls[before:]), 8)
+        have = module.stored(99)
+        self.assertEqual(sorted(have, reverse=True), old)
+        self.assertEqual([d for d in old if "OTC" in have[d]], old[:9])
+        self.assertEqual(sum("tpex.org.tw" in u for u in self.urls), 1)                     # 舊的日子不直接問櫃買
+        before = len(self.urls)
+        self._run()
+        self.assertFalse([u for u in self.urls[before:] if "TWT93U" in u])                  # 補完就不再問
+        self.assertEqual(module.collector_status()["storedDays"], 20)
+
+    def test_older_days_wait_until_the_recent_ones_are_fine(self):
+        self.setDeep(20, 8)
+        self.tse = lambda day: OSError("連不上") if day == DAYS[2] else twse(day)
+        self._run()
+        self.assertEqual(sorted(module.stored(99), reverse=True), DAYS[:2])                 # 最近的還沒好（出錯就停），舊的先不補
+
+    def test_older_day_without_data_does_not_block_the_rest(self):
+        self.setDeep(10, 4)
+        old = margin_balance._recent_trading_days(NIGHT, 10)
+        self.tse = lambda day: {"stat": "很抱歉，沒有符合條件的資料!"} if day == old[7] else twse(day)
+        for _ in range(12):
+            self._run()
+        self.assertEqual([d for d in old if d not in module.stored(99)], [old[7]])
+        self.assertEqual(sum(old[7].replace("-", "") in u for u in self.urls), module.DEEP_TRIES)
 
     def test_stored_in_shares(self):
         self._run()
@@ -173,6 +219,20 @@ class CollectTests(unittest.TestCase):
         self.tse = lambda day: twse(day)                                                   # 融資融券表說融券 5000 張，這張表寫 5000 股
         self.assertIn("對不上", self._run()["errors"][0])
         self.assertEqual(module.stored(), {})
+
+    def test_older_day_unit_checked_with_the_model_table(self):
+        """舊的日子官方融資融券表沒收：表上又沒寫單位時，用選股模型那份融券餘額（張）確認單位。"""
+        import stock_models
+
+        self.tse = lambda day: twse(day, unit="")
+        self.assertIn("沒寫單位", self._run()["errors"][0])
+        with database.get_connection() as connection:
+            stock_models._schema(connection)
+            connection.executemany("INSERT INTO model_short_daily VALUES (?, ?, ?)", [(d, c, n) for d in DAYS for c, n in (("9101", 5), ("9102", 3))])
+        self._run()
+        with database.get_connection() as connection:
+            rows = connection.execute("SELECT DISTINCT balance FROM sbl_daily WHERE stock_code = '9101'").fetchall()
+        self.assertEqual([tuple(r) for r in rows], [(115000,)])
 
     def test_status_survives_errors_and_is_served(self):
         with patch.object(module, "_default_fetcher", side_effect=OSError("連不上")), patch.object(module.time, "sleep"), \
