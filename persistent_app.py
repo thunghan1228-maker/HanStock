@@ -216,6 +216,9 @@ async def _persistent_lifespan(fastapi_app):
             from sbl_balance import start_sbl_collector
 
             start_sbl_collector()  # 借券賣出餘額：上市證交所直抓、上櫃走鏡像，開機 12 分鐘後才開始、盤中不抓（2026-12-27）
+            from old_chips import start_old_chips
+
+            start_old_chips()  # 以前（2025-10～2026-09）每一檔的法人、融資：鏡像上有就搬進來，只給 K 線圖副圖用；搬完就收工、盤中不搬（2027-01-01 使用者）
             from older_bars import start_older_bars
 
             start_older_bars()  # 更早的日K（2021 年起），只給選股頁條件的週線、月線用；開機 30 分鐘後、盤後慢慢補，補完就不再抓（2026-12-31 使用者）
@@ -2036,9 +2039,10 @@ def get_heilong(
 @app.get("/api/hub/bars-history/status")
 def get_bars_history_status() -> dict[str, Any]:
     """日K補到三年的進度（上市逐日、上櫃鏡像、還原事件）與目前涵蓋範圍。older＝更早的日K（2021 年起，只給選股頁條件的週線、月線用）補到哪裡。"""
+    import old_chips
     import older_bars
 
-    return {"status": "ok", **bars_history_status(), "coverage": bars_history_coverage(), "older": older_bars.status()}
+    return {"status": "ok", **bars_history_status(), "coverage": bars_history_coverage(), "older": older_bars.status(), "oldChips": old_chips.status()}
 
 
 @app.post("/api/hub/bars-history/run")

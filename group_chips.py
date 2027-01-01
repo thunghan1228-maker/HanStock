@@ -7,6 +7,7 @@
 - marginBal／shortBal／sblBal：融資、融券、借券賣出餘額（張）
 
 那天有資料的成分股，成交值要占全部成分股八成以上才給（上市、上櫃公布時間不一樣，只到一半就先不給，免得拿半份當全部）。
+法人買賣超例外：上市、上櫃的官方表都到齊的日子，表上沒有的股票就是法人沒有買賣，當 0、一定給。2026-09-08 以前的官方表在 old_chips（沒搬進來的日子用 stock_models 補過的）。
 餘額不能直接加：補資料的那天多了幾檔，整條線會憑空跳一階。所以用「最新一天的合計」往前扣每檔自己每天的增減（沒有資料的那幾天當成沒有變）。
 只讀資料庫和 data 分支，不抓永豐、不抓 FinMind。"""
 
@@ -30,6 +31,7 @@ FIELDS = ("instNet", "foreignNet", "trustNet", "dealerNet", "foreignAmt", "trust
 _lock = threading.Lock()
 _count: dict[str, Any] = {"at": None, "ok": False, "days": [], "rows": {}}
 _cache: OrderedDict[tuple, tuple[float, dict[str, dict[str, Any]]]] = OrderedDict()
+_full: set[str] = set()          # 上市、上櫃的法人表都到齊的日子（只會變多，看過的不再看）
 
 
 def _marks(codes: list[str]) -> str:
@@ -67,22 +69,37 @@ def _put(out: dict[str, dict[str, Any]], day: str, field: str, value: Any) -> No
     out.setdefault(day, {})[field] = value
 
 
+def _full_days(connection) -> set[str]:
+    """整個市場的法人表都有的日子：表上沒有的股票＝那天法人沒有買賣。"""
+    days = {str(r[0]) for r in connection.execute("SELECT DISTINCT trade_date FROM institutional_daily").fetchall()}
+    for day in days - _full:
+        if connection.execute("SELECT COUNT(DISTINCT market) FROM institutional_daily WHERE trade_date = ?", (day,)).fetchone()[0] >= 2:
+            _full.add(day)
+    return _full | {str(r[0]) for r in connection.execute("SELECT trade_date FROM old_chips_days").fetchall()}
+
+
 def _institutions(connection, codes: list[str], since: str, out: dict[str, dict[str, Any]]) -> None:
     """法人買賣超：官方表優先，沒有的日子用回補的（跟 stock_models.daily_extras 一樣）。"""
-    marks = _marks(codes)
+    marks, full = _marks(codes), _full_days(connection)
     rows = connection.execute(
         f"""WITH px AS MATERIALIZED (SELECT stock_code AS c, substr(bar_time, 1, 10) AS d, close AS p, close * volume AS v FROM bars_1d WHERE stock_code IN ({marks}) AND bar_time >= ?),
             net AS MATERIALIZED (
                 SELECT stock_code AS c, trade_date AS d, foreign_net AS f, trust_net AS t, dealer_net AS n FROM institutional_daily WHERE stock_code IN ({marks}) AND trade_date >= ?
                 UNION ALL
+                SELECT o.stock_code, o.trade_date, o.foreign_net, o.trust_net, o.dealer_net FROM old_chips_daily o WHERE o.stock_code IN ({marks}) AND o.trade_date >= ?
+                  AND NOT EXISTS (SELECT 1 FROM institutional_daily i WHERE i.trade_date = o.trade_date AND i.stock_code = o.stock_code)
+                UNION ALL
                 SELECT m.stock_code, m.trade_date, m.foreign_net, m.trust_net, m.dealer_net FROM model_inst_daily m WHERE m.stock_code IN ({marks}) AND m.trade_date >= ?
+                  AND m.trade_date NOT IN (SELECT trade_date FROM old_chips_days)
                   AND NOT EXISTS (SELECT 1 FROM institutional_daily i WHERE i.trade_date = m.trade_date AND i.stock_code = m.stock_code))
             SELECT px.d, SUM(px.v), SUM(CASE WHEN net.c IS NULL THEN 0 ELSE px.v END), SUM(ROUND(f / 1000.0)), SUM(ROUND(t / 1000.0)), SUM(ROUND(n / 1000.0)),
                    SUM(ROUND((f + t) / 1000.0)), SUM(f * p) / 1e8, SUM(t * p) / 1e8
             FROM px LEFT JOIN net ON net.c = px.c AND net.d = px.d GROUP BY px.d""",
-        (*codes, since, *codes, since, *codes, since)).fetchall()
+        (*codes, since, *codes, since, *codes, since, *codes, since)).fetchall()
     for day, total, have, f, t, n, ft, fa, ta in map(tuple, rows):
-        if f is None or not total or have < total * COVER:
+        if str(day) in full:
+            f, t, n, ft, fa, ta = (x or 0 for x in (f, t, n, ft, fa, ta))
+        elif f is None or not total or have < total * COVER:
             continue
         for field, value in (("foreignNet", int(f)), ("trustNet", int(t)), ("dealerNet", int(n)), ("instNet", int(ft)), ("foreignAmt", round(fa, 3)), ("trustAmt", round(ta, 3))):
             _put(out, str(day), field, value)
@@ -134,19 +151,23 @@ def daily(codes: list[str], since: str) -> dict[str, dict[str, Any]]:
             return hit[1]
     from chips_daily import _schema as chips_schema
     from margin_balance import _schema as margin_schema
+    from old_chips import schema as old_schema
     from sbl_balance import _schema as sbl_schema
     from stock_models import _schema as model_schema
 
     out: dict[str, dict[str, Any]] = {}
     marks = _marks(codes)
     with get_connection() as connection:
-        for schema in (model_schema, chips_schema, margin_schema, sbl_schema):
+        for schema in (model_schema, chips_schema, margin_schema, sbl_schema, old_schema):
             schema(connection)
         _institutions(connection, codes, since, out)
-        for column, table, field in (("margin_balance", "model_margin_daily", "marginBal"), ("short_balance", "model_short_daily", "shortBal")):
+        for column, was, table, field in (("margin_balance", "margin", "model_margin_daily", "marginBal"), ("short_balance", "short", "model_short_daily", "shortBal")):
             _balance(connection, f"""SELECT stock_code AS c, trade_date AS d, {column} AS b FROM margin_daily WHERE stock_code IN ({marks}) AND trade_date >= ?
+                UNION ALL SELECT o.stock_code, o.trade_date, o.{was} FROM old_chips_daily o WHERE o.stock_code IN ({marks}) AND o.trade_date >= ? AND o.{was} IS NOT NULL
+                  AND NOT EXISTS (SELECT 1 FROM margin_daily g WHERE g.trade_date = o.trade_date AND g.stock_code = o.stock_code)
                 UNION ALL SELECT m.stock_code, m.trade_date, m.balance FROM {table} m WHERE m.stock_code IN ({marks}) AND m.trade_date >= ?
-                  AND NOT EXISTS (SELECT 1 FROM margin_daily g WHERE g.trade_date = m.trade_date AND g.stock_code = m.stock_code)""", (*codes, since, *codes, since), field, out)
+                  AND m.trade_date NOT IN (SELECT trade_date FROM old_chips_days)
+                  AND NOT EXISTS (SELECT 1 FROM margin_daily g WHERE g.trade_date = m.trade_date AND g.stock_code = m.stock_code)""", (*codes, since, *codes, since, *codes, since), field, out)
         _balance(connection, f"SELECT stock_code AS c, trade_date AS d, (balance + 500) / 1000 AS b FROM sbl_daily WHERE stock_code IN ({marks}) AND trade_date >= ?", (*codes, since), "sblBal", out)
         try:
             _branches(connection, codes, out)
