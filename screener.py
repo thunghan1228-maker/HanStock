@@ -35,7 +35,7 @@ from database import get_connection, initialize_database
 from packed_rows import fetch_rows
 from heilong_backtest import _schema as _heilong_schema
 from single_flight import single_flight
-from stock_groups import SPECIAL_GROUP_NAMES, STOCK_GROUPS
+from stock_groups import FUTURES_GONE, SPECIAL_GROUP_NAMES, STOCK_GROUPS
 
 logger = logging.getLogger(__name__)
 TW_TZ = timezone(timedelta(hours=8))
@@ -110,7 +110,7 @@ def futures_sets(fetcher: Callable[[str], str] | None = None) -> tuple[set[str],
         source = "期交所"
     except Exception as exc:  # noqa: BLE001
         logger.info("taifex stock list unavailable: %s", exc)
-        std = {str(c).strip().upper() for c, _n in STOCK_GROUPS.get("股期標的", [])}
+        std = {str(c).strip().upper() for c, _n in STOCK_GROUPS.get("股期標的", [])} - set(FUTURES_GONE)
         mini, source = set(MINI_FUTURES_FALLBACK), "內建清單"
     with _lock:
         _futures.update({"at": time.time(), "std": std, "mini": mini, "source": source})

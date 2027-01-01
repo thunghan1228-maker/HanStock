@@ -39,6 +39,23 @@ class TradingEligibilityTests(unittest.TestCase):
         self.assertTrue(module.has_stock_futures(futures_code))
         self.assertFalse(module.has_stock_futures("非股期標的999"))
 
+    def test_expired_futures_contracts_do_not_count(self):
+        # 契約到期、期交所沒有再掛新月份：族群表還留著（訂閱照舊），「有沒有股期」三個地方都不算
+        import grail_radar
+        import screener
+        from stock_groups import FUTURES_GONE, STOCK_GROUPS
+
+        listed = {code for code, _name in STOCK_GROUPS["股期標的"]}
+        self.assertTrue(FUTURES_GONE)
+        with patch.dict(screener._futures, {"at": 0.0, "std": None, "mini": None, "source": ""}):
+            fallback, _mini, source = screener.futures_sets(lambda _url: "")
+        self.assertEqual(source, "內建清單")
+        for code in FUTURES_GONE:
+            self.assertIn(code, listed)
+            self.assertFalse(module.has_stock_futures(code))
+            self.assertNotIn(code, grail_radar._futures_codes())
+            self.assertNotIn(code, fallback)
+
     def test_reads_marginable_shortable_and_day_trade_from_contract(self):
         service = FakeService(FakeContract(margin_trading_balance=1, short_selling_balance=0, day_trade="Yes"))
         result = module.get_trading_eligibility("2330", service=service)

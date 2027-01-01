@@ -40,7 +40,7 @@ from typing import Any, Callable, Sequence
 import ma20_retest
 from database import get_connection, initialize_database
 from packed_rows import fetch_rows
-from stock_groups import SPECIAL_GROUP_NAMES, STOCK_GROUPS
+from stock_groups import FUTURES_GONE, SPECIAL_GROUP_NAMES, STOCK_GROUPS
 from trading_days import is_trading_day, previous_trading_day
 
 logger = logging.getLogger("hanstock.grail_radar")
@@ -566,7 +566,7 @@ def _prev_scores(day: str) -> dict[str, int]:
 
 
 def _futures_codes() -> set[str]:
-    return {str(code).strip().upper() for code, _name in STOCK_GROUPS.get("股期標的", [])}
+    return {str(code).strip().upper() for code, _name in STOCK_GROUPS.get("股期標的", [])} - set(FUTURES_GONE)
 
 
 _group_by_code: dict[str, str] = {}

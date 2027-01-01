@@ -28,11 +28,11 @@ from typing import Any, Callable, Iterable, Optional
 
 from shioaji_contracts import contracts_fetch_status, contracts_info, full_stock_contract, is_full_contract
 from stock_bar_bootstrap import _resolve_stock_contract
-from stock_groups import STOCK_GROUPS
+from stock_groups import FUTURES_GONE, STOCK_GROUPS
 
 _FUTURES_UNDERLYING_CODES = frozenset(
     str(code).strip().upper() for code, _name in STOCK_GROUPS.get("股期標的", [])
-)
+) - frozenset(FUTURES_GONE)
 
 logger = logging.getLogger("hanstock.trading_eligibility")
 _cache_lock = threading.Lock()
