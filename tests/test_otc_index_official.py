@@ -1,4 +1,4 @@
-"""櫃買指數官方收盤（otc_index_official.py）：月查詢解析、換掉每天最後一根的收盤、問不到就照舊。"""
+"""櫃買指數官方收盤（otc_index_official.py）：日 K 解析、換掉每天最後一根的收盤、問不到就照舊。"""
 
 from __future__ import annotations
 
@@ -12,12 +12,12 @@ import otc_index_official as official
 import persistent_app
 
 TW = timezone(timedelta(hours=8))
-PAYLOAD = {"stat": "ok", "tables": [{"title": "櫃買指數(月查詢)", "fields": ["日期", "開市", "最高", "最低", "收市", "漲/跌"], "data": [
-    ["2026/11/30", "101.00", "104.00", "99.00", "1,102.50", "1.00"],
-    ["115/12/01", "101.00", "104.00", "99.00", "100.50", "-2.00"],
-    ["2026/12/02", "", "", "", "", ""],
-    ["合計", "", "", "", "3", ""],
-]}]}
+PAYLOAD = {"status": "ok", "bars": [
+    {"ts": "2026-11-30T00:00:00+00:00", "open": 101.0, "high": 104.0, "low": 99.0, "close": 1102.5, "volume": 9},
+    {"ts": "2026-12-01T00:00:00+00:00", "open": 101.0, "high": 104.0, "low": 99.0, "close": 100.5, "volume": 9},
+    {"ts": "2026-12-02T00:00:00+00:00", "close": None},
+    {"ts": "2026-12-03T00:00:00+00:00", "open": 101.0, "high": 104.0, "low": 99.0, "close": 103.0, "volume": 0, "live": True},
+]}
 
 
 def ms(day: str, hour: int, minute: int) -> int:
@@ -42,21 +42,18 @@ class Clean(unittest.TestCase):
 
 
 class ParseTests(Clean):
-    def test_month_table(self) -> None:
-        self.assertEqual(official.parse_month(PAYLOAD), {"2026-11-30": 1102.5, "2026-12-01": 100.5})   # 西元、民國都認；空白、合計列不算
+    def test_daily_bars(self) -> None:
+        self.assertEqual(official.parse_daily(PAYLOAD), {"2026-11-30": 1102.5, "2026-12-01": 100.5})   # 沒有收盤的、即時拼出來的（live）不收
+        for bad in (None, [], {}, {"bars": None}, {"bars": [{"close": 3}]}, {"status": "error", "bars": []}):
+            self.assertEqual(official.parse_daily(bad), {})
 
-    def test_field_order_and_bad_payload(self) -> None:
-        swapped = {"tables": [{"fields": ["收市", "日期"], "data": [["100.5", "2026/12/01"]]}]}
-        self.assertEqual(official.parse_month(swapped), {"2026-12-01": 100.5})
-        for bad in (None, [], {}, {"tables": None}, {"tables": [{"fields": ["日期"], "data": [["2026/12/01"]]}]}, {"tables": [{"fields": ["日期", "收市"], "data": []}]}):
-            self.assertEqual(official.parse_month(bad), {})
-
-    def test_refresh_keeps_going_when_one_month_fails(self) -> None:
-        def fetcher(url: str):
-            if "2026/11/01" in url:
-                raise OSError("timeout")
-            return PAYLOAD
-        self.assertEqual(official.refresh(["2026-11", "2026-12"], fetcher), 2)
+    def test_refresh_survives_a_failed_request(self) -> None:
+        def broken(url: str):
+            raise OSError("timeout")
+        self.assertEqual(official.refresh(broken), 0)
+        seen = []
+        self.assertEqual(official.refresh(lambda url: seen.append(url) or PAYLOAD), 2)
+        self.assertTrue(seen[0].endswith("/api/idx-bars/otc?tf=1d"))
         self.assertEqual(official.close_of("2026-12-01", at("2026-12-02T09:30:00")), 100.5)
 
 
@@ -64,7 +61,7 @@ class WithOfficialCloseTests(Clean):
     def setUp(self) -> None:
         super().setUp()
         official._closes.update({"2026-12-01": 100.5, "2026-12-02": 103.0, "2026-12-03": 150.0})
-        quiet = patch("otc_index_official.ensure", return_value=[])
+        quiet = patch("otc_index_official.ensure", return_value=False)
         quiet.start()
         self.addCleanup(quiet.stop)
 
@@ -102,12 +99,13 @@ class EnsureTests(Clean):
 
     def test_asks_once_per_ten_minutes(self) -> None:
         official._closes["2026-12-01"] = 100.5
-        self.assertEqual(self.run_ensure(["2026-12-01"], "2026-12-02T09:00:00"), ([], 0))                               # 都有了，不問
-        self.assertEqual(self.run_ensure(["2026-12-01", "2026-12-02"], "2026-12-02T13:00:00"), ([], 0))                 # 今天還沒收盤，不問
-        self.assertEqual(self.run_ensure(["2026-11-30", "2026-12-02"], "2026-12-02T13:40:00"), (["2026-11", "2026-12"], 1))
-        self.assertEqual(self.run_ensure(["2026-11-30", "2026-12-02"], "2026-12-02T13:41:00"), ([], 0))                 # 10 分鐘內不重問
-        official._asked["2026-12"] -= official.RETRY_SECONDS
-        self.assertEqual(self.run_ensure(["2026-11-30", "2026-12-02"], "2026-12-02T13:51:00"), (["2026-12"], 1))
+        both = ["2026-12-01", "2026-12-02"]
+        self.assertEqual(self.run_ensure(["2026-12-01"], "2026-12-02T09:00:00"), (False, 0))    # 都有了，不問
+        self.assertEqual(self.run_ensure(both, "2026-12-02T13:00:00"), (False, 0))              # 今天還沒收盤，不問
+        self.assertEqual(self.run_ensure(both, "2026-12-02T13:40:00"), (True, 1))
+        self.assertEqual(self.run_ensure(both, "2026-12-02T13:41:00"), (False, 0))              # 10 分鐘內不重問
+        official._asked["at"] -= official.RETRY_SECONDS
+        self.assertEqual(self.run_ensure(both, "2026-12-02T13:51:00"), (True, 1))
 
 
 class EndpointTests(Clean):
@@ -130,7 +128,7 @@ class EndpointTests(Clean):
             def get_status(self):
                 return {}
         official._closes.update({self.d1: 100.0, self.d2: 102.0})
-        for target, value in (("persistent_app.get_otc_index_hub", Hub()), ("persistent_app._should_hold_previous_ranking", True), ("otc_index_official.ensure", [])):
+        for target, value in (("persistent_app.get_otc_index_hub", Hub()), ("persistent_app._should_hold_previous_ranking", True), ("otc_index_official.ensure", False)):
             p = patch(target, return_value=value)
             p.start()
             self.addCleanup(p.stop)
