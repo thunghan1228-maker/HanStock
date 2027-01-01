@@ -101,6 +101,7 @@ from main_force_flip_signals import (
 from history_quota import history_quota
 from otc_index import OTC_INDEX_DISPLAY_NAME, OTC_INDEX_HUB_CODE, TW_TZ, taipei_trade_date
 from otc_index_hub import get_otc_index_hub
+from otc_index_official import close_of as otc_official_close, with_official_close
 from otc_index_service import get_otc_index_service
 from otc_index_store import save_index_bars_5m
 from stock_history_service import get_stock_history_bars_1m, get_stock_history_bars_5m
@@ -1285,7 +1286,7 @@ def get_otc_index_bars(
 ) -> dict[str, Any]:
     """櫃買指數今日正式 5 分 K。"""
     hub = get_otc_index_hub()
-    bars = hub.get_bars_5m(include_current=include_current)
+    bars = with_official_close(hub.get_bars_5m(include_current=include_current))   # 每天最後一根收在官方收盤（2027-01-01）
     return {
         "status": "ok",
         "code": OTC_INDEX_HUB_CODE,
@@ -1302,7 +1303,7 @@ def get_otc_index_bars(
 def get_otc_index_bars_1m(include_current: bool = Query(default=True)) -> dict[str, Any]:
     """櫃買指數今日正式 1 分 K。"""
     hub = get_otc_index_hub()
-    bars = hub.get_bars_1m(include_current=include_current)
+    bars = with_official_close(hub.get_bars_1m(include_current=include_current))
     return {
         "status": "ok",
         "code": OTC_INDEX_HUB_CODE,
@@ -1329,7 +1330,7 @@ def get_otc_index_strength() -> dict[str, Any]:
     另外篩today_bars只給這個門檻用。
     """
     hub = get_otc_index_hub()
-    bars = hub.get_bars_5m(include_current=True)
+    bars = with_official_close(hub.get_bars_5m(include_current=True))   # 2027-01-01：收盤價、昨收用官方的，不是 13:30 以前最後一筆
     quote = hub.get_latest_quote()
     now = datetime.now(TW_TZ)
     today = now.strftime("%Y-%m-%d")
@@ -1347,6 +1348,8 @@ def get_otc_index_strength() -> dict[str, Any]:
             held_from, today = today, last_day
             today_bars = [b for b in bars if taipei_trade_date(int(b["ts"])) == today]
             quote = None
+    if quote and otc_official_close(today) is not None:
+        quote = None    # 今天的官方收盤公布了：用官方的（已經換進最後一根 K 棒），不再用收盤前後最後一筆報價
     # 櫃買指數今天的漲跌幅（盤中打 333 的「漲幅 ≥ 櫃買%」用）：昨收＝上一個交易日最後一根 5 分 K 的收盤。
     prev_bars = [b for b in bars if taipei_trade_date(int(b["ts"])) < today]
     prev_close = float(prev_bars[-1]["close"]) if prev_bars else None
