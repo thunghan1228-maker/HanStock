@@ -42,7 +42,7 @@ logger = logging.getLogger("hanstock.pick_conds")
 TW_TZ = timezone(timedelta(hours=8))
 
 VERSION = 1
-RULES_VERSION = 7                  # 規則改了就加一：存著的全部重算
+RULES_VERSION = 8                  # 規則改了就加一：存著的全部重算
 FRAMES = ("d", "w", "m")
 MA = "ma_"                         # 資料庫裡換參數原料那幾份叫 ma_d、ma_w、ma_m
 ETF = "etf_"                       # ETF 那幾份叫 etf_d、etf_ma_d…

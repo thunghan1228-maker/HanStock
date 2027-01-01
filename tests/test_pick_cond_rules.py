@@ -719,6 +719,15 @@ class CloudTests(Base):
         self.up("cloud2_on", climb)
         self.no("cloud2_touch", climb)                                                    # 一起往上彎，但三條都分開
 
+    def test_glue_on_the_chart_title(self):
+        """K 線圖標題列的「二線貼合」：一條動、另一條沒動也算；兩條反方向、都沒動不算。"""
+        half = path([110.0] * 2 + [100.0] * 51 + [103])                                   # 52 根裡的最高還是 110：第二條沒動，轉換線、樞紐線一起往上
+        self.up("cloud2_glue", half)
+        self.no("cloud2_touch", half)
+        self.up("cloud2_glue", path([100.0] * 52 + [103]))                                # 兩條都動：兩邊都算
+        self.no("cloud2_glue", path([100.0 + i for i in range(53)]))                      # 三條都分開
+        self.no("cloud2_glue", path([100.0] * 53))                                        # 都沒動
+
     def test_conversion_line(self):
         self.up("conv_on", path([90.0] * 10 + [100.0] * 16))
         self.no("conv_on", path([100.0] * 26))                                            # 一樣高：兩邊都不算
@@ -842,7 +851,10 @@ def by_hand(bars, fox):
         lamps = [k for k in range(apart + 1) if first4(last - k) == s]
         return mark(s) if start <= apart and any(min(start, k) == 0 for k in lamps) else 0
 
-    touch = cloud(last) if mid(26, last) == mid(52, last) or mid(9, last) == mid(26, last) else 0
+    stuck = mid(26, last) == mid(52, last) or mid(9, last) == mid(26, last)
+    touch = cloud(last) if stuck else 0
+    moves = {(x > 1e-9) - (x < -1e-9) for x in (mid(9, last) + mid(26, last) - mid(9, last - 1) - mid(26, last - 1), mid(52, last) - mid(52, last - 1))} - {0}
+    glue = moves.pop() if stuck and len(moves) == 1 else 0
     def gap(n, i):
         return ema(n, i) - sum(C[i - n + 1:i + 1]) / n
 
@@ -854,7 +866,7 @@ def by_hand(bars, fox):
     want = {"yb_on": mark(yellow(last)), "yb_new": fresh(yellow), "bl3_open": mark(three(last)), "bl3_new": fresh(three), "bl3_new3": fresh(three, 3),
             "yy_on": mark(out(ema(3, last), 50, 3, last)), "fish_on": mark(fish.pop() if len(fish) == 1 else 0),
             "gate_on": mark(gate(last)), "gate_new": fresh(gate), "gate_new3": fresh(gate, 3), "gate_gone": gone(1), "gate_gone3": gone(3), "gate_lamp": meet(0), "gate_lamp3": meet(3),
-            "cloud2_on": mark(cloud(last)), "cloud2_new": fresh(cloud), "cloud2_touch": mark(touch), "conv_on": mark(conv[0]), "conv_new": mark(conv[0]) if conv[0] != conv[1] else 0,
+            "cloud2_on": mark(cloud(last)), "cloud2_new": fresh(cloud), "cloud2_touch": mark(touch), "cloud2_glue": mark(glue), "conv_on": mark(conv[0]), "conv_new": mark(conv[0]) if conv[0] != conv[1] else 0,
             "lamp_first": mark(first4(last)), "fox_bl": mark(fox) & mark(four[0]), "fox_or_bl": mark(fox) | mark(four[0])}
     want.update({f"quad{n}": (four.count(1) >= n) + 2 * (four.count(-1) >= n) for n in (2, 3, 4)})
     return want
@@ -933,6 +945,15 @@ class LampTests(Base):
         self.no("purple", path([100.0] * 13 + [101, 102, 103, 103, 104, 105, 106]))       # 中間斷過，重新數
         self.up("purple", path([100.0] * 13 + [101, 102, 101, 103, 104, 105, 106]))       # 斷掉以後再亮的不是翻過來的：第一根也算
         self.up("purple", path([100.0] * 13 + [95] + up))                                 # 從地燈翻過來
+
+    def test_lit_two_or_three_days(self):
+        """標題列的「連2天燈」「連3天燈」：跟淡紫同一個數法，2 根以上、3 根以上。"""
+        flat = [100.0] * 16
+        for n in (1, 2, 3, 4):                                                            # 翻過來那一根之後又連 n 根
+            bars = path(flat + [101.0 + i for i in range(n + 1)])
+            for least in (2, 3):
+                (self.up if n >= least else self.no)(f"lamp_run{least}", bars)
+        self.no("lamp_run2", path(flat + [101, 102, 103, 103]))                           # 今天沒亮
 
     def test_four_lamps_in_a_row(self):
         for n in (2, 3, 4, 5):
