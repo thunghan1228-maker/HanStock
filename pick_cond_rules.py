@@ -215,8 +215,21 @@ class Series:
 
     def touch(self, i: int) -> int:
         """二線貼合：2 雲帶一起彎，而且樞紐線貼在 52 根中間值上、或轉換線貼在樞紐線上（一樣高）。"""
+        return self.cloud(i) if self.stuck(i) else 0
+
+    def stuck(self, i: int) -> bool:
+        """樞紐線貼在 52 根中間值上，或轉換線貼在樞紐線上（一樣高）；不看往哪邊彎。"""
         t, k, b = (self.mid(n, i) for n in CLOUD)
-        return self.cloud(i) if same(k, b) or same(t, k) else 0
+        return same(k, b) or same(t, k)
+
+    def touch_loose(self, i: int) -> int:
+        """K 線圖標題列的「二線貼合」：跟 touch 一樣，只是 2 雲帶有一條往這一邊動、另一條沒往反方向就算（網頁 kitMaRules 的 glue）。"""
+        if not self.stuck(i):
+            return 0
+        t, k, b = CLOUD
+        now, before = [(self.mid(t, j) + self.mid(k, j), self.mid(b, j)) for j in (i, i - 1)]
+        up, down = any(map(gt, now, before)), any(map(gt, before, now))
+        return up - down
 
     def squeezed(self, i: int) -> bool:
         """帶寬（標準差 ÷ 中軌）排在最近 120 根（含這根）最窄的 20%。"""
@@ -1127,6 +1140,7 @@ rule("fox_or_bl", 51)(lambda t, i: side(t.fox(i)) | side(t.yellow(i)))
 rule("cloud2_on", 53)(lambda t, i: side(t.cloud(i)))
 rule("cloud2_new", 54)(lambda t, i: _new(t.cloud, i))
 rule("cloud2_touch", 53)(lambda t, i: side(t.touch(i)))
+rule("cloud2_glue", 53)(lambda t, i: side(t.touch_loose(i)))          # K 線圖標題列的「二線貼合」
 
 
 @rule("conv_on", 26)
@@ -1190,6 +1204,8 @@ def _lamp4_dense(t: Series, i: int) -> int:
 rule("lamp4_buy", 57)(lambda t, i: side(t.buy_point(i)))              # 前 4 天燈起買點
 rule("lamp_stair", 56)(lambda t, i: side(t.stair(i)))                   # 4 樓梯呈多：四組方向一致
 rule("stair4_new", 57)(lambda t, i: _new(t.stair, i))
+for _n in (2, 3):                                                      # K 線圖標題列的「連2天燈」「連3天燈」；連 4 根以上就是下面的 purple
+    rule(f"lamp_run{_n}", 14 + _n)(lambda t, i, n=_n: side(t.lit_run(i)) if abs(t.lit_run(i)) >= n else 0)
 rule("purple", 18)(lambda t, i: side(t.lit_run(i)) if abs(t.lit_run(i)) >= 4 else 0)      # 連續 4 根以上都亮燈（幾盞都算、翻過來的那一根不算）
 
 
