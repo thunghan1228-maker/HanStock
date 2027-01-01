@@ -518,7 +518,7 @@ def summary_payload(day: str | None = None, *, start: bool = True) -> dict[str, 
 
 
 def bars_payload(key: str, limit: int = 260, *, start: bool = True) -> dict[str, Any]:
-    """一個族群指數的日K（舊到新，格式跟個股日K一樣）＋成分股股本（前端盤中用即時報價接今天那根；等權的 xq: 每檔都給 1）。"""
+    """一個族群指數的日K（舊到新，格式跟個股日K一樣，籌碼欄位見 group_chips）＋成分股股本（前端盤中用即時報價接今天那根；等權的 xq: 每檔都給 1）。"""
     from fundamentals_daily import shares_map
 
     if start:
@@ -540,6 +540,10 @@ def bars_payload(key: str, limit: int = 260, *, start: bool = True) -> dict[str,
     else:
         chain = load_chain()
         group = parse_groups(chain).get(key) if chain else None
+    if group:
+        from group_chips import attach
+
+        attach(bars, group["codes"])          # 主力、外資、投信、融資…：成分股加總（網頁的副圖用，2027-01-01 使用者）
     members: list[list[Any]] = []
     is_equal = key.startswith("xq:")
     if group and is_equal:
