@@ -44,6 +44,9 @@ class FakeHub:
 class OtcIndexStrengthEndpointTests(unittest.TestCase):
     def setUp(self) -> None:
         self.client = TestClient(persistent_app.app)
+        quiet = patch("otc_index_official.ensure", return_value=[])   # 測試不出去問官方收盤
+        quiet.start()
+        self.addCleanup(quiet.stop)
         self.today = datetime.now(TW).date()
         self.yesterday = self.today - timedelta(days=1)
 
