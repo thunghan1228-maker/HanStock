@@ -669,7 +669,7 @@ def chips_daily(trade_date: str | None = None) -> dict[str, Any]:
             **(quotes.get(code) or {"close": None, "prevClose": None, "changePct": None, "volume": None}),
         }
         for m in MEASURES:
-            entry[m] = round(row_inst[m] / 1000, 1) if row_inst else None   # 張
+            entry[m] = round(row_inst[m] / 1000, 3) if row_inst else None   # 張；2027-01-02 例行檢查：只留一位的話，前端再四捨五入一次會差 1 張（383,460 股 → 383.5 → 384）
         entry["retail"] = _retail(row_inst["foreign"], row_inst["trust"]) if row_inst else None
         entry["mf"] = row_mf
         sc = scores.get(code)

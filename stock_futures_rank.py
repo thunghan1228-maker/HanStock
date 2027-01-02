@@ -70,9 +70,12 @@ def _schema(connection) -> None:
             near_last REAL,
             near_change_pct REAL,
             updated_at TEXT NOT NULL,
+            near_volume INTEGER,
             PRIMARY KEY (trade_date, contract)
         )"""
     )
+    if "near_volume" not in {str(r["name"]) for r in connection.execute("PRAGMA table_info(stock_futures_daily)").fetchall()}:   # 2027-01-02 加的欄位
+        connection.execute("ALTER TABLE stock_futures_daily ADD COLUMN near_volume INTEGER")
     connection.execute(
         """CREATE TABLE IF NOT EXISTS stock_futures_large (
             trade_date TEXT NOT NULL,
@@ -155,7 +158,7 @@ def parse_daily(payload: Any, mapping: dict[str, dict[str, Any]]) -> tuple[str |
         if oi is not None:
             a["oi"] = (a["oi"] or 0) + oi
         if a["near"] is None or month < a["near"]["month"]:
-            a["near"] = {"month": month, "last": _float(r.get("Last")), "pct": _float(r.get("%"))}
+            a["near"] = {"month": month, "last": _float(r.get("Last")), "pct": _float(r.get("%")), "volume": volume}
     rows = [a for a in agg.values() if a["volume"] > 0 or a["oi"]]
     return day, rows
 
@@ -265,9 +268,9 @@ def save(trade_date: str, rows: list[dict[str, Any]]) -> int:
         connection.execute("DELETE FROM stock_futures_daily WHERE trade_date = ?", (trade_date,))
         connection.executemany(
             """INSERT INTO stock_futures_daily (trade_date, contract, stock_code, stock_name, shares, volume, night_volume, open_interest,
-                   near_month, near_last, near_change_pct, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   near_month, near_last, near_change_pct, near_volume, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             [(trade_date, r["contract"], r["code"], r["name"], r["shares"], r["volume"], r["night"], r["oi"],
-              (r["near"] or {}).get("month"), (r["near"] or {}).get("last"), (r["near"] or {}).get("pct"), now) for r in rows],
+              (r["near"] or {}).get("month"), (r["near"] or {}).get("last"), (r["near"] or {}).get("pct"), (r["near"] or {}).get("volume"), now) for r in rows],
         )
     return len(rows)
 
@@ -379,6 +382,18 @@ def payload(top: int = TOP) -> dict[str, Any]:
     total = sum(int(r["volume"]) for r in rows)
     return {"status": "ok", "date": dates[0], "prevDate": dates[1] if len(dates) > 1 else None, "top": top,
             "contracts": len(rows), "totalVolume": total, "rows": out, **_flows(top), **{k: _state.get(k) for k in ("lastRunAt",)}}
+
+
+def near_volumes() -> dict[str, Any]:
+    """最新一個交易日每個股期近月、日盤的官方成交量：{代號: [到期月份, 口數]}（2027-01-02 例行檢查：期交所即時那份讀不到時改用 Yahoo，
+    收盤後的量比官方日K 少，最多少兩成；自選股、看盤版面收盤後改用這份）。沒有存到近月量的舊日子、沒成交的不列。只讀資料庫。"""
+    dates = stored_dates(1)
+    if not dates:
+        return {"status": "empty", "date": None, "volumes": {}}
+    with get_connection() as connection:
+        rows = connection.execute(
+            "SELECT contract, near_month, near_volume FROM stock_futures_daily WHERE trade_date = ? AND near_volume > 0 ORDER BY contract", (dates[0],)).fetchall()
+    return {"status": "ok" if rows else "empty", "date": dates[0], "volumes": {str(r["contract"]): [str(r["near_month"]), int(r["near_volume"])] for r in rows}}
 
 
 # ------------------------------------------------------------------ 即時（2026-11-23 使用者：盤前撮合了，期貨那欄也沒動）

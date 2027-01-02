@@ -159,7 +159,7 @@ class CollectAndPayloadTests(unittest.TestCase):
         self.assertEqual((tsmc["close"], tsmc["prevClose"], tsmc["changePct"], tsmc["volume"]), (1020.0, 1000.0, 2.0, 25000))
         lk = data["stocks"]["6207"]
         self.assertEqual(lk["market"], "OTC")
-        self.assertEqual(lk["foreign"], -46.9)
+        self.assertEqual(lk["foreign"], -46.913)   # 2027-01-02：留到股（原本只留一位，前端再四捨五入一次會差 1 張）
         self.assertEqual(lk["streak"]["foreign"], -2)
         self.assertEqual(lk["mf"]["net"], -200)
         self.assertEqual(lk["streak"]["mf"], -1)

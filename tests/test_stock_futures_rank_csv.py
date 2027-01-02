@@ -61,7 +61,7 @@ class CsvParseTests(unittest.TestCase):
         cdf = {r["contract"]: r for r in parsed}["CDF"]
         self.assertEqual(day, "2026-12-11")
         self.assertEqual((cdf["volume"], cdf["night"], cdf["oi"]), (14065 + 3428 + 6398 + 754, 3428 + 754, 17888 + 10316))   # 價差那列不算
-        self.assertEqual(cdf["near"], {"month": "202612", "last": 2009.0, "pct": -5.06})
+        self.assertEqual(cdf["near"], {"month": "202612", "last": 2009.0, "pct": -5.06, "volume": 14065})
 
     def test_target_day(self):
         self.assertEqual(module.target_day(datetime(2026, 12, 11, 14, 0, tzinfo=TW)), "2026-12-11")

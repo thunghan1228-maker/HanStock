@@ -226,6 +226,36 @@ class OtcMirrorTests(BaseCase):
             again = module.repair_otc_from_mirror(date(2026, 10, 20), raw=self.mirror({"2026-10": month}))
         self.assertEqual((again["filled"], again.get("renamed")), (0, None))
 
+    def test_reference_price_after_days_without_a_trade(self) -> None:
+        # 2027-01-02 例行檢查：上櫃冷門股前幾天沒成交，官方漲跌是跟改過的參考價比；我們跟上一次成交的收盤比（-0.51% 對官方 -5.35%）
+        import chips_daily
+        from official_daily_bars import _save_day
+
+        def bar(code: str, day: int, close: float) -> dict:
+            return {"stock_code": code, "stock_name": code, "market": "OTC", "time": datetime(2026, 10, day, tzinfo=UTC),
+                    "open": close, "high": close, "low": close, "close": close, "volume": 1}
+
+        def quote(code: str, close: float, change: float | None) -> list:
+            return [code, code, close, close, close, close, change, 1000]
+
+        # 9901＝停兩天再成交，參考價從 19.7 改成 20.7；9902＝每天都有成交；9903＝停一天，官方寫 0（不比價）；9904＝停一天，參考價沒改
+        traded = {"9901": {15: (19.7, 0.1), 20: (19.6, -1.1)}, "9902": {15: (50.0, 1.0), 16: (51.0, 1.0), 19: (51.0, 0.0), 20: (52.0, 1.0)},
+                  "9903": {16: (30.0, 0.5), 20: (29.0, 0.0)}, "9904": {16: (40.0, 0.5), 20: (42.0, 2.0)}}
+        _save_day([bar(code, d, c) for code, days in traded.items() for d, (c, _chg) in days.items()])
+        month = {"month": "2026-10", "days": {f"2026-10-{d}": [quote(code, *days[d]) for code, days in traded.items() if d in days]
+                                              + [["9905", "沒成交", None, None, None, None, None, 0]] for d in (15, 16, 19, 20)}}
+        codes = sorted(traded)
+        before = chips_daily.daily_quotes("2026-10-20", codes)
+        self.assertEqual(before["9901"]["changePct"], -0.51)
+        with patch.object(module, "market_days", return_value=list(month["days"])):
+            result = module.repair_otc_from_mirror(date(2026, 10, 20), raw=self.mirror({"2026-10": month}))
+            self.assertEqual(module.repair_otc_from_mirror(date(2026, 10, 20), raw=self.mirror({"2026-10": month}))["idleRefs"], 1)   # 再跑一次一樣
+        self.assertEqual(result["idleRefs"], 1)
+        after = chips_daily.daily_quotes("2026-10-20", codes)
+        self.assertEqual((after["9901"]["prevClose"], after["9901"]["changePct"]), (20.7, -5.31))
+        self.assertEqual({c: after[c] for c in codes[1:]}, {c: before[c] for c in codes[1:]})                # 其他檔不變
+        self.assertEqual(price_adjust.load_events(["9901"]), {})                                            # 不是分割、減資：日K 不還原
+
     def test_repair_does_not_fill_todays_row_when_it_equals_yesterdays_quote(self) -> None:
         from official_daily_bars import _save_day
 

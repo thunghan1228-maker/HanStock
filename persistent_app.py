@@ -430,7 +430,7 @@ def _eligibility_codes() -> list[str]:
     return sorted(codes)
 
 
-_market_codes_cache: dict[str, Any] = {"at": float("-inf"), "codes": []}
+_market_codes_cache: dict[str, Any] = {"at": float("-inf"), "codes": [], "otc": []}
 MARKET_CODES_TTL_SECONDS = 600
 
 
@@ -445,12 +445,20 @@ def _market_stock_codes() -> list[str]:
     try:
         from grail_radar import _universe
 
-        codes = sorted(_universe())
+        universe = _universe()
+        codes = sorted(universe)
+        otc = [code for code in codes if (universe[code] or {}).get("market") == "OTC"]
     except Exception:  # noqa: BLE001
         logging.getLogger("hanstock.persistent_app").exception("[Eligibility] 全市場代號清單讀不到")
-        codes = list(_market_codes_cache["codes"])
-    _market_codes_cache.update({"at": now, "codes": codes})
+        codes, otc = list(_market_codes_cache["codes"]), list(_market_codes_cache.get("otc") or [])
+    _market_codes_cache.update({"at": now, "codes": codes, "otc": otc})
     return list(codes)
+
+
+def _market_otc_codes() -> list[str]:
+    """全市場裡哪些是上櫃（其餘是上市），跟上面那份清單同一次讀、同一個快取（2027-01-02 選股名單的「只看上市／只看上櫃」）。"""
+    _market_stock_codes()
+    return list(_market_codes_cache.get("otc") or [])
 
 
 @app.get("/api/hub/stock-flags/market")
@@ -461,6 +469,7 @@ def get_stock_flags_market() -> dict[str, Any]:
     rows[代號] = [可融資, 可融券, 現股當沖, 處置, 注意, 暫停交易, 處置到哪一天]：
       可融資／可融券 1＝可、0＝停資／停券、null＝還不知道；現股當沖 "yes"（可先買也可先賣）、"onlybuy"（只能先買後賣）、"no"、null；
       其餘 1／0，處置到期日沒有就是 null。還不知道、也不是處置股的不列。
+    otc＝上櫃股票的代號（不管 rows 有沒有列；不在裡面的四碼股票就是上市），讀不到是空的。
     只讀背景查好的快取（族群那些有信用額度查詢，其餘只讀登入時下載好的合約資訊），請求路徑不碰永豐。"""
     from stock_trading_eligibility import market_eligibility_status, market_short_rule
 
@@ -508,6 +517,7 @@ def get_stock_flags_market() -> dict[str, Any]:
         "infoDate": max(info_dates, key=lambda d: (info_dates[d], d)) if info_dates else None,   # 券商這份資料大多是哪一天的
         "count": len(rows),
         "total": len(codes),
+        "otc": _market_otc_codes(),
         "unknown": unknown,
         "rows": rows,
         "warmer": market_eligibility_status(),
@@ -1750,6 +1760,14 @@ def get_stock_futures_rank(top: int = Query(30, ge=5, le=100)) -> dict[str, Any]
     """股票期貨成交量排行（2026-11-22 使用者：股票期貨成交量大的前 30 名）：期交所每日行情，契約為單位（一般、小型分開），
     成交量＝全部月份、前一晚盤後＋當天一般時段；附未平倉、近月收盤與漲跌幅、前一個交易日的量與名次。"""
     return stock_futures_payload(top)
+
+
+@app.get("/api/hub/stock-futures-volumes")
+def get_stock_futures_volumes() -> dict[str, Any]:
+    """每個股期近月、日盤的官方成交量（最新一個交易日，13:50 以後公布）：自選股、看盤版面收盤後的「總量」用（2027-01-02）。只讀資料庫。"""
+    from stock_futures_rank import near_volumes
+
+    return near_volumes()
 
 
 @app.get("/api/hub/stock-futures-live")

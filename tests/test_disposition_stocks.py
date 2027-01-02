@@ -265,6 +265,7 @@ class StockFlagsEndpointTests(unittest.TestCase):
         eligibility_module.clear_trading_eligibility_cache()
         with patch.object(persistent_app, "start_trading_eligibility_warmer", lambda *a, **k: False), \
                 patch.object(persistent_app, "_market_stock_codes", lambda: ["9901", "9902", "9903", "9904", "9905"]), \
+                patch.object(persistent_app, "_market_otc_codes", lambda: ["9902", "9904"]), \
                 patch.object(persistent_app, "_group_stock_codes", lambda: ["2317"]):
             eligibility_module.warm_market_eligibility(["9901", "9902", "9903"], service=service)
             resp = self.client.get("/api/hub/stock-flags/market")
@@ -280,6 +281,7 @@ class StockFlagsEndpointTests(unittest.TestCase):
         self.assertNotIn("2317", data["rows"])                                            # 族群的也在範圍內，沒暖到一樣不列
         self.assertEqual((data["total"], data["count"], data["unknown"]), (6, 4, 3))
         self.assertEqual(data["infoDate"], "2026-12-24")
+        self.assertEqual(data["otc"], ["9902", "9904"])                                   # 哪些是上櫃：rows 還沒列的也算
         self.assertEqual(data["warmer"]["resolved"], 3)
 
     def test_market_flags_use_margin_shortable_only_when_it_matches_credit_and_skip_guessed_rows(self) -> None:
@@ -316,13 +318,15 @@ class StockFlagsEndpointTests(unittest.TestCase):
         import grail_radar
 
         persistent_app._market_codes_cache.update({"at": float("-inf"), "codes": []})
-        with patch.object(grail_radar, "_universe", lambda: {"9902": {}, "9901": {}}):
-            self.assertEqual(persistent_app._market_stock_codes(), ["9901", "9902"])
+        with patch.object(grail_radar, "_universe", lambda: {"9902": {"market": "OTC"}, "9901": {"market": "TSE"}, "9903": {}}):
+            self.assertEqual(persistent_app._market_stock_codes(), ["9901", "9902", "9903"])
         with patch.object(grail_radar, "_universe", side_effect=RuntimeError("不該再讀")):
-            self.assertEqual(persistent_app._market_stock_codes(), ["9901", "9902"])       # 10 分鐘內不重讀
+            self.assertEqual(persistent_app._market_stock_codes(), ["9901", "9902", "9903"])       # 10 分鐘內不重讀
+            self.assertEqual(persistent_app._market_otc_codes(), ["9902"])                         # 上櫃的那幾檔跟著同一份快取
             persistent_app._market_codes_cache["at"] = float("-inf")
-            self.assertEqual(persistent_app._market_stock_codes(), ["9901", "9902"])       # 讀不到：沿用上一份
-        persistent_app._market_codes_cache.update({"at": float("-inf"), "codes": []})
+            self.assertEqual(persistent_app._market_otc_codes(), ["9902"])                         # 讀不到：沿用上一份
+            self.assertEqual(persistent_app._market_stock_codes(), ["9901", "9902", "9903"])
+        persistent_app._market_codes_cache.update({"at": float("-inf"), "codes": [], "otc": []})
 
     def test_disposition_level_from_contract_info_counts_as_disposition(self) -> None:
         import stock_trading_eligibility as eligibility_module

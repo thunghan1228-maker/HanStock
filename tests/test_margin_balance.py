@@ -47,6 +47,20 @@ class ParseTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             module.parse_twse_margn(bad)
 
+    def test_twse_margn_all_includes_etfs(self) -> None:
+        # 2027-01-02 例行檢查：0050 的日K 沒有融資、融券（只抓「股票」那一類）→ 抓全部。全部那份前面多一張市場合計的統計表
+        self.assertIn("selectType=ALL", module.TWSE_MARGN_URL)
+        payload = twse_payload("2026-12-31")
+        payload["tables"] = [{"title": "信用交易統計", "fields": ["項目", "買進", "賣出", "現金(券)償還", "前日餘額", "今日餘額"],
+                              "data": [["融資(交易單位)", "1", "1", "1", "9,000,000", "9,100,000"], ["融資金額(仟元)", "1", "1", "1", "1", "900,000,000"]]},
+                             {**payload["tables"][1], "title": "融資融券彙總 (全部)", "data": [
+                                 ["0050", "元大台灣50", "440", "1,758", "205", "50,204", "48,681", "6,781,000", "16", "9", "1", "617", "609", "6,781,000", "236", " "],
+                                 *payload["tables"][1]["data"]]}]
+        day, rows = module.parse_twse_margn(payload)
+        self.assertEqual((day, [r["code"] for r in rows]), ("2026-12-31", ["0050", "2408", "2303"]))
+        self.assertEqual({k: rows[0][k] for k in ("buy", "sell", "repay", "prev", "balance", "limit", "short")},
+                         {"buy": 440, "sell": 1758, "repay": 205, "prev": 50204, "balance": 48681, "limit": 6781000, "short": 609})
+
     def test_tpex_margin(self) -> None:
         day, rows = module.parse_tpex_margin(tpex_payload("2026-10-22"))
         self.assertEqual(day, "2026-10-22")
@@ -153,6 +167,33 @@ class CollectTests(unittest.TestCase):
     def test_status_endpoints(self) -> None:
         client = TestClient(persistent_app.app)
         self.assertEqual(client.get("/api/hub/margin-balance/status").json()["status"], "ok")
+
+    def test_etf_rows_reach_the_chart_but_not_the_stock_lists(self) -> None:
+        import heilong_backtest
+        import pick_cond_chips
+        import stock_models
+        from database import save_bars
+
+        days = ["2026-10-22", "2026-10-21", "2026-10-20", "2026-10-19", "2026-10-16", "2026-10-15", "2026-10-14", "2026-10-13"]
+        row = lambda code, bal, prev, short: {"code": code, "buy": 1, "sell": 1, "repay": 0, "prev": prev, "balance": bal, "limit": 1000, "short": short}  # noqa: E731
+        for code in ("9101", "9102", "0050"):
+            save_bars("bars_1d", code, [{"time": datetime.fromisoformat(d).replace(tzinfo=timezone.utc), "open": 10, "high": 11, "low": 9, "close": 10, "volume": 900} for d in days])
+        for i, d in enumerate(days):
+            module.save_margin(d, "TSE", [row("9101", 500 - i, 499 - i, 50 - i), row("9102", 300 + i, 301 + i, 9)], "twse")
+            module.save_margin(d, "OTC", [row("9191", 1, 1, 0)], "tpex")
+
+        def conds():
+            with database.get_connection() as connection:
+                return pick_cond_chips.build(connection, days[0], ["9101", "9102"], days)["conds"]
+
+        before = conds()
+        self.assertEqual((before["mg_3_u"], before["mg_3_d"]), ([0], [1]))
+        for i, d in enumerate(days):
+            module.save_margin(d, "TSE", [row("0050", 900 - i * 9, 890 - i * 9, 90 - i)], "twse")
+        self.assertEqual(conds(), before)                                            # 選股條件（融資連買、使用率前幾名、資券同增）照舊
+        self.assertEqual(heilong_backtest._market_codes(days[-1]), ["9101", "9102"])  # 選股模型只看一般股票
+        self.assertEqual(stock_models.daily_extras("0050")[days[0]], {"marginBal": 900, "shortBal": 90})   # K 線圖的融資、融券
+        self.assertEqual(module.series("0050", 2)[-1]["chg"], 10)
 
     def test_series_for_chart_panel(self) -> None:
         now = datetime(2026, 10, 27, 22, 0, tzinfo=TW)

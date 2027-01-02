@@ -24,6 +24,7 @@ import urllib.request
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable
 
+import day_base
 import day_versions
 from chips_daily import TPEX_MIRROR_BASE
 from database import get_connection, initialize_database
@@ -350,6 +351,9 @@ def repair_otc_from_mirror(today: date, *, months: int = OTC_REPAIR_MONTHS, raw:
         wanted.append(f"{cursor.year}-{cursor.month:02d}")
         cursor = (cursor - timedelta(days=1)).replace(day=1)
     current = {wanted[0], wanted[1] if len(wanted) > 1 else wanted[0]}
+    last_trade: dict[str, tuple[str, float]] = {}    # 每檔上一次成交（日期, 收盤）、上一個有行情的日子：找前幾天沒成交的參考價（day_base.idle_refs）
+    last_day: str | None = None
+    refs: list[tuple[str, str, float, float]] = []
     for ym in sorted(set(wanted) & set((index.get("months") or {}).keys())):
         try:
             month = load_mirror_month(ym, volatile=ym in current, raw=raw)
@@ -362,6 +366,8 @@ def repair_otc_from_mirror(today: date, *, months: int = OTC_REPAIR_MONTHS, raw:
             if day > today.isoformat():
                 continue
             newest_names = {str(r[0]).strip().upper(): str(r[1] or "").strip().rstrip("*") for r in rows if len(r) > 1} or newest_names
+            refs.extend(day_base.idle_refs(day, rows, last_trade, last_day))
+            last_day = day
             # 今天的行情鏡像 16:50 才更新、可能拿到前一天的（不核對、不覆蓋）；缺的股票只在「跟前一天鏡像裡那檔的開高低收不一樣」時才補
             is_today = day == today.isoformat()
             previous: dict[str, tuple] = {}
@@ -416,6 +422,7 @@ def repair_otc_from_mirror(today: date, *, months: int = OTC_REPAIR_MONTHS, raw:
             if missing:
                 result["filled"] += _save_day(missing)
                 result["filledDays"][day] = len(missing)
+    result["idleRefs"] = day_base.save_idle_refs(refs)
     # 2026-12-26 例行檢查：櫃買改過名的公司（例 5381、2740、6241）在有些名單還是舊名——最近的日K是 Yahoo 補的，沒有名稱，
     # 一直把存過的舊名寫回去。照鏡像最新一天的名稱改。
     renamed = [(name, code) for code, name in newest_names.items() if code in known_otc and name and name != markets[code][1]]
@@ -557,7 +564,7 @@ def run_once(*, rebuild_heilong: bool = True) -> dict[str, Any]:
         tse = backfill_tse(start, today)
         otc = import_otc_from_mirror(start, today)
         repair = repair_otc_from_mirror(today)
-        _update(otcRepair={k: repair.get(k) for k in ("months", "checked", "repaired", "days", "filled", "filledDays", "volumeRaised", "volumeDays", "error")})
+        _update(otcRepair={k: repair.get(k) for k in ("months", "checked", "repaired", "days", "filled", "filledDays", "volumeRaised", "volumeDays", "idleRefs", "error")})
         _update(phase="events")
         splits = load_events()
         official = refresh_official_events(start.year, today.year)
