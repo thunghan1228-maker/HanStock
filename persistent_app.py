@@ -5,13 +5,14 @@ from __future__ import annotations
 import gzip
 import logging
 import os
+import re
 import time
 from bisect import bisect_right
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from typing import Any, Callable
 
-from fastapi import Body, Query, Request
+from fastapi import Body, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response
 
 from hanstock_app import app, _normalize_stock_code
@@ -1533,6 +1534,18 @@ def get_official_close_endpoint() -> dict[str, Any]:
     from session_close import get_official_close
 
     return get_official_close()
+
+
+@app.get("/api/hub/day-closes")
+def get_day_closes_endpoint(dates: str = Query(..., max_length=80)) -> dict[str, Any]:
+    """指定幾天的全市場收盤（還原價）和總量，給選股頁「排行圖表」算週漲跌、上榜後漲跌（2027-01-02）。
+    ?dates=last,2026-12-31,2026-12-24（最多 6 天；last＝最新一個收盤日）。只讀日K表，不會向永豐要資料。"""
+    from session_close import get_day_closes
+
+    days = [d for d in (x.strip() for x in dates.split(",")) if d == "last" or re.fullmatch(r"20\d\d-\d\d-\d\d", d)]
+    if not days:
+        raise HTTPException(status_code=422, detail="dates 要像 2026-12-31,2026-12-24")
+    return get_day_closes(days)
 
 
 @app.get("/api/hub/brew-launch")

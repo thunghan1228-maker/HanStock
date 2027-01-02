@@ -185,7 +185,8 @@ def _official_close_key(now: datetime) -> tuple[str, bool]:
 
 
 def compute_official_close(now: datetime | None = None) -> dict[str, Any]:
-    """{status, date, count, closes: {代號: 收盤}}：日K表裡最新一個交易日的收盤，全市場。只讀資料庫。
+    """{status, date, count, closes: {代號: 收盤}, volumes: {代號: 總量（張）}}：日K表裡最新一個交易日的收盤和總量，全市場。只讀資料庫。
+    總量含盤後定價、零股，跟日K 圖同一個數字（2027-01-02 例行檢查：證交所即時那份停在 13:30，少 1%～8%）。
     上市、上櫃公布時間不同，還沒進來的代號就不列（不拿前一天的充數）。"""
     from daily_bars_store import recent_bar_dates
 
@@ -193,17 +194,21 @@ def compute_official_close(now: datetime | None = None) -> dict[str, Any]:
     today, closed = _official_close_key(now)
     dates = recent_bar_dates(1, before=today, include_before=closed)
     closes: dict[str, float] = {}
+    volumes: dict[str, int] = {}
     if dates:
         with get_connection() as connection:
             rows = connection.execute(
-                "SELECT stock_code, close FROM bars_1d WHERE bar_time >= ? AND bar_time < ? || 'z'", (dates[0], dates[0])
+                "SELECT stock_code, close, volume FROM bars_1d WHERE bar_time >= ? AND bar_time < ? || 'z'", (dates[0], dates[0])
             ).fetchall()
         closes = {str(row["stock_code"]).strip().upper(): float(row["close"]) for row in rows if float(row["close"]) > 0}
+        volumes = {code: int(row["volume"]) for row in rows
+                   if (code := str(row["stock_code"]).strip().upper()) in closes and int(row["volume"] or 0) > 0}
     return {
         "status": "ok" if closes else "empty",
         "date": dates[0] if dates else None,
         "count": len(closes),
         "closes": closes,
+        "volumes": volumes,
         "generatedAt": now.isoformat(timespec="seconds"),
     }
 
@@ -219,4 +224,69 @@ def get_official_close() -> dict[str, Any]:
     value = compute_official_close(now)
     with _cache_lock:
         _official_cache.update({"key": key, "at": mono, "value": value})
+    return value
+
+
+# ------------------------------------------------------------------ 指定幾天的收盤（全市場）
+
+# 2027-01-02 使用者：選股頁「排行圖表」（千張大戶週增幅前 10 大）要有「週漲%」和「上榜以後漲跌」——集保一週公布一次，
+# 要拿公布那天、前一次公布那天、最新一天三天的收盤來比，還要那天的成交量（量 ≥ 500 張才排）。
+DAY_CLOSES_MAX = 6  # 一次最多幾天
+DAY_CLOSES_SECONDS = 600
+_day_closes_cache: dict[tuple, tuple[float, dict[str, Any]]] = {}
+
+
+def compute_day_closes(days: list[str], now: datetime | None = None) -> dict[str, Any]:
+    """{status, dates: [新到舊，真的有資料的那幾天], rows: {代號: [[收盤…], [總量（張）…]]}}，跟 dates 對齊，那天沒有資料＝None。
+    收盤是還原價（除權息、減資、分割照事件表往回乘，最新那天是原價），跟日K 圖的還原日線同一套；總量是原始張數。只讀資料庫。"""
+    from price_adjust import cumulative_factors, factor_for, load_events
+
+    now = now or _now()
+    today, closed = _official_close_key(now)
+    if "last" in days:   # 最新一個收盤日：網頁不用自己猜哪一天已經有官方收盤
+        from daily_bars_store import recent_bar_dates
+
+        days = [d for d in days if d != "last"] + recent_bar_dates(1, before=today, include_before=closed)
+    want = sorted({d for d in days if d < today or (d == today and closed)}, reverse=True)[:DAY_CLOSES_MAX]
+    found: dict[str, dict[str, tuple[float, int]]] = {}
+    if want:
+        initialize_database()
+        with get_connection() as connection:
+            for day in want:
+                rows = connection.execute(
+                    "SELECT stock_code, close, volume FROM bars_1d WHERE bar_time >= ? AND bar_time < ? || 'z'", (day, day)
+                ).fetchall()
+                got = {str(r["stock_code"]).strip().upper(): (float(r["close"]), int(r["volume"] or 0)) for r in rows if float(r["close"] or 0) > 0}
+                if got:
+                    found[day] = got
+    dates = [d for d in want if d in found]
+    out: dict[str, list[list[float | int | None]]] = {}
+    if dates:
+        events = load_events()
+        for code in sorted({c for d in dates for c in found[d]}):
+            ev = [e for e in events.get(code, []) if dates[-1] < e[0] <= dates[0]]   # 只還原這幾天中間的事件：最新那天是原價
+            ex, products = cumulative_factors(ev)
+            bars = [found[d].get(code) for d in dates]
+            out[code] = [
+                [None if b is None else round(b[0] * factor_for(ex, products, d), 4) for d, b in zip(dates, bars)],
+                [None if b is None else b[1] for b in bars],
+            ]
+    return {"status": "ok" if out else "empty", "dates": dates, "count": len(out), "rows": out, "generatedAt": now.isoformat(timespec="seconds")}
+
+
+def get_day_closes(days: list[str]) -> dict[str, Any]:
+    """同一組日期 10 分鐘內共用（過了 13:35 換日算另一組）。"""
+    now = _now()
+    key = (_official_close_key(now), tuple(sorted(set(days))))
+    mono = time.monotonic()
+    with _cache_lock:
+        hit = _day_closes_cache.get(key)
+        if hit and mono - hit[0] < DAY_CLOSES_SECONDS:
+            return hit[1]
+    value = compute_day_closes(days, now)
+    with _cache_lock:
+        if len(_day_closes_cache) > 12:
+            _day_closes_cache.clear()
+        if value["status"] == "ok":
+            _day_closes_cache[key] = (mono, value)
     return value
