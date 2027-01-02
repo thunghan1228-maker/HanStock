@@ -1,7 +1,9 @@
 """個股融資餘額（2026-10-23 使用者：融資斷頭線只看價格，要再看「那個價位附近到底還有沒有融資」）。
 
 每天收盤後存每一檔的融資餘額（張），給融資斷頭線算：融資餘額、融資使用率、今天增減、五日增減、月高那天到今天增減。
-  - 上市：證交所「融資融券彙總」（MI_MARGN，selectType=STOCK）整張表一次一天，可指定日期回補，正式站主機直接抓得到。
+  - 上市：證交所「融資融券彙總」（MI_MARGN，selectType=ALL）整張表一次一天，可指定日期回補，正式站主機直接抓得到。
+    2027-01-02 例行檢查：原本是 STOCK（只有股票），0050 這些 ETF 的 K 線圖沒有融資、融券 → 改成全部（上櫃那份本來就有 ETF）。
+    名單類（融資增減、斷頭價、選股條件）都是先挑好一般股票才來查這張表，多了 ETF 不會跑進名單。
   - 上櫃：櫃買中心「上櫃股票融資融券餘額」（margin/balance）也是整張表一次一天，但擋 HanStock 的正式站主機；
     由 tw-groups 的排程工作流程（tpex-margin.yml，GitHub runner）每天晚上抓下來推到 data 分支 tpex/margin-stock-<日期>.json，
     後端從鏡像拉回來（跟三大法人同一套做法），日期清單在 tpex/margin-stock-index.json。
@@ -27,7 +29,7 @@ from trading_days import is_trading_day, previous_trading_day
 logger = logging.getLogger("hanstock.margin_balance")
 TW_TZ = timezone(timedelta(hours=8))
 
-TWSE_MARGN_URL = "https://www.twse.com.tw/rwd/zh/marginTrading/MI_MARGN?date={ymd}&selectType=STOCK&response=json"
+TWSE_MARGN_URL = "https://www.twse.com.tw/rwd/zh/marginTrading/MI_MARGN?date={ymd}&selectType=ALL&response=json"
 PUBLISH_MINUTE = 21 * 60          # 證交所融資融券彙總晚上才出來
 BACKFILL_DAYS = int(os.getenv("HANSTOCK_MARGIN_BACKFILL_DAYS", "30"))   # 月高視窗 20 日＋月高那天往前，留 30 個交易日
 MAX_FETCH_PER_RUN = 12            # 一輪最多抓幾天（上市），沒抓完下一輪接著
@@ -117,7 +119,7 @@ def _iso(raw: Any) -> str | None:
 
 
 def parse_twse_margn(payload: Any) -> tuple[str | None, list[dict[str, Any]]]:
-    """證交所融資融券彙總（股票）：欄位名有重複（融資、融券各一組買進／賣出…），照位置取：
+    """證交所融資融券彙總（全部；前面多一張「信用交易統計」，欄位少、略過）：欄位名有重複（融資、融券各一組買進／賣出…），照位置取：
     2 買進、3 賣出、4 現金償還、5 前日餘額、6 今日餘額、7 次一營業日限額（融資）；12 今日餘額（融券）。
     回 (交易日, rows)；休市或還沒公布 stat 不是 OK → (None, [])。"""
     if not isinstance(payload, dict) or str(payload.get("stat") or "").upper() != "OK":

@@ -1762,6 +1762,14 @@ def get_stock_futures_rank(top: int = Query(30, ge=5, le=100)) -> dict[str, Any]
     return stock_futures_payload(top)
 
 
+@app.get("/api/hub/stock-futures-volumes")
+def get_stock_futures_volumes() -> dict[str, Any]:
+    """每個股期近月、日盤的官方成交量（最新一個交易日，13:50 以後公布）：自選股、看盤版面收盤後的「總量」用（2027-01-02）。只讀資料庫。"""
+    from stock_futures_rank import near_volumes
+
+    return near_volumes()
+
+
 @app.get("/api/hub/stock-futures-live")
 def get_stock_futures_live() -> dict[str, Any]:
     """股期近月即時報價（2026-11-23 使用者：盤前撮合了，期貨那欄也沒動）：期交所 MIS 一次抓全部股期，15 秒快取。"""

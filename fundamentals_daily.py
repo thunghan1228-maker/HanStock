@@ -605,8 +605,13 @@ def due_job(now: datetime) -> str | None:
     return "tdcc" if OFF_DAY_START <= minute <= OFF_DAY_END else None
 
 
+def _is_stock_code(code: str) -> bool:
+    return len(code) == 4 and code.isdigit()
+
+
 def collect_once(now: datetime | None = None, fetcher: Callable[[str], Any] | None = None, *, force: bool = False) -> dict[str, Any]:
-    """抓一輪。範圍＝族群表內加有日K的全市場股票（持股健診要用，2026-09-28）；force＝本益比已經有當天的也重抓（範圍變大時補齊）。"""
+    """抓一輪。範圍＝族群表內加有日K的全市場股票（持股健診要用，2026-09-28）；
+    本益比、殖利率、淨值比四碼股票全收（2027-01-02 例行檢查：新上市櫃的日K 還不到 21 根，那十幾檔一直是空的）；force＝本益比已經有當天的也重抓（範圍變大時補齊）。"""
     now = now or datetime.now(TW_TZ)
     fetch = fetcher or _default_fetcher
     codes = set(group_codes()) | set(bar_codes(21))
@@ -626,7 +631,7 @@ def collect_once(now: datetime | None = None, fetcher: Callable[[str], Any] | No
                 saved = ("cached", day, 0)
                 break
             date_iso, rows = parse_twse_pe(fetch(TWSE_PE_URL.format(ymd=day.replace("-", ""))))
-            rows = [r for r in rows if r["code"] in codes]
+            rows = [r for r in rows if r["code"] in codes or _is_stock_code(r["code"])]
             if date_iso and rows:
                 saved = ("twse", date_iso, save_pe(date_iso, "TSE", rows, "twse"))
                 break
@@ -636,7 +641,7 @@ def collect_once(now: datetime | None = None, fetcher: Callable[[str], Any] | No
     # 上櫃本益比：鏡像最新
     try:
         date_iso, rows = parse_tpex_pe(fetch(_mirror_url(MIRROR_PE, volatile=True)))
-        rows = [r for r in rows if r["code"] in codes]
+        rows = [r for r in rows if r["code"] in codes or _is_stock_code(r["code"])]
         if date_iso and rows and (force or date_iso not in set(pe_dates("OTC", 5))):
             record("peOTC", ok=True, source="mirror", date=date_iso, rows=save_pe(date_iso, "OTC", rows, "mirror"))
         else:

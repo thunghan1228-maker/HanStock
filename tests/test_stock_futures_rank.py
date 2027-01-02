@@ -91,7 +91,7 @@ class StockFuturesRankTests(unittest.TestCase):
         self.assertEqual(sorted(by), ["CDF", "QFF", "SRF"])
         cdf = by["CDF"]
         self.assertEqual((cdf["volume"], cdf["night"], cdf["oi"]), (20863, 4323, 25338))   # 價差那列不算
-        self.assertEqual(cdf["near"], {"month": "202612", "last": 1997.0, "pct": -5.4})
+        self.assertEqual(cdf["near"], {"month": "202612", "last": 1997.0, "pct": -5.4, "volume": 15982})   # 近月、日盤（不含前一晚盤後、次月）
         self.assertEqual(module.parse_daily({"error": 1}, {}), (None, []))
 
     def test_collect_and_payload_with_previous_day(self) -> None:
@@ -219,6 +219,28 @@ class StockFuturesRankTests(unittest.TestCase):
             self.assertEqual(module._post_json(module.LIVE_URL, {"KindID": "4"}), body)   # gzip
             self.assertEqual(module._post_json(module.LIVE_URL, {"KindID": "4"}), body)   # 沒壓縮也照讀
         self.assertEqual(seen, ["gzip", "gzip"])
+
+    def test_near_volumes_are_the_day_session_of_the_near_month(self) -> None:
+        # 2027-01-02 例行檢查：收盤後自選股的股期「總量」比官方日K 少，最多兩成 → 官方那份給近月、日盤的量
+        client = TestClient(persistent_app.app)
+        self.assertEqual(client.get("/api/hub/stock-futures-volumes").json(), {"status": "empty", "date": None, "volumes": {}})
+        module.collect_once(fetcher=lambda url: DAILY, text_fetcher=lambda url: lists_page())
+        self.assertEqual(client.get("/api/hub/stock-futures-volumes").json(),
+                         {"status": "ok", "date": "2026-11-20", "volumes": {"CDF": ["202612", 15982], "QFF": ["202612", 68186], "SRF": ["202612", 100]}})
+        # 隔天的名單存進來、但沒有近月量（舊程式存的）：不拿前一天的充數
+        module.save("2026-11-23", [{"contract": "CDF", "code": "2330", "name": "台積電", "shares": 2000, "volume": 30000, "night": 0, "oi": 1, "near": None}])
+        self.assertEqual(module.near_volumes(), {"status": "empty", "date": "2026-11-23", "volumes": {}})
+
+    def test_old_table_gets_the_near_volume_column(self) -> None:
+        with database.get_connection() as connection:
+            connection.execute("CREATE TABLE stock_futures_daily (trade_date TEXT NOT NULL, contract TEXT NOT NULL, stock_code TEXT NOT NULL, stock_name TEXT, shares INTEGER, "
+                               "volume INTEGER NOT NULL, night_volume INTEGER NOT NULL DEFAULT 0, open_interest INTEGER, near_month TEXT, near_last REAL, near_change_pct REAL, "
+                               "updated_at TEXT NOT NULL, PRIMARY KEY (trade_date, contract))")
+            connection.execute("INSERT INTO stock_futures_daily VALUES ('2026-11-19', 'CDF', '2330', '台積電', 2000, 9, 0, 1, '202612', 1990, 0.5, 'x')")
+        self.assertEqual(module.near_volumes()["status"], "empty")
+        self.assertEqual(module.payload(top=5)["rows"][0]["volume"], 9)      # 舊的還在
+        module.collect_once(fetcher=lambda url: DAILY, text_fetcher=lambda url: lists_page())
+        self.assertEqual(module.near_volumes()["volumes"]["CDF"], ["202612", 15982])
 
     def test_due(self) -> None:
         fri = lambda h, m: datetime(2026, 11, 20, h, m, tzinfo=TW)   # noqa: E731

@@ -78,7 +78,8 @@ class CollectTests(unittest.TestCase):
             calls.append(url)
             if "BWIBBU_d" in url:
                 if "date=20260924" in url:
-                    return twse_pe("20260924", [["2330", "台積電", "1020.00", "1.50", 114, "25.30", "6.10", "115/2"], ["1101", "台泥", "25.25", "3.17", 114, "-", "0.82", "115/2"]])
+                    return twse_pe("20260924", [["2330", "台積電", "1020.00", "1.50", 114, "25.30", "6.10", "115/2"], ["1101", "台泥", "25.25", "3.17", 114, "-", "0.82", "115/2"],
+                                            ["010001", "四碼以外", "25.25", "3.17", 114, "9.00", "0.82", "115/2"]])
                 return {"stat": "查無資料"}
             if url.startswith(module.TWSE_REVENUE_URL):
                 return [{"資料年月": "11508", "公司代號": "2330", "營業收入-當月營收": "300000000", "營業收入-去年同月增減(%)": "33.8", "營業收入-上月比較增減(%)": "2.0"}]
@@ -86,7 +87,8 @@ class CollectTests(unittest.TestCase):
                 return [{"公司代號": "2330", "已發行普通股數或TDR原股發行股數": "25930380458"}, {"公司代號": "1101", "已發行普通股數或TDR原股發行股數": "7523181742"}]
             if "/peratio-latest.json?v=" in url:
                 return [{"Date": "1150924", "SecuritiesCompanyCode": "6182", "CompanyName": "合晶", "PriceEarningRatio": "62.00", "YieldRatio": "0.5", "PriceBookRatio": "3.10"},
-                        {"Date": "1150924", "SecuritiesCompanyCode": "6207", "CompanyName": "雷科", "PriceEarningRatio": "N/A", "YieldRatio": "0", "PriceBookRatio": "2"}]
+                        {"Date": "1150924", "SecuritiesCompanyCode": "6207", "CompanyName": "雷科", "PriceEarningRatio": "N/A", "YieldRatio": "0", "PriceBookRatio": "2"},
+                        {"Date": "1150924", "SecuritiesCompanyCode": "9901", "CompanyName": "新上櫃", "PriceEarningRatio": "13.94", "YieldRatio": "1.2", "PriceBookRatio": "1.5"}]
             if "/revenue-latest.json?v=" in url:
                 return [{"資料年月": "11508", "公司代號": "6182", "營業收入-當月營收": "1000000", "營業收入-去年同月增減(%)": "20.0", "營業收入-上月比較增減(%)": "1.0"},
                         {"資料年月": "11507", "公司代號": "6182", "營業收入-當月營收": "900000", "營業收入-去年同月增減(%)": "10.0", "營業收入-上月比較增減(%)": "0.5"},
@@ -107,8 +109,9 @@ class CollectTests(unittest.TestCase):
     def test_collect_then_query(self) -> None:
         fetch, calls = self._fetcher()
         result = module.collect_once(now=datetime(2026, 9, 26, 10, 0, tzinfo=TW), fetcher=fetch)
-        self.assertEqual((result["peTSE"]["date"], result["peTSE"]["rows"]), ("2026-09-24", 1))   # 只留族群股票（台泥不算）
-        self.assertEqual((result["peOTC"]["date"], result["peOTC"]["rows"]), ("2026-09-24", 2))
+        self.assertEqual((result["peTSE"]["date"], result["peTSE"]["rows"]), ("2026-09-24", 2))   # 四碼股票全收（台泥不是族群股、也沒有日K）；010001 這種不收
+        self.assertEqual((result["peOTC"]["date"], result["peOTC"]["rows"]), ("2026-09-24", 3))
+        self.assertEqual(module.latest_valuation()[0]["9901"], {"date": "2026-09-24", "pe": 13.94, "pbr": 1.5, "yield": 1.2})   # 2027-01-02：新上市櫃日K不到 21 根也要有
         self.assertEqual((result["revenueTSE"]["rows"], result["revenueOTC"]["rows"], result["revenueOTC"]["ym"]), (1, 3, "2026-08"))
         self.assertEqual((result["sharesTSE"]["rows"], result["sharesOTC"]["rows"]), (1, 1))
         self.assertEqual(result["tdcc"]["added"], ["2026-09-24", "2026-09-19", "2026-09-12"])
