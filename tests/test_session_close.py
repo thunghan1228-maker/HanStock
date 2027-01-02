@@ -153,6 +153,7 @@ class DatabaseBackedTests(unittest.TestCase):
         got = module.compute_official_close(datetime(2026, 10, 2, 14, 50, tzinfo=TW))
         self.assertEqual((got["status"], got["date"], got["count"]), ("ok", "2026-10-02", 2))
         self.assertEqual(got["closes"], {"9101": 15.2, "9102": 9.94})
+        self.assertEqual(got["volumes"], {"9101": 114, "9102": 39})     # 2027-01-02：總量一起給（收盤後報價、清單、K 線圖同一個數字）
         # 週末、隔天開盤前：還是最後一個交易日那份
         self.assertEqual(module.compute_official_close(SUNDAY)["date"], "2026-10-02")
         self.assertEqual(module.compute_official_close(datetime(2026, 10, 5, 8, 0, tzinfo=TW))["date"], "2026-10-02")
@@ -163,6 +164,44 @@ class DatabaseBackedTests(unittest.TestCase):
         self._seed("9101", 2026, 10, 2, 99.0, 1)
         self.assertEqual(module.compute_official_close(datetime(2026, 10, 2, 13, 34, tzinfo=TW))["closes"], {"9101": 15.25})
         self.assertEqual(module.compute_official_close(datetime(2026, 10, 2, 13, 35, tzinfo=TW))["closes"], {"9101": 99.0})
+
+    def test_day_closes_line_up_with_the_days_that_have_bars(self) -> None:
+        # 2027-01-02 選股頁「排行圖表」：集保公布日、前一次公布日、最新一天的收盤和總量一次拿
+        self._seed("9101", 2026, 9, 25, 10.0, 700)
+        self._seed("9101", 2026, 10, 2, 12.5, 900)
+        self._seed("9102", 2026, 10, 2, 9.94, 39)       # 新上市：前一次還沒有
+        got = module.compute_day_closes(["2026-09-25", "2026-10-02", "2026-09-27", "2026-10-02"], datetime(2026, 10, 2, 14, 50, tzinfo=TW))
+        self.assertEqual((got["status"], got["dates"], got["count"]), ("ok", ["2026-10-02", "2026-09-25"], 2))   # 9/27 週日沒有日K＝不列
+        self.assertEqual(got["rows"], {"9101": [[12.5, 10.0], [900, 700]], "9102": [[9.94, None], [39, None]]})
+        # 收盤前不拿今天的；明天以後的日期不算
+        early = module.compute_day_closes(["2026-10-02", "2026-09-25", "2026-10-05"], datetime(2026, 10, 2, 13, 0, tzinfo=TW))
+        self.assertEqual(early["dates"], ["2026-09-25"])
+        self.assertEqual(module.compute_day_closes([], SUNDAY)["status"], "empty")
+        self.assertEqual(module.compute_day_closes(["last", "2026-09-25"], SUNDAY)["dates"], ["2026-10-02", "2026-09-25"])   # last＝最新一個收盤日
+
+    def test_day_closes_restore_ex_dividend_prices(self) -> None:
+        import price_adjust
+
+        self._seed("9101", 2026, 9, 25, 100.0, 700)
+        self._seed("9101", 2026, 10, 2, 95.0, 900)
+        price_adjust.save_events([{"code": "9101", "date": "2026-09-30", "prevClose": 100.0, "refPrice": 95.0, "factor": 0.95, "kind": "ex", "source": "twse"},
+                                  {"code": "9101", "date": "2026-09-21", "prevClose": 100.0, "refPrice": 50.0, "factor": 0.5, "kind": "ex", "source": "twse"}])
+        got = module.compute_day_closes(["2026-10-02", "2026-09-25"], SUNDAY)
+        self.assertEqual(got["rows"]["9101"], [[95.0, 95.0], [900, 700]])     # 除息 5 元：還原以後這一週是平盤；更早的減資不影響這幾天
+
+    def test_day_closes_endpoint_checks_the_dates(self) -> None:
+        module._day_closes_cache.clear()
+        self._seed("9101", 2026, 10, 2, 15.2, 114)
+        client = TestClient(persistent_app.app)
+        with patch.object(module, "_now", lambda: SUNDAY):
+            self.assertEqual(client.get("/api/hub/day-closes?dates=abc").status_code, 422)
+            self.assertEqual(client.get("/api/hub/day-closes").status_code, 422)
+            first = client.get("/api/hub/day-closes?dates=2026-10-02,2026-10-01").json()
+            self._seed("9102", 2026, 10, 2, 9.94, 39)
+            again = client.get("/api/hub/day-closes?dates=2026-10-01,2026-10-02").json()
+        self.assertEqual((first["dates"], first["rows"]), (["2026-10-02"], {"9101": [[15.2], [114]]}))
+        self.assertEqual(again["rows"], first["rows"])     # 10 分鐘內同一組日期共用
+        module._day_closes_cache.clear()
 
     def test_official_closes_without_any_bars(self) -> None:
         got = module.compute_official_close(SUNDAY)
